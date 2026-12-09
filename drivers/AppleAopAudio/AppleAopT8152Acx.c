@@ -7,7 +7,8 @@
  *   1. "Apple Internal Microphones"      (Capture, hpai,  48 kHz 2ch/3ch PCM & Float)
  *   2. "Apple 3.5mm Headphones"          (Render,  cout,  48 kHz 2ch 16/24/32 PCM + ACXJACK)
  *   3. "Apple 3.5mm Headset Microphone"  (Capture, cin,   48 kHz 1ch 16/24/32 PCM + ACXJACK)
- *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch 16/24/32 PCM -> 6ch TDM)
+ *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch 16/24/32 PCM -> 6ch TDM;
+ *                                          J813: 4 slots, "(Muted)", amps never leave MUTE)
  *
  * Pure integer conversion throughout (zero FPU/NEON instructions).
  */
@@ -215,7 +216,11 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
             chunkFrames = framesLeft;
 
         src = Hook->PacketBuffer + Hook->ByteOffset;
-        if (Kind == NtasiT8152StreamSpkr) {
+        if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_SPKR_SLOTS) {
+            ntasi_t8142_convert_to_spkr_frames(src, ((int32_t *)DmaOut) +
+                                                        (SIZE_T)produced * NTASI_T8142_SPKR_SLOTS,
+                                               chunkFrames, Hook->BitsPerSample);
+        } else if (Kind == NtasiT8152StreamSpkr) {
             ntasi_t8152_convert_to_spkr_frames(src, ((int32_t *)DmaOut) + (SIZE_T)produced * 6u,
                                                chunkFrames, Hook->BitsPerSample);
         } else if (Kind == NtasiT8152StreamCout) {
@@ -813,6 +818,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
     sctx->Hook.FrameBytes = channels * (bits / 8u);
     sctx->Hook.IsFloat = isFloat;
     sctx->Hook.IsRender = isRender;
+    sctx->Hook.SpkrSlots = st->Prof.SpkrSlots;
 
     WdfSpinLockAcquire(st->DmaLock);
     if (st->StreamHooks[kind] != NULL) {
@@ -1013,6 +1019,8 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     DECLARE_CONST_UNICODE_STRING(nameCout, L"Apple 3.5mm Headphones");
     DECLARE_CONST_UNICODE_STRING(nameCin,  L"Apple 3.5mm Headset Microphone");
     DECLARE_CONST_UNICODE_STRING(nameSpkr, L"Apple Internal Speakers");
+    /* J813: the amps never leave MUTE in this build; say so where users look. */
+    DECLARE_CONST_UNICODE_STRING(nameSpkrMuted, L"Apple Internal Speakers (Muted)");
 
     if (State == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1048,7 +1056,9 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     /* 4. Protected Internal Speakers (spkr) */
     if (State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
-                                       &GUID_APPLE_T8152_SPKR_COMPONENT, &nameSpkr,
+                                       &GUID_APPLE_T8152_SPKR_COMPONENT,
+                                       (State->Prof.Board == NtasiAopBoardJ813) ? &nameSpkrMuted
+                                                                                : &nameSpkr,
                                        TRUE, &KSNODETYPE_SPEAKER, FALSE,
                                        &State->CircuitSpkr, NULL);
         if (!NT_SUCCESS(status))

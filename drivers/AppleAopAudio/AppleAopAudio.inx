@@ -56,6 +56,7 @@ AppleAopAudio.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %AppleAopAudio.DeviceDesc% = AppleAopAudio_Install, ACPI\NTAS0081
+%AppleAopAudio.J813.DeviceDesc% = AppleAopAudio_J813_Install, ACPI\AURA8157
 
 [AppleAopAudio_Install.NT]
 Include = ks.inf,wdmaudio.inf
@@ -115,6 +116,37 @@ HKR,, BootPolicy, %REG_DWORD%, 3
 [AppleAopAudio_Install.NT.Wdf]
 KmdfService = AppleAopAudio, AppleAopAudio_Wdf
 
+; ---------------------------------------------------------------------------
+; J813 (13-inch MacBook Air, M5, T8142): ACPI\AURA8157 from Mu J813BoardPkg
+; AUDIO.asl (NTASI_J813_AUDIO), which needs an Aura built with WINDOWS_AUDIO=1.
+; Internal microphones, the 3.5 mm jack, and the four SN012776 initialised
+; but MUTED: the driver never lets J813's amps leave MUTE whatever
+; SpeakerAudible says, and this section sets it to 0 regardless. The same
+; Mu table makes ACPI\AURA8156 (AppleAopSensors) resource-less, so sensors
+; are brokered over this driver and the AOP has one owner.
+; ---------------------------------------------------------------------------
+[AppleAopAudio_J813_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[AppleAopAudio_J813_Install.NT.Services]
+AddService = AppleAopAudio, %SPSVCINST_ASSOCSERVICE%, AppleAopAudio_J813_Service
+
+[AppleAopAudio_J813_Service]
+DisplayName = %AppleAopAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleAopAudio.sys
+AddReg = AppleAopAudio_J813_Service_AddReg
+
+[AppleAopAudio_J813_Service_AddReg]
+HKR, Parameters, SpeakerAudible, %REG_DWORD%, 0
+
+[AppleAopAudio_J813_Install.NT.Wdf]
+KmdfService = AppleAopAudio, AppleAopAudio_Wdf
+
 [AppleAopAudio_Wdf]
 KmdfLibraryVersion = 1.33
 
@@ -125,4 +157,5 @@ ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple AOP audio driver"
 AppleAopAudio.DeviceDesc = "Apple Internal Microphone Array (AOP)"
+AppleAopAudio.J813.DeviceDesc = "Apple Audio (AOP: microphones, headphone jack, speakers muted)"
 AppleAopAudio.ServiceDesc = "Apple AOP microphone array capture driver"

@@ -567,6 +567,29 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                                       struct ntasi_tas2764_write *out,
                                       size_t capacity, size_t *out_count)
 {
+    struct ntasi_t8152_amp_script_opts opts;
+
+    if (params == NULL || out == NULL || out_count == NULL)
+        return NTASI_TAS2764_ERR_ARGUMENT;
+    if (params->amp_index >= NTASI_T8152_AMP_COUNT)
+        return NTASI_TAS2764_ERR_ARGUMENT;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.amp = &ntasi_t8152_j804_amps[params->amp_index];
+    opts.default_tx_zd = ntasi_t8152_j804_default_tx_zd[params->amp_index];
+    opts.dc_blk0 = (opts.amp->kind == NTASI_TAS2764_TWEETER)
+                       ? (uint8_t)NTASI_TAS2764_HPF_800HZ
+                       : (uint8_t)NTASI_TAS2764_HPF_2HZ;
+    opts.dc_blk1 = NTASI_T8152_DC_BLK1_VALUE;
+    opts.fixed_ratio = false;
+    return ntasi_t8152_build_amp_init_script_ex(&opts, params, out, capacity, out_count);
+}
+
+int ntasi_t8152_build_amp_init_script_ex(const struct ntasi_t8152_amp_script_opts *opts,
+                                         const struct ntasi_t8152_amp_init_params *params,
+                                         struct ntasi_tas2764_write *out,
+                                         size_t capacity, size_t *out_count)
+{
     const struct ntasi_tas2764_amp_desc *amp;
     const uint8_t *bop;
     const uint8_t *zd;
@@ -577,24 +600,24 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
     uint8_t chnl0;
     uint8_t dvc;
     uint8_t dc_blk0;
+    uint8_t tdm_cfg0;
     uint8_t tdm_cfg3;
     int rc;
 
-    if (params == NULL || out == NULL || out_count == NULL)
-        return NTASI_TAS2764_ERR_ARGUMENT;
-    if (params->amp_index >= NTASI_T8152_AMP_COUNT)
+    if (opts == NULL || opts->amp == NULL || opts->default_tx_zd == NULL ||
+        params == NULL || out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
 
-    amp = &ntasi_t8152_j804_amps[params->amp_index];
+    amp = opts->amp;
     bop = (params->bop_config != NULL) ? params->bop_config : ntasi_tas2764_bop_presets;
-    zd = (params->tx_zd != NULL) ? params->tx_zd
-                                 : ntasi_t8152_j804_default_tx_zd[params->amp_index];
+    zd = (params->tx_zd != NULL) ? params->tx_zd : opts->default_tx_zd;
 
     chnl0 = ntasi_tas2764_chnl0_value(0u, params->amp_gain);
     dvc = ntasi_tas2764_clamp_dvc(params->dvc);
-    dc_blk0 = (amp->kind == NTASI_TAS2764_TWEETER)
-                  ? (uint8_t)NTASI_TAS2764_HPF_800HZ
-                  : (uint8_t)NTASI_TAS2764_HPF_2HZ;
+    dc_blk0 = opts->dc_blk0;
+    tdm_cfg0 = (uint8_t)(NTASI_TAS2764_TDM_CFG0_44_1_48KHZ | NTASI_TAS2764_TDM_CFG0_SMP_48KHZ);
+    if (opts->fixed_ratio)
+        tdm_cfg0 = (uint8_t)(tdm_cfg0 | NTASI_T8152_TDM_CFG0_FIXED_RATIO);
     tdm_cfg3 = (uint8_t)(((uint32_t)amp->tdm_slot << 4) | ((uint32_t)amp->tdm_slot & 0x0Fu));
 
     /* 1. Page 0 + SW_RST (caller inserts 2 ms delay after SW_RST write). */
@@ -684,7 +707,7 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                   0u, NTASI_TAS2764_REG_DC_BLK0, dc_blk0);
     if (rc != NTASI_TAS2764_OK) return rc;
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
-                  0u, NTASI_TAS2764_REG_DC_BLK1, NTASI_T8152_DC_BLK1_VALUE);
+                  0u, NTASI_TAS2764_REG_DC_BLK1, opts->dc_blk1);
     if (rc != NTASI_TAS2764_OK) return rc;
 
     /* 10. OCE retry enable. */
@@ -704,10 +727,14 @@ int ntasi_t8152_build_amp_init_script(const struct ntasi_t8152_amp_init_params *
                   0u, NTASI_TAS2764_REG_TDM_CFG4, NTASI_T8152_TDM_CFG4_VALUE);
     if (rc != NTASI_TAS2764_OK) return rc;
     /* TDM_CFG0: 48 kHz, FRAME_START=0 (0x08). */
+    /* Fixed BCLK/FS ratio (CLK_CFG) before TDM_CFG0 selects it, as Linux does. */
+    if (opts->fixed_ratio) {
+        rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
+                      0u, NTASI_T8152_TAS2764_REG_CLK_CFG, opts->clk_cfg);
+        if (rc != NTASI_TAS2764_OK) return rc;
+    }
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,
-                  0u, NTASI_TAS2764_REG_TDM_CFG0,
-                  (uint8_t)(NTASI_TAS2764_TDM_CFG0_44_1_48KHZ |
-                            NTASI_TAS2764_TDM_CFG0_SMP_48KHZ));
+                  0u, NTASI_TAS2764_REG_TDM_CFG0, tdm_cfg0);
     if (rc != NTASI_TAS2764_OK) return rc;
     /* TDM_CFG3: per-amp slot 0..5. */
     rc = amp_emit(tmp, NTASI_T8152_AMP_MAX_INIT_WRITES, &n,

@@ -65,6 +65,7 @@ sources=(
     "$driver/AppleAopBootCore.c"
     "$driver/AppleAopCaptureCore.c"
     "$driver/AppleAopT8152Core.c"
+    "$driver/AppleAopT8142Core.c"
     "$driver/AppleAopT8152Hw.c"
     "$driver/AppleAopT8152Acx.c"
     "$driver/AppleAopHw.c"

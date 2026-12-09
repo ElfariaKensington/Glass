@@ -3,7 +3,10 @@
 #define NTASI_APPLE_AOP_T8152_H
 
 /*
- * Apple T8152 / J804 (M6 MacBook Pro) kernel hardware & ACX interface.
+ * Apple T8152 / J804 (M6 MacBook Pro) and T8142 / J813 (M5 MacBook Air 13")
+ * kernel hardware & ACX interface. One state machine drives both boards; the
+ * differences are data in NTASI_T8152_BOARD_PROFILE (AppleAopT8152Hw.c) and
+ * AppleAopT8142Core.
  *
  * Included by AppleAopAudio.h / AppleAopT8152Hw.c / AppleAopT8152Acx.c.
  */
@@ -13,6 +16,7 @@
 #include <acx.h>
 
 #include "AppleAopT8152Core.h"
+#include "AppleAopT8142Core.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "../AppleI2c/AppleI2cCore.h"
@@ -45,14 +49,71 @@ typedef enum _NTASI_T8152_STREAM_KIND {
     NtasiT8152StreamCount = 4,
 } NTASI_T8152_STREAM_KIND;
 
+/* Largest _CRS any board publishes (J813: J804's 12 + the NUB GPIO window). */
+#define NTASI_T8152_RES_MAX              NTASI_T8142_RES_COUNT
+
+typedef enum _NTASI_AOP_BOARD {
+    NtasiAopBoardJ804 = 0, /* T8152, ACPI\NTAS0081 */
+    NtasiAopBoardJ813 = 1, /* T8142, ACPI\AURA8157 */
+} NTASI_AOP_BOARD;
+
+/*
+ * One mailbox: J804's counted post-office FIFO (status word, 64-bit halves)
+ * or an ASC v4 mailbox (separate A2I / I2A control words, FULL / EMPTY).
+ * Messages are read low half first; the high half's access moves the FIFO.
+ */
+typedef struct _NTASI_T8152_MBOX {
+    PVOID   Base;
+    BOOLEAN AscV4;
+    ULONG   TxCtrl;   /* counted FIFO: the shared status word */
+    ULONG   RxCtrl;
+    ULONG   Send0;
+    ULONG   Send1;
+    ULONG   Recv0;
+    ULONG   Recv1;
+} NTASI_T8152_MBOX, *PNTASI_T8152_MBOX;
+
+/* Everything that differs between the boards and is not a pure computation. */
+typedef struct _NTASI_T8152_BOARD_PROFILE {
+    NTASI_AOP_BOARD Board;
+    ULONG   ResCount;
+    /* GPIO (pin numbers on pinctrl_ap unless noted) */
+    ULONG   GpioAmpSdz;
+    ULONG   GpioJackReset;
+    BOOLEAN JackResetOnNub;     /* J813: NUB GPIO window (_CRS 12) */
+    /* PMGR */
+    ULONG   PmgrPsI2c1;         /* main PMGR page offsets */
+    ULONG   PmgrPsI2c3;
+    ULONG   PmgrBaseNsA;        /* AOP PMGR page (_CRS 5), read-only */
+    ULONG   LeapLeaves[3];      /* raised in order after hpai pw0 */
+    ULONG   LeapLeafCount;
+    BOOLEAN ApMcaLeaves;        /* the AP raises MCA0..5 after cout/cin/spkr pw0 */
+    /* ADMAC */
+    BOOLEAN EvolvedAdmac;       /* t8140 layout (J813) vs T8152 paged layout */
+    BOOLEAN BaseNsExclusive;    /* J804 base-ns: one TX and one RX at a time */
+    ULONG   ChSpkr;
+    ULONG   ChSense;
+    ULONG   ChCout;
+    ULONG   ChCin;
+    ULONG   ChHpai;
+    /* Speakers */
+    const struct ntasi_tas2764_amp_desc *Amps;
+    ULONG   AmpCount;
+    ULONG   SpkrFrameBytes;
+    ULONG   SpkrSlots;
+    ULONG   SenseFrameBytes;
+    BOOLEAN SenseFeedsSupervisor; /* J804's 12-word sense matches the supervisor */
+} NTASI_T8152_BOARD_PROFILE, *PNTASI_T8152_BOARD_PROFILE;
+
 /* Generic paged-ADMAC cyclic DMA channel state */
 typedef struct _NTASI_T8152_DMA_CHANNEL {
     PVOID     AdmacBase;
     BOOLEAN   IsBaseNs;
     BOOLEAN   IsTx;
     ULONG     Channel;          /* ADMAC channel index (even=TX, odd=RX) */
-    ULONG     Slice;            /* base-ns slice (0=spkr, 4=jack) */
+    ULONG     Slice;            /* base-ns slice (0=spkr, 4=jack); J813: SRAM block */
     ULONG     BusWidthWord;
+    ULONG     WordBytes;        /* J813 FIFOCTL sizing */
     PUCHAR    RingVa;           /* MmNonCached pointer inside 16 MiB arena */
     ULONGLONG RingDva;          /* DVA_SID0 */
     ULONG     PeriodBytes;
@@ -74,6 +135,7 @@ typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
     ULONG     BitsPerSample;
     BOOLEAN   IsFloat;
     BOOLEAN   IsRender;
+    ULONG     SpkrSlots;        /* speaker DMA slots per frame (6 J804, 4 J813) */
 
     /* Cursor & flow control (protected by DmaLock) */
     ULONG     ByteOffset;       /* Current read (render) or write (capture) offset */
@@ -112,16 +174,26 @@ typedef struct _NTASI_T8152_AFK_SLOT {
     BOOLEAN   Started;
 } NTASI_T8152_AFK_SLOT, *PNTASI_T8152_AFK_SLOT;
 
-/* Main T8152 adapter state (allocated when mem[0].Start == 0x310600000ULL) */
+/* Main adapter state (allocated when mem[0].Start is 0x310600000 or 0x390600000) */
 typedef struct _NTASI_AOP_T8152_STATE {
     PNTASI_AOP_ADAPTER Parent;
     WDFDEVICE          Device;
+    NTASI_T8152_BOARD_PROFILE Prof;
 
-    /* 12 mapped _CRS windows */
-    PVOID              Mapped[NTASI_T8152_RES_COUNT];
-    SIZE_T             MappedLength[NTASI_T8152_RES_COUNT];
-    ULONGLONG          MappedPhys[NTASI_T8152_RES_COUNT];
+    /* 12 (J804) or 13 (J813) mapped _CRS windows */
+    PVOID              Mapped[NTASI_T8152_RES_MAX];
+    SIZE_T             MappedLength[NTASI_T8152_RES_MAX];
+    ULONGLONG          MappedPhys[NTASI_T8152_RES_MAX];
     ULONG              ResourceCount;
+
+    /* RTKit and setup-port mailboxes */
+    NTASI_T8152_MBOX   Mbox;
+    NTASI_T8152_MBOX   SetupMbox;
+    struct ntasi_t8142_setup_eps SetupEps; /* J813: endpoints the EPMAP named */
+    ULONG              SetupApState;
+    ULONGLONG          AuraMediaCaps;      /* J813: J8MEDCAP answer (bit 0 audio) */
+    ULONG              McaRefCount;
+    BOOLEAN            LeapUp;
 
     /* Validated copy of RO handoff page */
     struct j804_audio_handoff Handoff;
@@ -261,6 +333,8 @@ VOID     AppleAopT8152RecordStreamDiag(PNTASI_AOP_T8152_STATE State,
 
 VOID     AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
                                        PNTASI_AOP_T8152_STATUS_REPORT Report);
+ULONG    AppleAopT8152CopyStatusReport(PNTASI_AOP_T8152_STATE State, PVOID Out,
+                                       SIZE_T OutLength);
 
 NTSTATUS AppleAopT8152SensorGetInfo(PNTASI_AOP_T8152_STATE State,
                                     PNTASI_AOP_SENSOR_BROKER_INFO OutInfo);

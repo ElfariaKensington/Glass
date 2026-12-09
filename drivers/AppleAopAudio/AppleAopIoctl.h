@@ -304,7 +304,9 @@ typedef struct _NTASI_AOP_PDM_PARAM_REPORT {
     UCHAR Coefficients[NTASI_AOP_IOCTL_COEFF_BYTES];
 } NTASI_AOP_PDM_PARAM_REPORT, *PNTASI_AOP_PDM_PARAM_REPORT;
 
-#define NTASI_AOP_T8152_STATUS_VERSION   1u
+/* V2 appends the board fields below; V1 consumers pass the V1 size and get
+ * the V1 prefix (NTASI_AOP_T8152_STATUS_V1_SIZE). */
+#define NTASI_AOP_T8152_STATUS_VERSION   2u
 #define NTASI_AOP_T8152_STATUS_SIGNATURE 0x38353154u /* "T158" */
 
 typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
@@ -373,7 +375,32 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     BaseNsTxOwner;
     ULONG     BaseNsRxOwner;
     ULONG     PmgrBaseNsWord;
+
+    /* ---- V2 ---- */
+    ULONG     Board;              /* 0 = J804 (T8152), 1 = J813 (T8142) */
+    ULONG     AmpCount;
+    ULONGLONG AuraMediaCaps;      /* J813: J8MEDCAP x1 (bit 0 audio); high word set = no ack */
+    ULONG     MboxStatus;         /* counted FIFO status / ASC v4 I2A>>16 | A2I&0xffff0000 */
+    ULONG     SetupMboxStatus;
+    ULONG     SetupApState;       /* setup-port AP power (0x20 = on) */
+    ULONG     SetupEpCount;       /* J813: endpoints the setup EPMAP named */
+    ULONG     SetupEpReadyMask;   /* bit k: SetupEps[k] got its rings */
+    UCHAR     SetupEps[16];
+    ULONG     McaRefCount;
+    UCHAR     LeapUp;
+    UCHAR     SpeakerOutputPermitted; /* J813: always 0 */
+    UCHAR     Reserved4[2];
+    ULONG     HandoffExtMagic;
+    ULONG     HandoffDartMappedMask;  /* J813 Aura: bit n = stream n of {0, 1, 8, 11} */
+    ULONG     HandoffDartProtect;
+    ULONG     HandoffDartTcr[4];
+    ULONG     HandoffDartTtbr[4];
+    ULONGLONG HandoffLeapDva;
+    ULONG     StreamDiag[8];
 } NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
+
+#define NTASI_AOP_T8152_STATUS_V1_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, Board))
 
 /* ---- T8152 AOP Sensor Broker payloads (0x804..0x806) -------------------- */
 

@@ -499,17 +499,16 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             status = STATUS_NOT_SUPPORTED;
             break;
         }
-        if (OutputLength < sizeof(*report)) {
+        if (OutputLength < NTASI_AOP_T8152_STATUS_V1_SIZE) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*report),
+        status = WdfRequestRetrieveOutputBuffer(Request, NTASI_AOP_T8152_STATUS_V1_SIZE,
                                                 (PVOID *)&report, NULL);
         if (!NT_SUCCESS(status))
             break;
 
-        AppleAopT8152FillStatusReport(adapter->T8152, report);
-        written = sizeof(*report);
+        written = AppleAopT8152CopyStatusReport(adapter->T8152, report, OutputLength);
         status = STATUS_SUCCESS;
         break;
     }
