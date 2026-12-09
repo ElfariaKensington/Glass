@@ -3198,6 +3198,21 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
             AgxwG17rWriteSetRootCounts(st, key);
             AgxwG17rWriteBoot2Counts(st, key);
             AgxwG17rWriteIrqCounts(st, Adapter, key);
+            {
+                /* Display: flips that named a non-primary (DirectFlip or
+                 * independent flip of an ordinary shared allocation; see
+                 * TunableScanoutPrimaryOnly), and the policy in force. */
+                ULONG nonPrimary = (ULONG)InterlockedCompareExchange(
+                    &Adapter->DisplayNonPrimaryScanoutCount, 0, 0);
+                ULONG policy = (ULONG)InterlockedCompareExchange(
+                    &Adapter->TunableScanoutPrimaryOnly, 0, 0);
+                RtlInitUnicodeString(&name, L"AgxwDisplayNonPrimaryScanouts");
+                (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &nonPrimary,
+                                    (ULONG)sizeof(nonPrimary));
+                RtlInitUnicodeString(&name, L"AgxwScanoutPrimaryOnlyApplied");
+                (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &policy,
+                                    (ULONG)sizeof(policy));
+            }
             AgxwG17rWriteHangDiag(st, Adapter, key);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
