@@ -305,9 +305,33 @@ typedef struct _NTASI_AOP_PDM_PARAM_REPORT {
 } NTASI_AOP_PDM_PARAM_REPORT, *PNTASI_AOP_PDM_PARAM_REPORT;
 
 /* V2 appends the board fields below; V1 consumers pass the V1 size and get
- * the V1 prefix (NTASI_AOP_T8152_STATUS_V1_SIZE). */
-#define NTASI_AOP_T8152_STATUS_VERSION   2u
+ * the V1 prefix (NTASI_AOP_T8152_STATUS_V1_SIZE). V3 appends render-stream
+ * diagnostics; V2 consumers pass NTASI_AOP_T8152_STATUS_V2_SIZE. */
+#define NTASI_AOP_T8152_STATUS_VERSION   3u
 #define NTASI_AOP_T8152_STATUS_SIGNATURE 0x38353154u /* "T158" */
+
+/* One ACX render stream as the DMA pump sees it (status V3 RenderDiag). */
+typedef struct _NTASI_AOP_RENDER_DIAG {
+    UCHAR     Present;           /* an ACX stream object exists */
+    UCHAR     Running;           /* between EvtAcxStreamRun and Pause */
+    UCHAR     ClientPacketValid; /* the OS has called SetRenderPacket */
+    UCHAR     EosSeen;
+    ULONG     RunCount;
+    LONG      RunStatus;         /* NTSTATUS of the newest Run */
+    ULONG     PacketCount;
+    ULONG     PacketSize;
+    ULONG     FrameBytes;
+    ULONG     CurrentPacket;     /* advances with playback */
+    ULONG     LastClientPacket;
+    ULONG     SetPacketCalls;
+    ULONG     SetPacketLast;
+    LONG      SetPacketLastStatus;
+    ULONG     LastFetchFrames;   /* frames the newest DMA period took */
+    ULONGLONG FetchCalls;
+    ULONGLONG FramesTransferred; /* the position the OS sees */
+    ULONGLONG UnderrunFrames;    /* played as silence: packet not released */
+    ULONGLONG DmaPeriods;        /* hardware TX periods completed */
+} NTASI_AOP_RENDER_DIAG, *PNTASI_AOP_RENDER_DIAG;
 
 typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG Version;
@@ -397,10 +421,15 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     HandoffDartTtbr[4];
     ULONGLONG HandoffLeapDva;
     ULONG     StreamDiag[8];
+
+    /* ---- V3 ---- */
+    NTASI_AOP_RENDER_DIAG RenderDiag[2]; /* 0 speakers, 1 headphones (both boards) */
 } NTASI_AOP_T8152_STATUS_REPORT, *PNTASI_AOP_T8152_STATUS_REPORT;
 
 #define NTASI_AOP_T8152_STATUS_V1_SIZE \
     ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, Board))
+#define NTASI_AOP_T8152_STATUS_V2_SIZE \
+    ((ULONG)FIELD_OFFSET(NTASI_AOP_T8152_STATUS_REPORT, RenderDiag))
 
 /* ---- T8152 AOP Sensor Broker payloads (0x804..0x806) -------------------- */
 

@@ -149,6 +149,16 @@ typedef struct _NTASI_T8152_ACX_STREAM_HOOK {
     ULONGLONG FramesTransferred;
     ULONGLONG LastPacketQpc;
     BOOLEAN   Running;
+
+    /* Render diagnostics (status V3 RenderDiag) */
+    ULONGLONG FetchCalls;       /* DMA periods that asked this stream for data */
+    ULONGLONG UnderrunFrames;   /* frames played as silence: packet not released */
+    ULONG     LastFetchFrames;  /* frames taken by the newest fetch */
+    ULONG     SetPacketCalls;   /* EvtAcxStreamSetRenderPacket calls */
+    ULONG     SetPacketLast;
+    LONG      SetPacketLastStatus;
+    ULONG     RunCount;
+    LONG      RunStatus;        /* NTSTATUS of the newest EvtAcxStreamRun */
 } NTASI_T8152_ACX_STREAM_HOOK, *PNTASI_T8152_ACX_STREAM_HOOK;
 
 /* Per-endpoint AOP audio service tracking */

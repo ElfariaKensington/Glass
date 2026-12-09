@@ -28,7 +28,8 @@
  *      SDZ_MODE register written, or the fixed 250-BCLK ratio not programmed
  *      (the amps then report a bad TDM clock and trip on the first stream).
  *  10. The speaker output gate opens on J813 for any registry value.
- *  11. The stereo -> 4-slot speaker frame is not L,R,L,R.
+ *  11. The stereo -> 4-slot speaker frame is not L,R,L,R, or not S24_LE (the
+ *      serializer sends the low 24 bits; MSB-aligned words are noise).
  */
 
 #include <assert.h>
@@ -294,10 +295,11 @@ static void test_spkr_frames(void)
 
     memset(out, 0x55, sizeof(out));
     ntasi_t8142_convert_to_spkr_frames((const uint8_t *)stereo16, out, 2u, 16u);
-    assert(out[0] == 0x12340000 && out[2] == 0x12340000);
-    assert((uint32_t)out[1] == 0xF0000000u && (uint32_t)out[3] == 0xF0000000u);
-    assert(out[4] == 0x00010000 && out[6] == 0x00010000);
-    assert(out[5] == 0x00020000 && out[7] == 0x00020000);
+    /* S24_LE words, L, R, L, R. */
+    assert(out[0] == 0x00123400 && out[2] == 0x00123400);
+    assert((uint32_t)out[1] == 0xFFF00000u && (uint32_t)out[3] == 0xFFF00000u);
+    assert(out[4] == 0x00000100 && out[6] == 0x00000100);
+    assert(out[5] == 0x00000200 && out[7] == 0x00000200);
 }
 
 int main(void)

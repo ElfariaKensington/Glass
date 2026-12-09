@@ -4175,6 +4175,37 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     Adapter->HardwareReady = FALSE;
 }
 
+/* V3: one render stream's pump state. Caller holds DmaLock. */
+static VOID T8152FillRenderDiagLocked(PNTASI_AOP_T8152_STATE State,
+                                      NTASI_T8152_STREAM_KIND Kind,
+                                      PNTASI_T8152_DMA_CHANNEL Ch,
+                                      PNTASI_AOP_RENDER_DIAG D)
+{
+    PNTASI_T8152_ACX_STREAM_HOOK h = State->StreamHooks[Kind];
+
+    D->DmaPeriods = Ch->PeriodsCompleted;
+    if (h == NULL)
+        return;
+    D->Present = 1u;
+    D->Running = h->Running ? 1u : 0u;
+    D->ClientPacketValid = h->ClientPacketValid ? 1u : 0u;
+    D->EosSeen = h->EosSeen ? 1u : 0u;
+    D->RunCount = h->RunCount;
+    D->RunStatus = h->RunStatus;
+    D->PacketCount = h->PacketCount;
+    D->PacketSize = h->PacketSize;
+    D->FrameBytes = h->FrameBytes;
+    D->CurrentPacket = h->CurrentPacket;
+    D->LastClientPacket = h->LastClientPacket;
+    D->SetPacketCalls = h->SetPacketCalls;
+    D->SetPacketLast = h->SetPacketLast;
+    D->SetPacketLastStatus = h->SetPacketLastStatus;
+    D->LastFetchFrames = h->LastFetchFrames;
+    D->FetchCalls = h->FetchCalls;
+    D->FramesTransferred = h->FramesTransferred;
+    D->UnderrunFrames = h->UnderrunFrames;
+}
+
 VOID AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
                                    PNTASI_AOP_T8152_STATUS_REPORT Report)
 {
@@ -4243,6 +4274,8 @@ VOID AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
     Report->DmaTimerTicks = State->DmaTimerTicks;
     Report->BaseNsTxOwner = State->BaseNsArbiter.tx_owner_ch;
     Report->BaseNsRxOwner = State->BaseNsArbiter.rx_owner_ch;
+    T8152FillRenderDiagLocked(State, NtasiT8152StreamSpkr, &State->ChSpkr, &Report->RenderDiag[0]);
+    T8152FillRenderDiagLocked(State, NtasiT8152StreamCout, &State->ChCout, &Report->RenderDiag[1]);
     WdfSpinLockRelease(State->DmaLock);
 
     Report->AmpsReady = State->AmpsReady ? 1u : 0u;
