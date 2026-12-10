@@ -113,26 +113,6 @@ AppleAdtStrEq(const char *a, size_t maxA, const char *b)
     return (i == maxA) || (a[i] == '\0');
 }
 
-static __inline int
-AppleAdtBufContainsStr(const uint8_t *buf, size_t len, const char *needle)
-{
-    size_t nlen = 0;
-    while (needle[nlen] != '\0')
-        nlen++;
-    if (nlen == 0u || len < nlen)
-        return 0;
-    for (size_t i = 0; i + nlen <= len; ++i) {
-        size_t j = 0;
-        for (; j < nlen; ++j) {
-            if (buf[i + j] != (uint8_t)needle[j])
-                break;
-        }
-        if (j == nlen)
-            return 1;
-    }
-    return 0;
-}
-
 static __inline uint32_t
 AppleAdtMapBytesForChip(uint32_t chipId)
 {
@@ -303,38 +283,8 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
     return AppleAdtWalkNodeGeneric(&ctx, &pos, 0u);
 }
 
-static int
-AppleAdtChipIdCallback(
-    const char *const *path,
-    const uint32_t *pathLen,
-    uint32_t depth,
-    const char *propName,
-    const uint8_t *propVal,
-    uint32_t propSize,
-    uint32_t propRawSize,
-    void *userCtx)
-{
-    uint32_t *outChipId = (uint32_t *)userCtx;
-    (void)propRawSize;
-
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
-        AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
-        uint32_t id = AppleAdtRd32(propVal);
-        if (id >= 0x6000u && id <= 0xFFFFu) {
-            *outChipId = id;
-            return 0; /* stop walking immediately */
-        }
-    }
-    return 1;
-}
-
-/*
- * Detect the Apple Silicon SoC chip ID from the live ADT (/chosen/chip-id
- * first via bounded structural walk, then /arm-io compatible string fallback).
- * Returns 0 when the buffer is not a valid ADT or does not match a known SoC.
- */
-static __inline uint32_t
-AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
+static uint32_t
+AppleAdtChipIdFromCompatible(const uint8_t *value, uint32_t size)
 {
     static const struct {
         const char *Compat;
@@ -361,6 +311,63 @@ AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
         { "arm-io,t6000", 0x6000u },
     };
 
+    for (size_t i = 0; i < sizeof(kArmIoChips) / sizeof(kArmIoChips[0]); ++i) {
+        uint32_t start = 0u;
+        for (uint32_t end = 0u; end < size; ++end) {
+            if (value[end] != 0u)
+                continue;
+            if (AppleAdtStrEq((const char *)value + start, end - start, kArmIoChips[i].Compat))
+                return kArmIoChips[i].ChipId;
+            start = end + 1u;
+        }
+    }
+    return 0u;
+}
+
+typedef struct _APPLE_ADT_CHIP_ID_QUERY {
+    uint32_t Chosen;
+    uint32_t Compatible;
+} APPLE_ADT_CHIP_ID_QUERY;
+
+static int
+AppleAdtChipIdCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_CHIP_ID_QUERY *query = (APPLE_ADT_CHIP_ID_QUERY *)userCtx;
+    (void)propRawSize;
+
+    if (depth != 1u)
+        return 1;
+    if (AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+        AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+        uint32_t id = AppleAdtRd32(propVal);
+        if (id >= 0x6000u && id <= 0xFFFFu) {
+            query->Chosen = id;
+            return 0;
+        }
+    } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+               AppleAdtStrEq(propName, 32u, "compatible")) {
+        query->Compatible = AppleAdtChipIdFromCompatible(propVal, propSize);
+    }
+    return 1;
+}
+
+/*
+ * Prefer /chosen/chip-id and fall back to /arm-io/compatible.
+ * A probed prefix may end after a valid property and before the full tree.
+ */
+static __inline uint32_t
+AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
+{
+    APPLE_ADT_CHIP_ID_QUERY query = {0u, 0u};
+
     if (!buf || size < 64u)
         return 0u;
 
@@ -369,16 +376,8 @@ AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
     if (nProps == 0u || nProps >= 128u || nChildren == 0u || nChildren >= 128u)
         return 0u;
 
-    uint32_t chosenChipId = 0u;
-    (void)AppleAdtWalkProps(buf, size, AppleAdtChipIdCallback, &chosenChipId);
-    if (chosenChipId != 0u)
-        return chosenChipId;
-
-    for (size_t i = 0; i < sizeof(kArmIoChips) / sizeof(kArmIoChips[0]); ++i) {
-        if (AppleAdtBufContainsStr(buf, size, kArmIoChips[i].Compat))
-            return kArmIoChips[i].ChipId;
-    }
-    return 0u;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtChipIdCallback, &query);
+    return query.Chosen != 0u ? query.Chosen : query.Compatible;
 }
 
 typedef struct _APPLE_ADT_ARMIO_SEG_QUERY {
