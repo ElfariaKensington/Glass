@@ -154,18 +154,18 @@ flowchart TB
 [^extfw]: Requires user-extracted macOS firmware staged outside source control (Broadcom wireless under `C:\NTASI\wireless\manifest.json`, MTP trackpad `tpmtfw.bin` via `FirmwarePath`).
 
 <details>
-<summary><strong>Reference &amp; Bring-up Targets (M5 Pro <code>j714s</code> &amp; M2 Pro <code>j414s</code>)</strong></summary>
+<summary><strong>Reference &amp; Bring-up Targets (M5 Pro <code>j714s</code>, M3 Pro <code>j514s</code> &amp; M2 Pro <code>j414s</code>)</strong></summary>
 
-| Subsystem | M5 Pro MacBook Pro (`j714s` / `T6050`) | M2 Pro MacBook Pro (`j414s` / `T6020`) |
-| :--- | :--- | :--- |
-| **Boot & Storage** | 🟡 WinPE / read-only `AppleNvme` default | ✅ Internal NVMe (`AppleNvme`) |
-| **Interrupts & SMP** | 🟡 Native AIC/FIQ (17/18 CPUs) | ✅ `AicHal` + AIC2 |
-| **Display & GPU** | 🟡 iBoot framebuffer (no DCP driver) | 🟡 `AppleDisplay` + G14S WDDM bring-up |
-| **Input** | ✅ `AppleMtpHid` (M5 profile) | ✅ `AppleMtpHid` / `AppleSpiHid` |
-| **USB / Networking** | 🟡 USB installer + Realtek USB Ethernet; N1 drivers built | 🟡 Left/right xHCI + USB4; Broadcom Wi-Fi/BT WIP; `AppleSdHost` GL9755 |
-| **Power & SMC** | 🟡 SMC / Battery / PEP profile built | ✅ `AppleSmcBattery`, `AppleKbdBacklight`, SMC/Lid |
+| Subsystem | M5 Pro MacBook Pro (`j714s` / `T6050`) | M3 Pro MacBook Pro (`j514s` / `T6030`) | M2 Pro MacBook Pro (`j414s` / `T6020`) |
+| :--- | :--- | :--- | :--- |
+| **Boot & Storage** | 🟡 WinPE / read-only `AppleNvme` default | ✅ Internal NVMe (`AppleNvme`) | ✅ Internal NVMe (`AppleNvme`) |
+| **Interrupts & SMP** | 🟡 Native AIC/FIQ (17/18 CPUs) | ✅ `AicHal` + AIC3 | ✅ `AicHal` + AIC2 |
+| **Display & GPU** | 🟡 iBoot framebuffer (no DCP driver) | 🟡 Internal display; G15S WDDM bring-up | 🟡 `AppleDisplay` + G14S WDDM bring-up |
+| **Input** | ✅ `AppleMtpHid` (M5 profile) | ✅ `AppleMtpHid` | ✅ `AppleMtpHid` / `AppleSpiHid` |
+| **USB / Networking** | 🟡 USB installer + Realtek USB Ethernet; N1 drivers built | ✅ USB-C host (`AppleTypeC`); BCM4388 Wi-Fi/BT (`AppleBcmWifi` / `AppleBcmBluetooth`) | 🟡 Left/right xHCI + USB4; Broadcom Wi-Fi/BT WIP; `AppleSdHost` GL9755 |
+| **Power & SMC** | 🟡 SMC / Battery / PEP profile built | 🟡 `AppleSmcBattery`, `AppleCpuFreqPep`; no standby yet | ✅ `AppleSmcBattery`, `AppleKbdBacklight`, SMC/Lid |
 
-See [`targets/j714s/windows/README.md`](targets/j714s/windows/README.md) and [`targets/j414s/`](targets/j414s/) for profile-specific details.
+See [`targets/j714s/windows/README.md`](targets/j714s/windows/README.md), [`targets/j514s/README.md`](targets/j514s/README.md) and [`targets/j414s/`](targets/j414s/) for profile-specific details.
 
 </details>
 
