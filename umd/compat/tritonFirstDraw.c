@@ -17,6 +17,11 @@
 #include "tritonFirstDraw.h"
 
 #define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
+static const WCHAR *const g_fd_device_keys[] = {
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6030\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
+};
 #define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
@@ -66,15 +71,18 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
     LONG status;
 
     (void)once; (void)param; (void)ctx;
-    g_fd_step = "open Enum\\ACPI\\AURA8171\\0";
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_DEVICE_KEY, 0,
-                           KEY_QUERY_VALUE, &key);
-    if (status == ERROR_SUCCESS) {
-        g_fd_step = "read Driver";
-        size = sizeof(driver);
-        status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
-                              driver, &size);
-        RegCloseKey(key);
+    g_fd_step = "open Enum\\ACPI\\AURA*\\0";
+    status = ERROR_FILE_NOT_FOUND;
+    for (size_t i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
+                          KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            size = sizeof(driver);
+            status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
+                                  driver, &size);
+            RegCloseKey(key);
+            if (status == ERROR_SUCCESS)
+                break;
+        }
     }
     if (status == ERROR_SUCCESS &&
         (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||

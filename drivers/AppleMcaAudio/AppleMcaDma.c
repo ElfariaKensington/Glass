@@ -172,8 +172,11 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
     PHYSICAL_ADDRESS low;
     PHYSICAL_ADDRESS high;
     PHYSICAL_ADDRESS boundary;
+    PHYSICAL_ADDRESS raw_physical;
     PHYSICAL_ADDRESS physical;
     ULONG raw_length = Bytes + (ULONG)NTASI_MCA_DART_PAGE_SIZE;
+    ULONG64 aligned_physical;
+    ULONG delta;
     PUCHAR aligned;
 
     low.QuadPart = 0;
@@ -188,16 +191,20 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
     Adapter->DmaArenaRawLength = raw_length;
     RtlZeroMemory(Adapter->DmaArenaRaw, raw_length);
 
-    aligned = (PUCHAR)(ULONG_PTR)AppleMcaAlignUp64((ULONG64)(ULONG_PTR)Adapter->DmaArenaRaw,
-                                                   NTASI_MCA_DART_PAGE_SIZE);
+    /*
+     * Windows ARM64 runs with 4-KiB pages, so a contiguous allocation's base
+     * virtual address and base physical address need not agree modulo 16 KiB.
+     * Align the PHYSICAL address up to the 16-KiB DART granule and advance the
+     * virtual pointer by the same delta (always < 16 KiB, so within raw_length).
+     */
+    raw_physical = MmGetPhysicalAddress(Adapter->DmaArenaRaw);
+    aligned_physical = AppleMcaAlignUp64((ULONG64)raw_physical.QuadPart,
+                                         NTASI_MCA_DART_PAGE_SIZE);
+    delta = (ULONG)(aligned_physical - (ULONG64)raw_physical.QuadPart);
+    aligned = (PUCHAR)Adapter->DmaArenaRaw + delta;
     physical = MmGetPhysicalAddress(aligned);
-    if (((ULONG64)physical.QuadPart & (NTASI_MCA_DART_PAGE_SIZE - 1u)) != 0u) {
-        /*
-         * A virtually 16-KiB-aligned offset into a physically contiguous block
-         * is normally physically 16-KiB aligned too, because the block starts
-         * on a page boundary.  If it somehow is not, refuse: a table pointer
-         * that is off by a page points at somebody else's memory.
-         */
+    if ((ULONG64)physical.QuadPart != aligned_physical ||
+        ((ULONG64)physical.QuadPart & (NTASI_MCA_DART_PAGE_SIZE - 1u)) != 0u) {
         AppleMcaDmaFreeArena(Adapter);
         return STATUS_INVALID_ADDRESS;
     }
@@ -535,6 +542,23 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
     for (i = 0; i < count; i++) {
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
+    }
+
+    /*
+     * On MacBook Pro 14" (J314/J414/J514), the six amplifiers are split across
+     * MCA port 0 (left 3 amps on i2c1) and MCA port 1 (right 3 amps on i2c3),
+     * with complementary sdout_zero_mask masks so mca0 RXA ORs both ports' I/V
+     * sense streams onto a single 12-slot TDM bus (mca_fe_get_portmask).
+     */
+    if (Cap == &Adapter->Sense &&
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        ULONG port_mask =
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) |
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        AppleMcaWrite32(clusters,
+                        cl_off + ntasi_mca_capture_serdes_offset(Cap->Desc) +
+                            NTASI_MCA_REG_RX_SERDES_PORT,
+                        port_mask);
     }
 
     if (ntasi_mca_capture_dma_adapter(Cap->Desc, &adapter_offset, &adapter_value) !=
@@ -905,6 +929,13 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
     }
+    /* Match mca_fe_set_fmt(I2S | IB_IF): clear BCLK_POL and LSB_FIRST. */
+    AppleMcaModify32(clusters,
+                     cl_off + ntasi_mca_render_serdes_offset(ren->Desc) +
+                         NTASI_MCA_REG_TX_SERDES_CONF,
+                     NTASI_MCA_SERDES_CONF_BCLK_POL |
+                         NTASI_MCA_SERDES_CONF_LSB_FIRST,
+                     0u);
 
     if (ntasi_mca_render_dma_adapter_duplex(
             ren->Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE],
@@ -1036,6 +1067,14 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
     }
+    if (NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        ULONG right_off =
+            ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        for (i = 0; i < count; i++) {
+            AppleMcaModify32(clusters, right_off + plan[i].offset, plan[i].mask,
+                             plan[i].value);
+        }
+    }
 
     if (ntasi_mca_render_serdes_enable(Auth, ren->Desc, &enable) !=
         NTASI_MCA_RENDER_OK) {
@@ -1086,6 +1125,13 @@ NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
     AppleMcaModify32(clusters,
                      ntasi_mca_cluster_offset(ren->Desc->cluster) + connect.offset,
                      connect.mask, connect.value);
+    if (NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        AppleMcaModify32(
+            clusters,
+            ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                connect.offset,
+            connect.mask, connect.value);
+    }
     Adapter->Telemetry.RenderPortConnected = TRUE;
     return STATUS_SUCCESS;
 #else
@@ -1128,6 +1174,13 @@ VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
         ntasi_mca_render_build_port_disable(ren->Desc, &disable);
         AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
                          disable.value);
+        if (NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+            AppleMcaModify32(
+                clusters,
+                ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                    disable.offset,
+                disable.mask, disable.value);
+        }
         Adapter->Telemetry.RenderPortConnected = FALSE;
 
         ntasi_mca_render_serdes_disable(ren->Desc, &disable);

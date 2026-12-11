@@ -174,10 +174,14 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_DIRECT_SESSION_ERR_STATE;
+    uint32_t max_stride = (b->inherited.width * 4u + 127u) & ~127u;
     if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
          format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
         width != b->inherited.width || height != b->inherited.height ||
-        stride != b->inherited.stride || width == 0 || height == 0 ||
+        (stride != b->inherited.stride &&
+         (stride < b->inherited.stride || (stride & 63u) != 0u ||
+          stride > max_stride)) ||
+        width == 0 || height == 0 ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
         (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
         { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
@@ -207,6 +211,7 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     memset(f, 0, sizeof(*f));
     f->token = b->next_token++;
     f->fb = b->inherited;
+    f->fb.stride = stride;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
     f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10

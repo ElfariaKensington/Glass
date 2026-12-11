@@ -91,4 +91,10 @@ int agxw_unified_resources_with_pool(
 int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out);
+/* J514s (T6030, G15S) unified _CRS validation: 2 MMIO (SGX, GFX-ASC) +
+ * 7 Cacheable iBoot carveouts + 7 J514s display windows + 0..2 interrupts
+ * (agx_mbox 835, dcp_mbox 592). */
+int agxw_j514s_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
+    void *context, struct agxw_unified_inventory *out);
 #endif

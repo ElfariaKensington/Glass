@@ -848,6 +848,7 @@ tritonAllocateDirectScanout(PTRITON_DEVICE pD,
                             uint64_t allocation_size,
                             uint64_t standard_desc,
                             UINT vidpn_source_id,
+                            BOOL pitch_align128,
                             D3DKMT_HANDLE *out_km_resource,
                             D3DKMT_HANDLE *out_allocation)
 {
@@ -882,7 +883,8 @@ tritonAllocateDirectScanout(PTRITON_DEVICE pD,
     allocation_private.size = allocation_size;
     allocation_private.flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
                                AGXW_ALLOC_DIRECT_SCANOUT |
-                               AGXW_ALLOC_NO_CPU_MAP;
+                               AGXW_ALLOC_NO_CPU_MAP |
+                               (pitch_align128 ? AGXW_ALLOC_PITCH_ALIGN128 : 0u);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     allocation_private.reserved = standard_desc;
 
@@ -959,7 +961,7 @@ tritonRunDirectScanoutProbe(PTRITON_DEVICE pD,
         return E_INVALIDARG;
 
     allocate_hr = tritonAllocateDirectScanout(
-        pD, hRTResource, allocation_size, standard_desc, 0u,
+        pD, hRTResource, allocation_size, standard_desc, 0u, FALSE,
         &km_resource, &allocation);
     if (SUCCEEDED(allocate_hr)) {
         memset(&desc, 0, sizeof(desc));
@@ -1094,11 +1096,10 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,
                                 &standard_desc) != 0)
         return DXGI_ERROR_UNSUPPORTED;
-    /* Enable zero-copy direct scanout for tight 128-byte-aligned linear BGRA
-     * primaries (width % 32 == 0, matching J813 2560x1664 = 10240 B/row =
-     * 80 * AIL_CACHELINE). Other widths fall back cleanly to standard primary. */
+    /* Enable zero-copy direct scanout for linear BGRA primaries. Widths not
+     * divisible by 32 (e.g. J514s 3024x1964) use 128-byte-aligned rows
+     * (12160 B/row = 95 * AIL_CACHELINE = 190 * 64 B DCP stride). */
     scanout_candidate = primary &&
-        ((desc.Width & 31u) == 0u) &&
         tritonIsDirectScanoutCandidate(args, desc.Width, desc.Height, usage);
     /* primary_desc=1 on the back buffers proves DXGI accepted a flip-model
      * composition target; primary_desc=0 means it is still on blt-model. */
@@ -1146,7 +1147,10 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
     if (linear_candidate) {
-        scanout_row_bytes = (uint64_t)desc.Width * 4u;
+        BOOL pitch_align128 = (desc.Width & 31u) != 0u;
+        scanout_row_bytes = pitch_align128
+            ? (((uint64_t)desc.Width * 4u + 127u) & ~(uint64_t)127u)
+            : (uint64_t)desc.Width * 4u;
         if (desc.Height > UINT64_MAX / scanout_row_bytes)
             return DXGI_ERROR_UNSUPPORTED;
         scanout_used_bytes = scanout_row_bytes * (uint64_t)desc.Height;
@@ -1157,6 +1161,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (linear_candidate) {
         ID3D11Resource *borrowed_resource = NULL;
         uint64_t measured_size = 0u;
+        BOOL pitch_align128 = (desc.Width & 31u) != 0u;
 
         if (scanout_used_bytes >
             UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK)
@@ -1166,7 +1171,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK;
         hr = tritonAllocateDirectScanout(
             pD, hRTResource, allocation_size, standard_desc,
-            args->pPrimaryDesc->VidPnSourceId,
+            args->pPrimaryDesc->VidPnSourceId, pitch_align128,
             &native_km_resource, &native_allocation);
         if (FAILED(hr))
             return hr;

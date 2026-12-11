@@ -50,6 +50,12 @@ flags=(
     /DACX_VERSION_MAJOR=1 /DACX_VERSION_MINOR=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
+if [[ "${NTASI_TARGET_J514S:-0}" == "1" ]]; then
+    flags+=(/DNTASI_TARGET_J514S=1)
+fi
+if [[ -n "${EXTRA_CFLAGS:-}" ]]; then
+    flags+=(${=EXTRA_CFLAGS})
+fi
 # The eight *Core.c units are the host-tested seams.  AppleI2cCore.c is reused
 # from ../AppleI2c and AppleDart{,Runtime}Core.c from ../AppleDart, following
 # the AppleSmc precedent of compiling a sibling driver's core directly rather
@@ -67,6 +73,7 @@ sources=(
     "$driver/AppleMcaDmaCore.c"
     "$driver/AppleMcaCaptureCore.c"
     "$driver/AppleMcaRenderCore.c"
+    "$driver/AppleMcaCrossoverCore.c"
     "$driver/AppleMcaHw.c"
     "$driver/AppleMcaSpeakerSafety.c"
     "$driver/AppleMcaAmp.c"

@@ -5177,6 +5177,20 @@ BOOLEAN AgxwReferenceDisplayAllocation(
 }
 
 _Use_decl_annotations_
+ULONG AgxwDisplayAllocationStride(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return 0u;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || allocation->Width == 0u)
+        return 0u;
+    return agxw_alloc_pitch(allocation->Width, allocation->Plan.flags);
+}
+
+_Use_decl_annotations_
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
 {

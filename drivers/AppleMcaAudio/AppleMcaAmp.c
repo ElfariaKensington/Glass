@@ -102,26 +102,33 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
         const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         UCHAR value = 0;
+        ULONG attempt;
 
         if (bus == NULL)
             continue;
 
-        if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0)))
-            continue;
+        for (attempt = 0; attempt < 2u; attempt++) {
+            if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0))) {
+                KeStallExecutionProcessor(2000);
+                continue;
+            }
+            /*
+             * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
+             * plausible value cannot come from a stale cache, and reading it has no
+             * side effects.  A raw 0 means "no reading yet", which still proves the
+             * part acknowledged.
+             */
+            if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_TEMP, &value))) {
+                Adapter->Telemetry.AmpProbeMask |= (1u << i);
+                Adapter->Telemetry.AmpTemp[i] = value;
 
-        /*
-         * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
-         * plausible value cannot come from a stale cache, and reading it has no
-         * side effects.  A raw 0 means "no reading yet", which still proves the
-         * part acknowledged.
-         */
-        if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS2764_REG_TEMP,
-                                         &value))) {
-            Adapter->Telemetry.AmpProbeMask |= (1u << i);
-            Adapter->Telemetry.AmpTemp[i] = value;
-
-            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS2764_REG_INT_LTCH0,
-                                     &Adapter->Telemetry.AmpLatchedFault[i]);
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                         NTASI_TAS2764_REG_INT_LTCH0,
+                                         &Adapter->Telemetry.AmpLatchedFault[i]);
+                break;
+            }
+            KeStallExecutionProcessor(2000);
         }
     }
 

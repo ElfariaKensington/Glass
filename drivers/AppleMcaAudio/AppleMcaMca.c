@@ -58,8 +58,12 @@ NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 R
     if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
         return STATUS_INVALID_PARAMETER;
 
-    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, NTASI_NCO_J414S_REF_HZ, Rate,
-                                     &regs);
+    {
+        ULONG64 ref_hz = (Adapter->NcoRefHz != 0u) ? Adapter->NcoRefHz
+                                                   : NTASI_NCO_J414S_REF_HZ;
+
+        rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, ref_hz, Rate, &regs);
+    }
     if (rc != NTASI_NCO_OK)
         return STATUS_NOT_SUPPORTED;
 
@@ -320,8 +324,17 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
          * bit clock (mca0a carries internal-bclk-loopback) and needs it from
          * device start, and clocks alone carry no audio.
          */
-        if (ntasi_mca_port_data_sel_txa(cl, &data_sel) != NTASI_MCA_OK ||
-            ntasi_mca_port_clock_sel(cl, &clock_sel) != NTASI_MCA_OK)
+        /*
+         * Port routing (mca_be_startup): on MacBook Pro 14" (J314/J414/J514),
+         * frontend cluster 0 (mca0 TXA0/RXA0) drives BOTH backend ports --
+         * port 0 (left 3 amps on i2c1) and port 1 (right 3 amps on i2c3) --
+         * using frontend 0's TXA data and bit/frame clocks.  Routing port 1
+         * to cluster 1's own idle TXA(1) leaves the right speakers silent.
+         */
+        if (ntasi_mca_port_data_sel_txa(NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
+                                        &data_sel) != NTASI_MCA_OK ||
+            ntasi_mca_port_clock_sel(NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
+                                     &clock_sel) != NTASI_MCA_OK)
             return STATUS_INVALID_PARAMETER;
 
         AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_DATA_SEL, data_sel);

@@ -1314,15 +1314,21 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     surface_bytes = (uint64_t)Adapter->DisplayScanoutCaps.stride *
                     Adapter->DisplayScanoutCaps.height;
-    if (surface_bytes == 0u ||
-        surface_bytes > (uint64_t)MAXULONG_PTR -
-                            (AGXW_DISPLAY_NATIVE_PAGE_SIZE - 1u)) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto DirectFailure;
+    {
+        uint32_t max_stride =
+            (Adapter->DisplayScanoutCaps.stride + 127u) & ~127u;
+        uint64_t max_surface_bytes =
+            (uint64_t)max_stride * Adapter->DisplayScanoutCaps.height;
+        if (surface_bytes == 0u || max_surface_bytes == 0u ||
+            max_surface_bytes > (uint64_t)MAXULONG_PTR -
+                                    (AGXW_DISPLAY_NATIVE_PAGE_SIZE - 1u)) {
+            status = STATUS_INTEGER_OVERFLOW;
+            goto DirectFailure;
+        }
+        reference_capacity = (SIZE_T)(
+            (max_surface_bytes + AGXW_DISPLAY_NATIVE_PAGE_SIZE - 1u) /
+            AGXW_DISPLAY_NATIVE_PAGE_SIZE);
     }
-    reference_capacity = (SIZE_T)(
-        (surface_bytes + AGXW_DISPLAY_NATIVE_PAGE_SIZE - 1u) /
-        AGXW_DISPLAY_NATIVE_PAGE_SIZE);
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         PAGXW_DISPLAY_SCANOUT_SURFACE surface =
             &Adapter->DisplayScanoutSurfaces[index];
@@ -3400,8 +3406,10 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     (VOID)InterlockedIncrement(&Adapter->DisplayGetOrMapAttemptCount);
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING, AGXW_DISPLAY_GET_OR_MAP_STAGE_ENTRY);
-    length = (uint64_t)Adapter->DisplayScanoutCaps.stride *
-             Adapter->DisplayScanoutCaps.height;
+    uint32_t scanout_stride = AgxwDisplayAllocationStride(Adapter, View->Allocation);
+    if (scanout_stride == 0u)
+        scanout_stride = Adapter->DisplayScanoutCaps.stride;
+    length = (uint64_t)scanout_stride * Adapter->DisplayScanoutCaps.height;
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING,
         AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
@@ -3419,9 +3427,12 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
      * snapshot slots: never matched by (allocation, address) below, never
      * mapped here. */
     if (AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation)) {
+        uint64_t snap_length =
+            (uint64_t)Adapter->DisplayScanoutCaps.stride *
+            Adapter->DisplayScanoutCaps.height;
         return AgxwDisplayRefillSnapshotSlot(
             Adapter, View, PrimaryAddress, Generation, SetAddressFlags,
-            (SIZE_T)length, SurfaceOut);
+            (SIZE_T)snap_length, SurfaceOut);
     }
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         surface = &Adapter->DisplayScanoutSurfaces[index];
@@ -3520,7 +3531,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     status = Adapter->DisplayScanoutInterface.MapScanout(
         Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
         surface->PhysicalPages, (uint32_t)reference_count,
-        View->Width, View->Height, Adapter->DisplayScanoutCaps.stride,
+        View->Width, View->Height, scanout_stride,
         (View->Format == D3DDDIFMT_A2R10G10B10)
             ? APPLE_DISPLAY_FMT_X2R10G10B10
             : APPLE_DISPLAY_FMT_BGRA8888,
@@ -3544,7 +3555,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     surface->Size = length;
     surface->Width = View->Width;
     surface->Height = View->Height;
-    surface->Stride = Adapter->DisplayScanoutCaps.stride;
+    surface->Stride = scanout_stride;
     surface->Format = View->Format;
     surface->LastUseGeneration = Generation;
     View->Allocation = NULL; /* transfer the DIRQL allocation reference */
@@ -3559,7 +3570,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     if (AgxwDiagnosticsCountersEnabled(Adapter)) {
         (VOID)InterlockedExchange(
             &Adapter->DisplayScanoutLastStride,
-            (LONG)Adapter->DisplayScanoutCaps.stride);
+            (LONG)scanout_stride);
     }
     *SurfaceOut = surface;
     return AgxwDisplayGetOrMapResult(

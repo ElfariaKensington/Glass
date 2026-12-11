@@ -310,7 +310,6 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
              (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE) ||
          (alloc->flags &
           (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
-           AGXW_ALLOC_PITCH_ALIGN128 |
            AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
         return -1;
     }

@@ -69,6 +69,7 @@
 #define CONTEXT_MIN 1u
 #define CONTEXT_MAX 63u
 #define ROOT_MAGIC_G15C_26B123 UINT64_C(0x0c8a836f049604b8)
+#define ROOT_MAGIC_G15S_26B123 UINT64_C(0x0c8a836f039404b8)
 
 /* RTKit v12 (macOS 27.2 COPROC_PLACES_BUFFERS). */
 #define EP_MGMT 0u
@@ -199,6 +200,32 @@ static const struct g15_iomap_desc g15_iomaps[] = {
     {48u, 2u, 0x4000u,  0x50u,    UINT64_C(0x408e60000), 0xe60000u}, /* FenderRegsAFRNIA */
 };
 
+/* Live J514s (T6030, G15S) 22 IO-map slots. */
+static const struct g15_iomap_desc g15s_iomaps[22] = {
+    {0u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x351014000), 0u},        /* GPCAICSWInt */
+    {4u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x35104c000), 0u},        /* AICBankedRegisters */
+    {9u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x3503d0000), 0u},        /* PushTelemetryDashboard */
+    {10u, 0u, 0x4000u,  0x4000u,  UINT64_C(0x3503c0000), 0u},        /* PushTelemetryDashboardRead */
+    {11u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x3503d8000), 0u},        /* PushTelemetryDashboardCfg */
+    {12u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x30945c000), 0u},        /* ANE0Registers */
+    {14u, 0u, 0x8000u,  0x8000u,  UINT64_C(0x350400000), 0u},        /* MTRPMSRegisters */
+    {15u, 0u, 0x24000u, 0x24000u, UINT64_C(0x364dc0000), 0u},        /* AONPTDSpace */
+    {17u, 2u, 0x20000u, 0x20000u, UINT64_C(0x290000000), 0u},        /* RGX */
+    {18u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290eb4000), 0u},        /* AFRClkGenRegisters */
+    {22u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x291000000), 0u},        /* GFXCAXI2AFRegisters */
+    {31u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x290d04000), 0xd04000u}, /* FenderRegsGFenderCfg */
+    {33u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x290d50000), 0xd50000u}, /* CRERegisters */
+    {34u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290d10000), 0xd10000u}, /* FenderRegsGCPMS */
+    {36u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290d40000), 0xd40000u}, /* FenderRegsMCW */
+    {37u, 2u, 0x20000u, 0x20000u, UINT64_C(0x290d60000), 0xd60000u}, /* FenderRegsScratchRam */
+    {38u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290d44000), 0xd44000u}, /* FenderRegsBumper */
+    {39u, 2u, 0x4000u,  0x200u,   UINT64_C(0x290d4c000), 0xd4c000u}, /* FenderRegsPRC */
+    {40u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290e00000), 0xe00000u}, /* FenderRegsDFenderMGPUCfg */
+    {42u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290e40000), 0xe40000u}, /* FenderRegsDFenderCSCfg */
+    {45u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x290e1c000), 0xe1c000u}, /* GFXCLKGENMGPU */
+    {48u, 2u, 0x4000u,  0x50u,    UINT64_C(0x290e60000), 0xe60000u}, /* FenderRegsAFRNIA */
+};
+
 /* Live J516c PMGR DVFS states (voltage-states9/14/15/16 + sram, 9 grouped firmware states 0..8). */
 #define G15C_DVFS_COUNT 9u
 #define G15C_TOP_STATE 8u
@@ -229,6 +256,13 @@ static const uint32_t g15c_sram_mv[G15C_DVFS_COUNT][4] = {
     {860u, 860u, 855u, 860u},
     {930u, 930u, 925u, 920u},
     {960u, 960u, 950u, 945u},
+};
+/* Live J514s (T6030, G15S) PMGR DVFS voltages (voltage-states9 & voltage-states9-sram). */
+static const uint32_t g15s_core_mv[G15C_DVFS_COUNT] = {
+    125u, 660u, 700u, 720u, 760u, 820u, 885u, 950u, 970u
+};
+static const uint32_t g15s_sram_mv[G15C_DVFS_COUNT] = {
+    810u, 810u, 810u, 810u, 810u, 820u, 885u, 950u, 970u
 };
 static const uint32_t g15c_rel_power[G15C_DVFS_COUNT] = {
     0u, 11u, 23u, 33u, 44u, 55u, 71u, 90u, 100u
@@ -1053,12 +1087,14 @@ static void encode_cs_or_afr(uint8_t *out, size_t base)
 }
 
 static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *s,
-                           const uint64_t iomap_vas[22])
+                           const uint64_t iomap_vas[22], uint64_t mcc_va)
 {
+    const int is_g15s = (b->config.is_g15c == 2u);
+
     /* 1. ROOT (0xc8 bytes) */
     {
         uint8_t *root = (uint8_t *)s->init[AGXW_G15_ID_ROOT].buf.cpu;
-        put64u(root, 0x00u, ROOT_MAGIC_G15C_26B123);
+        put64u(root, 0x00u, is_g15s ? ROOT_MAGIC_G15S_26B123 : ROOT_MAGIC_G15C_26B123);
         put64u(root, 0x08u, s->init[AGXW_G15_ID_BRN].va);
         put64u(root, 0x18u, s->init[AGXW_G15_ID_RUNTIME].va);
         put64u(root, 0x20u, s->init[AGXW_G15_ID_GLOBALS].va);
@@ -1160,26 +1196,38 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x9ccu, 40u);
         put32u(g, 0x9d0u, 50u);
         put32u(g, 0x9dcu, 50u);
-        /* +0xa05..+0x1215 left zeroed (G15C 4-cluster tables; NEVER write G16G +0xe0c!). */
-        /* Unaligned soft-fault word at +0x1235 (G15C 26B123 verified at 0x3304). */
-        put32u(g, 0x1235u, 3u);
+        /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
+        /* Unaligned soft-fault word: G15C 26B123 at +0x1235, G15S 26B123 verified at +0x0e2d (PC 0x314c). */
+        put32u(g, is_g15s ? 0x0e2du : 0x1235u, 3u);
     }
 
-    /* 5. MAIN (0x2790 bytes; HwData + 60-slot IO map + J516c 4-cluster DVFS/CS/AFR) */
+    /* 5. MAIN (0x2790 bytes; HwData + 60-slot IO map + J516c/J514s DVFS/CS/AFR) */
     {
         uint8_t *m = (uint8_t *)s->init[AGXW_G15_ID_MAIN].buf.cpu;
+        const struct g15_iomap_desc *iomaps = is_g15s ? g15s_iomaps : g15_iomaps;
         put64u(m, 0x028u, HOST_END); /* timestamp arena / upper bound */
 
-        /* 22 verified T6031 IO-map slots at +0x640 (stride 0x28). */
+        /* 22 verified T6031/T6030 IO-map slots at +0x640 (stride 0x28). */
         for (size_t i = 0; i < sizeof(g15_iomaps) / sizeof(g15_iomaps[0]); i++)
         {
-            size_t at = 0x640u + (size_t)g15_iomaps[i].slot * 0x28u;
-            put64u(m, at + 0x00u, g15_iomaps[i].pa);
+            size_t at = 0x640u + (size_t)iomaps[i].slot * 0x28u;
+            put64u(m, at + 0x00u, iomaps[i].pa);
             put64u(m, at + 0x08u, iomap_vas[i]);
-            put32u(m, at + 0x10u, g15_iomaps[i].length);
-            put32u(m, at + 0x14u, g15_iomaps[i].requested);
-            put64u(m, at + 0x18u, g15_iomaps[i].tag);
-            put32u(m, at + 0x20u, g15_iomaps[i].mode);
+            put32u(m, at + 0x10u, iomaps[i].length);
+            put32u(m, at + 0x14u, iomaps[i].requested);
+            put64u(m, at + 0x18u, iomaps[i].tag);
+            put32u(m, at + 0x20u, iomaps[i].mode);
+        }
+        /* G15S (T6030) Slot 20: kAGFIPIORegionTypeAFRRegisters (SGX+0x3000000 = 0x293000000, size 0x2a4000). */
+        if (is_g15s && mcc_va != 0u)
+        {
+            size_t at = 0x640u + 20u * 0x28u;
+            put64u(m, at + 0x00u, UINT64_C(0x293000000));
+            put64u(m, at + 0x08u, mcc_va);
+            put32u(m, at + 0x10u, 0x2a4000u);
+            put32u(m, at + 0x14u, 0x2a4000u);
+            put64u(m, at + 0x18u, 0u);
+            put32u(m, at + 0x20u, 2u); /* MMIO_RW */
         }
 
         /* +0xfa0 = 0 (use slot 37 + 0x14000 fallback retention), +0xfa8 = 0x8000 coredump size. */
@@ -1198,7 +1246,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
         put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
 
-        /* Primary DVFS Table A (+0x10e4..+0x1b64, 16 states x 16 lanes, lanes 0..3 = 4 clusters). */
+        /* Primary DVFS Table A (+0x10e4..+0x1b64, 16 states x 16 lanes). */
         for (uint32_t k = 0; k < G15C_DVFS_COUNT; k++)
         {
             put32u(m, 0x10e4u + (size_t)k * 4u, g15c_freq_a[k]);
@@ -1209,8 +1257,10 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             for (uint32_t lane = 0; lane < 16u; lane++)
             {
                 uint32_t c = lane < 4u ? lane : 0u;
-                put32u(m, 0x1124u + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[k][c]);
-                put32u(m, 0x1524u + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[k][c]);
+                uint32_t core_mv = is_g15s ? g15s_core_mv[k] : g15c_core_mv[k][c];
+                uint32_t sram_mv = is_g15s ? g15s_sram_mv[k] : g15c_sram_mv[k][c];
+                put32u(m, 0x1124u + ((size_t)k * 16u + lane) * 4u, core_mv);
+                put32u(m, 0x1524u + ((size_t)k * 16u + lane) * 4u, sram_mv);
             }
         }
 
@@ -1226,8 +1276,10 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             for (uint32_t lane = 0; lane < 16u; lane++)
             {
                 uint32_t c = lane < 4u ? lane : 0u;
-                put32u(m, 0x1e3cu + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[k][c]);
-                put32u(m, 0x223cu + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[k][c]);
+                uint32_t core_mv = is_g15s ? g15s_core_mv[k] : g15c_core_mv[k][c];
+                uint32_t sram_mv = is_g15s ? g15s_sram_mv[k] : g15c_sram_mv[k][c];
+                put32u(m, 0x1e3cu + ((size_t)k * 16u + lane) * 4u, core_mv);
+                put32u(m, 0x223cu + ((size_t)k * 16u + lane) * 4u, sram_mv);
             }
         }
 
@@ -1292,43 +1344,47 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(p, 0x0bb0u, 0x5dc00u);
         put32u(p, 0x0bb8u, 0x5dc00u);
         put32u(p, 0x0bd0u, top100);      /* initial demand output (0x15cb0) */
-        /* Additional anti-NaN clamps and G15C 26B123 ceiling limiters (all verified in 0x15c6c..0x15dc0). */
-        put32u(p, 0x2200u, 0x3f800000u); /* 1.0f divisor at 0x27334 */
-        put32u(p, 0x2220u, top100);      /* demand floor (0x15cd0; updated live by set_effort) */
-        put32u(p, 0x22b8u, 0x47800000u); /* 65536.0f */
-        put32u(p, 0x22c8u, top100);      /* Limiter B min clamp (0x25614) */
-        put32u(p, 0x22ccu, top100);      /* Limiter B max clamp (0x25628) */
-        put32u(p, 0x2310u, top100);      /* Limiter B output ceiling (0x15d14) */
-        put32u(p, 0x2c88u, top100);      /* Limiter D output ceiling (0x15d44) */
-        put32u(p, 0x2e14u, 0x47800000u); /* 65536.0f */
-        put32u(p, 0x2e24u, top100);      /* Limiter C min clamp (0x2663c) */
-        put32u(p, 0x2e28u, top100);      /* Limiter C max clamp (0x26654) */
-        put32u(p, 0x2e6cu, top100);      /* Limiter C output ceiling (0x15cfc) */
-        put32u(p, 0x2f7cu, 8u);
-        put32u(p, 0x2f88u, 0x3f000000u); /* 0.5f */
-        put32u(p, 0x2f8cu, 0x3f000000u); /* 0.5f */
-        put32u(p, 0x2f90u, 0x3f000000u); /* 0.5f */
-        put32u(p, 0x2f94u, 0x3f000000u); /* 0.5f */
-        put32u(p, 0x2fa4u, 0x47800000u); /* 65536.0f clamp at 0x2a6c4/0x2a178 */
-        put32u(p, 0x2fb4u, 100u);
-        put32u(p, 0x2fb8u, top100);
-        put32u(p, 0x2fbcu, top100);
-        put32u(p, 0x2ffcu, top100);      /* Limiter 2 demand output (0x15cb8) */
-        put32u(p, 0x3060u, 0x47800000u); /* 65536.0f */
-        put32u(p, 0x3070u, top100);      /* Limiter E min clamp (0x32b58) */
-        put32u(p, 0x3074u, top100);      /* Limiter E max clamp (0x32b70) */
-        put32u(p, 0x30b8u, top100);      /* Limiter E output ceiling (0x15dc0) */
-        /* G15C 26B123 shifted (+0x408) power-sampling & 29-sample averaging filter. */
-        put32u(p, 0x2decu, 116u);        /* 29 * 4 */
-        put32u(p, 0x2df8u, 0x3f772c23u); /* 28.0f / 29.0f */
-        put32u(p, 0x2e00u, 0x3d0d3dcbu); /* 1.0f / 29.0f */
-        put32u(p, 0x2f50u, 8333u);
-        put32u(p, 0x2fc4u, 0x46023400u); /* 8333.0f */
-        put32u(p, 0x3018u, 8333u);       /* sample period us */
-        put32u(p, 0x301cu, 1u);          /* sample window count */
-        /* +0x3748 + 0x1468 = +0x4bb0: TEMPERATURE u32 VA read unconditionally by 0x33fbc! */
-        put64u(p, 0x4bb0u, s->init[AGXW_G15_ID_TEMPERATURE].va);
-        /* Sensor masks +0x2278/+0x2280, +0x4bb8/+0x4bc0 and aon_va +0x9360 stay 0. */
+        /* Additional anti-NaN clamps and G15C/G15S 26B123 ceiling limiters.
+         * G15S (2-cluster) shifts Limiter B by -0x8 and Limiters D/C/2/E + 29-sample filter by -0x408,
+         * and places TEMPERATURE VA at 0x3138 + 0xa60 = 0x3b98 (verified in live G15S 26B123 __TEXT). */
+        const size_t lb_shift = is_g15s ? 0x0008u : 0u;
+        const size_t pp_shift = is_g15s ? 0x0408u : 0u;
+        put32u(p, 0x2200u, 0x3f800000u);            /* 1.0f divisor */
+        put32u(p, 0x2220u, top100);                 /* demand floor (updated live by set_effort) */
+        put32u(p, 0x22b8u - lb_shift, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x22c8u - lb_shift, top100);      /* Limiter B min clamp */
+        put32u(p, 0x22ccu - lb_shift, top100);      /* Limiter B max clamp */
+        put32u(p, 0x2310u - lb_shift, top100);      /* Limiter B output ceiling */
+        put32u(p, 0x2c88u - pp_shift, top100);      /* Limiter D output ceiling */
+        put32u(p, 0x2e14u - pp_shift, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x2e24u - pp_shift, top100);      /* Limiter C min clamp */
+        put32u(p, 0x2e28u - pp_shift, top100);      /* Limiter C max clamp */
+        put32u(p, 0x2e6cu - pp_shift, top100);      /* Limiter C output ceiling */
+        put32u(p, 0x2f7cu - pp_shift, 8u);
+        put32u(p, 0x2f88u - pp_shift, 0x3f000000u); /* 0.5f */
+        put32u(p, 0x2f8cu - pp_shift, 0x3f000000u); /* 0.5f */
+        put32u(p, 0x2f90u - pp_shift, 0x3f000000u); /* 0.5f */
+        put32u(p, 0x2f94u - pp_shift, 0x3f000000u); /* 0.5f */
+        put32u(p, 0x2fa4u - pp_shift, 0x47800000u); /* 65536.0f clamp */
+        put32u(p, 0x2fb4u - pp_shift, 100u);
+        put32u(p, 0x2fb8u - pp_shift, top100);
+        put32u(p, 0x2fbcu - pp_shift, top100);
+        put32u(p, 0x2ffcu - pp_shift, top100);      /* Limiter 2 demand output */
+        put32u(p, 0x3060u - pp_shift, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x3070u - pp_shift, top100);      /* Limiter E min clamp */
+        put32u(p, 0x3074u - pp_shift, top100);      /* Limiter E max clamp */
+        put32u(p, 0x30b8u - pp_shift, top100);      /* Limiter E output ceiling */
+        /* Power-sampling & 29-sample averaging filter. */
+        put32u(p, 0x2decu - pp_shift, 116u);        /* 29 * 4 */
+        put32u(p, 0x2df8u - pp_shift, 0x3f772c23u); /* 28.0f / 29.0f */
+        put32u(p, 0x2e00u - pp_shift, 0x3d0d3dcbu); /* 1.0f / 29.0f */
+        put32u(p, 0x2f50u - pp_shift, 8333u);
+        put32u(p, 0x2fc4u - pp_shift, 0x46023400u); /* 8333.0f */
+        put32u(p, 0x3018u - pp_shift, 8333u);       /* sample period us */
+        put32u(p, 0x301cu - pp_shift, 1u);          /* sample window count */
+        /* TEMPERATURE u32 VA read unconditionally: G15C +0x4bb0, G15S +0x3b98 (0x3138 + 0xa60). */
+        put64u(p, is_g15s ? 0x3b98u : 0x4bb0u, s->init[AGXW_G15_ID_TEMPERATURE].va);
+        /* Sensor masks (+0x2278/+0x2280, +0x4bb8/+0x4bc0 or +0x3ba0/+0x3ba8) and aon_va stay 0. */
     }
 
     /* Sync every InitData object to PoC. */
@@ -1556,8 +1612,18 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
         total_cores += (uint32_t)((mask40 >> bit) & 1u);
     b->trace.total_cores = total_cores;
 
-    if (id_ver != SGX_EXPECTED_VERSION || id_cnt != SGX_EXPECTED_COUNTS_1 || total_cores == 0u)
+    if (b->config.is_g15c == 2u)
+    {
+        uint32_t cpc = id_cnt & 0xffu;
+        if (((id_ver >> 24) & 0xffu) != 0x07u || ((id_ver >> 16) & 0xffu) != 0x03u ||
+            ((id_cnt >> 16) & 0xfu) != 1u || ((id_cnt >> 8) & 0xffu) != 2u ||
+            (cpc != 9u && cpc != 10u) || total_cores == 0u || total_cores > 20u)
+            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
+    }
+    else if (id_ver != SGX_EXPECTED_VERSION || id_cnt != SGX_EXPECTED_COUNTS_1 || total_cores == 0u)
+    {
         return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
+    }
 
     /* Enable GFXCAXI2AF bit 0 (+0x104, +0x108) per macOS 27.2 start_27_2. */
     hw_w32(b, AGXW_G17_WINDOW_SGX, SGX_AXI2AF_104,
@@ -1660,25 +1726,39 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     if (status != 0)
         return fail(b, status, 0x81u);
 
-    /* Map all 22 T6031 IO-map slots into SHARED_L2. */
+    /* Map all 22 T6031/T6030 IO-map slots into SHARED_L2. */
     enter(b, AGXW_G17_STAGE_GRAPH_BIND);
+    const struct g15_iomap_desc *iomaps = (b->config.is_g15c == 2u) ? g15s_iomaps : g15_iomaps;
     for (size_t i = 0; i < sizeof(g15_iomaps) / sizeof(g15_iomaps[0]); i++)
     {
-        uint64_t pa_base = g15_iomaps[i].pa & ~(PAGE - 1u);
-        uint64_t pa_off = g15_iomaps[i].pa & (PAGE - 1u);
-        uint64_t span = (pa_off + g15_iomaps[i].length + PAGE - 1u) & ~(PAGE - 1u);
+        uint64_t pa_base = iomaps[i].pa & ~(PAGE - 1u);
+        uint64_t pa_off = iomaps[i].pa & (PAGE - 1u);
+        uint64_t span = (pa_off + iomaps[i].length + PAGE - 1u) & ~(PAGE - 1u);
         uint32_t pages = (uint32_t)(span / PAGE);
         uint64_t va = agxw_g15_boot_reserve_fw_va(s, span);
         if (va == 0u)
             return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x100u + i);
-        uint32_t pcls = g15_iomaps[i].mode == 2u ? AGXW_G15_PROT_MMIO_RW : AGXW_G15_PROT_MMIO_RO;
+        uint32_t pcls = iomaps[i].mode == 2u ? AGXW_G15_PROT_MMIO_RW : AGXW_G15_PROT_MMIO_RO;
         status = agxw_g15_boot_map_fw(b, va, pa_base, pages, pcls);
         if (status != 0)
             return fail(b, status, 0x200u + i);
         iomap_vas[i] = va + pa_off;
     }
 
-    if ((status = encode_initdata(b, s, iomap_vas)) != 0)
+    uint64_t afr_va = 0u;
+    if (b->config.is_g15c == 2u)
+    {
+        const uint32_t afr_pages = (uint32_t)(0x2a4000u / PAGE);
+        afr_va = agxw_g15_boot_reserve_fw_va(s, 0x2a4000u);
+        if (afr_va == 0u)
+            return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x180u);
+        status = agxw_g15_boot_map_fw(b, afr_va, UINT64_C(0x293000000), afr_pages,
+                                      AGXW_G15_PROT_MMIO_RW);
+        if (status != 0)
+            return fail(b, status, 0x280u);
+    }
+
+    if ((status = encode_initdata(b, s, iomap_vas, afr_va)) != 0)
         return fail(b, status, 0x300u);
 
     /* CRITICAL (26B123 cold admission): PAGETABLES MUST be all-zero before ASC RUN!
@@ -2321,8 +2401,8 @@ int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_
     out->max_pstate = G15C_TOP_STATE;
     out->freq_mhz = g15c_freq_a[ps];
     out->max_freq_mhz = g15c_freq_a[G15C_TOP_STATE];
-    out->voltage_mv = g15c_core_mv[ps][0];
-    out->max_voltage_mv = g15c_core_mv[G15C_TOP_STATE][0];
+    out->voltage_mv = (b->config.is_g15c == 2u) ? g15s_core_mv[ps] : g15c_core_mv[ps][0];
+    out->max_voltage_mv = (b->config.is_g15c == 2u) ? g15s_core_mv[G15C_TOP_STATE] : g15c_core_mv[G15C_TOP_STATE][0];
     out->freq_f32_bits = freq_f32;
     out->effort = b->current_effort;
     return 0;

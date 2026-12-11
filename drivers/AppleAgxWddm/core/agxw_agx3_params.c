@@ -77,17 +77,21 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (identity == NULL || !agxw_profile_is_42bit(profile))
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
 
-    /* regs.rs get_g17_id / T6031 G15C identity. */
+    /* regs.rs get_g17_id / T6031 G15C / T6030 G15S identity.
+     * On T6030 (J514s, G15S), SGX_ID_COUNTS_1 reports 9 cores/cluster (0x00110209),
+     * while SGX_CORE_MASK_0 packs each cluster at a 10-bit stride (e.g. 0x0006f5bd =
+     * (0x1bd << 10) | 0x1bd for 2x7 = 14 active cores). */
     dies = (identity->id_counts_1 >> 16) & 0xfu;
     clusters = ((identity->id_counts_1 >> 8) & 0xffu) * dies;
     cores = identity->id_counts_1 & 0xffu;
-    if (cores == 0u || cores > 32u || cores * clusters > 3u * 32u)
+    uint32_t mask_stride = (profile->id == AGXW_PROFILE_J514S && cores == 9u) ? 10u : cores;
+    if (mask_stride == 0u || mask_stride > 32u || mask_stride * clusters > 3u * 32u)
         return AGXW_G17_PARAMS_ERR_NODEV;
     regs[0] = identity->core_masks[0];
     regs[1] = identity->core_masks[1];
     regs[2] = identity->core_masks[2];
     memset(masks, 0, sizeof(masks));
-    if ((e = split_core_masks(regs, clusters, cores, masks, &count, &total)) != 0)
+    if ((e = split_core_masks(regs, clusters, mask_stride, masks, &count, &total)) != 0)
         return e;
     revision = (identity->id_version >> 8) & 0xffu;
     if (revision != 0x00u && revision != 0x01u && revision != 0x10u && revision != 0x11u &&
@@ -119,6 +123,42 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
         out->max_commands_per_submission = MAX_COMMANDS; /* multi-command submission parity across AGX3 */
+        out->max_attachments = MAX_ATTACHMENTS;
+        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
+        out->vm_start = profile->user_start;
+        out->vm_end = profile->user_end;
+        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
+        out->memory_limit = 0u;
+        out->client_memory_limit = 0u;
+        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        return 0;
+    }
+
+    if (profile->id == AGXW_PROFILE_J514S)
+    {
+        /* T6030 (M3 Pro, G15S): family 0x07, variant 0x03 ('S'), 1 die,
+         * 2 clusters x 9 cores (10-bit core_mask stride; 14 or 18 active cores). */
+        if (((identity->id_version >> 24) & 0xffu) != 0x07u ||
+            ((identity->id_version >> 16) & 0xffu) != 0x03u ||
+            dies != 1u || clusters != 2u || (cores != 9u && cores != 10u) ||
+            total == 0u || total > 20u)
+            return AGXW_G17_PARAMS_ERR_NODEV;
+        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
+            return AGXW_G17_PARAMS_ERR_IO;
+
+        out->gpu_generation = 15u;
+        out->gpu_variant = 0x53u; /* 'S' */
+        out->gpu_revision = revision;
+        out->chip_id = 0x6030u;
+        out->num_dies = dies;
+        out->num_clusters_total = clusters;
+        out->num_cores_per_cluster = mask_stride;
+        for (uint32_t c = 0; c < count; c++)
+            out->core_masks[c] = masks[c];
+        out->max_frequency_khz = 1380000u;
+        out->usc_generation = USC_GENERATION;
+        out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
+        out->max_commands_per_submission = MAX_COMMANDS;
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;

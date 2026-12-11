@@ -138,6 +138,9 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
     }
 }
 
+#ifdef __GNUC__
+__attribute__((unused))
+#endif
 static HRESULT
 tritonPresentPublishDirect(PTRITON_DEVICE pD)
 {
@@ -634,13 +637,14 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout) {
-        *stage = FD_P_PUBLISH_DIRECT;
-        hr = tritonPresentPublishDirect(pD);
-    } else {
-        *stage = FD_P_FLUSH_WAIT;
-        hr = tritonPresentFlushAndWait(pD);
-    }
+    /* Wait for GPU completion before calling pfnPresentCb even on direct
+     * scanout primaries: D3DKMTSubmitCommand returns asynchronously once VidSch
+     * queues the packet, before DxgkDdiSubmitCommandVirtual marks
+     * PrimaryWriteReferenceCount > 0. Under concurrent UWP/DWM load, calling
+     * PresentCb before GPU retirement lets DisplayFlipWorker flip a stale or
+     * partially rendered primary to DCP. */
+    *stage = FD_P_FLUSH_WAIT;
+    hr = tritonPresentFlushAndWait(pD);
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
@@ -1291,8 +1295,8 @@ tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
         *stage = FD_P_CPU_COPY;
         hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
         if (SUCCEEDED(hr)) {
-            *stage = FD_P_PUBLISH_DIRECT;
-            hr = tritonPresentPublishDirect(pD);
+            *stage = FD_P_FLUSH_WAIT;
+            hr = tritonPresentFlushAndWait(pD);
         }
         if (FAILED(hr))
             goto Done;

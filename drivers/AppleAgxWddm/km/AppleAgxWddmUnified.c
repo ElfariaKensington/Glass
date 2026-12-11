@@ -98,17 +98,19 @@ static int AgxwUnifiedRamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
     return 0;
 }
 
-/* Bounded exact hardware ID; matches ACPI\AURA8171 (J813) or ACPI\AURA6031 (J516c). */
-static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c)
+/* Bounded exact hardware ID; matches ACPI\AURA8171 (J813), ACPI\AURA6031 (J516c), or ACPI\AURA6030 (J514s). */
+static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c, PBOOLEAN IsJ514s)
 {
     WCHAR ids[256];
     ULONG bytes = 0;
     NTSTATUS status;
-    UNICODE_STRING expectedJ813, expectedJ516c;
+    UNICODE_STRING expectedJ813, expectedJ516c, expectedJ514s;
     RtlInitUnicodeString(&expectedJ813, L"ACPI\\AURA8171");
     RtlInitUnicodeString(&expectedJ516c, L"ACPI\\AURA6031");
+    RtlInitUnicodeString(&expectedJ514s, L"ACPI\\AURA6030");
     *Match = FALSE;
     *IsJ516c = FALSE;
+    *IsJ514s = FALSE;
     RtlZeroMemory(ids, sizeof(ids));
     status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(ids), ids, &bytes);
     if (!NT_SUCCESS(status)) return status;
@@ -129,6 +131,10 @@ static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN
         } else if (RtlEqualUnicodeString(&current, &expectedJ516c, TRUE)) {
             *Match = TRUE;
             *IsJ516c = TRUE;
+        } else if (RtlEqualUnicodeString(&current, &expectedJ514s, TRUE)) {
+            *Match = TRUE;
+            *IsJ516c = TRUE;
+            *IsJ514s = TRUE;
         }
         i = end + 1;
     }
@@ -146,6 +152,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     PPHYSICAL_MEMORY_RANGE ram = NULL;
     BOOLEAN match = FALSE;
     BOOLEAN isJ516c = FALSE;
+    BOOLEAN isJ514s = FALSE;
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
@@ -172,7 +179,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     if (Adapter == NULL || Dxgk == NULL || Handled == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
     *Handled = FALSE;
-    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c);
+    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c, &isJ514s);
     if (!NT_SUCCESS(status)) return status;
     if (!match) return STATUS_SUCCESS;
     *Handled = TRUE;
@@ -232,7 +239,13 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         }
     }
     ram = MmGetPhysicalMemoryRanges();
-    if (isJ516c) {
+    if (isJ514s) {
+        if (agxw_j514s_unified_resources(
+                memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                &inventory) != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+        }
+    } else if (isJ516c) {
         if (agxw_j516c_unified_resources(
                 memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
                 &inventory) != 0) {

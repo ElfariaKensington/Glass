@@ -242,3 +242,63 @@ int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
     *out = result;
     return 0;
 }
+
+int agxw_j514s_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
+    void *context, struct agxw_unified_inventory *out)
+{
+    const uint64_t bases[2] = {AGXW_G15S_SGX_BASE, AGXW_G15S_ASC_BASE};
+    const uint64_t sizes[2] = {AGXW_G15S_SGX_SIZE, AGXW_G15S_ASC_SIZE};
+    const uint64_t minimum[7] = {
+        AGXW_G15C_HANDOFF_MIN,    AGXW_G15C_TTBS_MIN,
+        AGXW_G15C_PAGETABLES_MIN, AGXW_G15C_SHARED_L2_MIN,
+        AGXW_G15C_TEXT_SIZE,      AGXW_G15C_DATA_SIZE,
+        AGXW_G15C_SHARED_RO_SIZE};
+    struct agxw_unified_inventory result;
+    struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
+
+    if (out == NULL) return -1;
+    memset(out, 0, sizeof(*out));
+    if (memory == NULL || overlap == NULL ||
+        count != AGXW_UNIFIED_RESOURCES || interrupt_count > 2u)
+        return -1;
+    memset(&result, 0, sizeof(result));
+    for (size_t i = 0; i < count; i++) {
+        uint32_t flags = (i >= 2u && i < 9u) ? AGXW_UNIFIED_MEMORY_CACHEABLE : 0u;
+        if (memory[i].length == 0u || memory[i].start > UINT64_MAX - memory[i].length ||
+            ((memory[i].start | memory[i].length) & 0x3fffu) != 0u ||
+            memory[i].flags != flags)
+            return -2;
+        for (size_t j = 0; j < i; j++)
+            if (memory[i].start < memory[j].start + memory[j].length &&
+                memory[j].start < memory[i].start + memory[i].length)
+                return -2;
+        if (i < 2u && (memory[i].start != bases[i] || memory[i].length != sizes[i]))
+            return -2;
+        if (i >= 2u && i < 9u) {
+            size_t r = i - 2u;
+            if (memory[i].start < UINT64_C(0x10000000000) ||
+                memory[i].start >= (UINT64_C(1) << 42) ||
+                memory[i].length > (UINT64_C(1) << 42) - memory[i].start ||
+                memory[i].length < minimum[r] ||
+                (r >= 4u && memory[i].length != minimum[r]) ||
+                (r < 4u && memory[i].length > (16u << 20)) ||
+                overlap(context, memory[i].start, memory[i].length) != 0)
+                return -3;
+        }
+        if (i < AGXW_UNIFIED_GPU_RESOURCES) {
+            result.gpu[i] = memory[i];
+        } else {
+            display[i - AGXW_UNIFIED_GPU_RESOURCES].start = memory[i].start;
+            display[i - AGXW_UNIFIED_GPU_RESOURCES].length = memory[i].length;
+        }
+    }
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j514s, display,
+                                       ASI_DIRECT_RESOURCE_COUNT, 0,
+                                       result.display) != ASI_DIRECT_OK)
+        return -4;
+    if (memcmp(display, result.display, sizeof(display)) != 0)
+        return -4;
+    *out = result;
+    return 0;
+}

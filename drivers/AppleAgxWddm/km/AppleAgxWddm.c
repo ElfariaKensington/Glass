@@ -792,6 +792,9 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     } else if (profileId == AGXW_PROFILE_J516C) {
         adapterString = L"Apple M3 Max GPU";
         chipType = L"Apple M3 Max (G15C)";
+    } else if (profileId == AGXW_PROFILE_J514S) {
+        adapterString = L"Apple M3 Pro GPU";
+        chipType = L"Apple M3 Pro (G15S)";
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -1683,9 +1686,12 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
             const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ516cUnifiedOwner(adapter)
-                    ? &asi_dcp_board_j516c
-                    : &asi_dcp_board_j813;
+                (adapter->HardwareProfile != NULL &&
+                 adapter->HardwareProfile->id == AGXW_PROFILE_J514S)
+                    ? &asi_dcp_board_j514s
+                    : (AgxwIsJ516cUnifiedOwner(adapter)
+                           ? &asi_dcp_board_j516c
+                           : &asi_dcp_board_j813);
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {

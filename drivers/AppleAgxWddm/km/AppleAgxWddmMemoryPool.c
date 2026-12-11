@@ -1339,7 +1339,8 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     pool->TotalPages =
-        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ||
+         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S)
             ? AGXW_G17_PRIMARY_PAGES_J516C
             : AGXW_G17_PRIMARY_PAGES_J813;
     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
@@ -1391,7 +1392,8 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     }
     RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ||
+        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S)
         AgxwG17StartPrimaryPoolHelpers(pool);
 #endif
     KeMemoryBarrier();

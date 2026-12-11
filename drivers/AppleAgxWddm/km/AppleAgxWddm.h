@@ -5124,14 +5124,16 @@ static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
            Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
            Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+           (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
+            Adapter->HardwareProfile->id == AGXW_PROFILE_J514S);
 }
-/* T6031 G15C's GPU UAT table walker does not snoop CPU data caches (Linux
- * asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
+/* T6031 G15C / T6030 G15S GPU UAT table walker does not snoop CPU data caches
+ * (Linux asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
 static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+           (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
+            Adapter->HardwareProfile->id == AGXW_PROFILE_J514S);
 }
 static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
 {
@@ -5158,7 +5160,8 @@ static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
            ((!Adapter->IsJ516cUnified &&
              Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
             (Adapter->IsJ516cUnified &&
-             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
+             (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
+              Adapter->HardwareProfile->id == AGXW_PROFILE_J514S)));
 }
 static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {
@@ -6081,6 +6084,9 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
     _Out_ PAGXW_DISPLAY_ALLOCATION_VIEW View);
+ULONG AgxwDisplayAllocationStride(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);

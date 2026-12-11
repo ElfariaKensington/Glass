@@ -734,7 +734,7 @@ static int check_range(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *ma
 /* ---- Geometry, PB/UMA initialization, and work encoders ---------------------------- */
 
 static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t heap_gva,
-                             struct g15_geometry *g)
+                             uint32_t clusters, struct g15_geometry *g)
 {
     uint32_t w = u->width;
     uint32_t h = u->height;
@@ -763,8 +763,8 @@ static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t h
         (u->utile_width == 32u ? 0x2000u : 0x1000u) | (u->utile_height == 32u ? 0x8000u : 0x4000u) |
         log2s;
     g->tilemap_bytes = align64(5u * g->e * (uint64_t)l, 0x1000u);
-    /* T6031 G15C has 4 clusters (4 tiler accelerators; m3_render.rs:356). */
-    g->tpc_bytes = 4u * g->e * 8u * (uint64_t)l;
+    /* T6031 G15C has 4 clusters; T6030 G15S has 2 clusters. */
+    g->tpc_bytes = (uint64_t)clusters * g->e * 8u * (uint64_t)l;
     g->layer_metadata = heap_gva + (l > 1u ? 0x200u : 0u);
     g->layer_mode = (l == 1u) ? 0x8000u : (0xc000u | (empty ? 0x2000u : 0x1000u) | (l - 1u));
     g->tilebuffer_control =
@@ -1412,7 +1412,7 @@ static void encode_scene(struct agxw_g15_job_state *gs, struct g15_render_unit *
 static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_state *gs,
                                 struct g15_compute_unit *cu,
                                 const struct agxw_g17_compute_command *c, uint32_t ctx,
-                                uint32_t ordinal, uint32_t target)
+                                uint32_t ordinal, uint32_t target, int is_g15s)
 {
     uint8_t *w = gs->scratch_cp_work;
     uint8_t *q = gs->scratch_cp_seq;
@@ -1444,8 +1444,8 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
         0u,
         0u, /* t6031: 0x1a0e9 = 0 */
         0xff0000u,
-        UINT64_C(0x6000400020),  /* t6031: UMA PTC */
-        UINT64_C(0x3c000000140), /* t6031: DUPM (32*10 | 96*10 << 32) */
+        UINT64_C(0x6000400020),  /* t6031/t6030: UMA PTC */
+        is_g15s ? UINT64_C(0x36000000120) : UINT64_C(0x3c000000140), /* DUPM: 9 cores/cluster on T6030, 10 on T6031 */
         1u,                      /* 0x1a540 */
         1u,                      /* 0x14a9 */
         1u,                      /* 0xa351 */
@@ -1691,7 +1691,8 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         }
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    compute_geometry(&cmd, VA_HEAP_META(0), &geo);
+    compute_geometry(&cmd, VA_HEAP_META(0),
+                     (j->boot != NULL && j->boot->config.is_g15c == 2u) ? 2u : 4u, &geo);
     if (geo.tpc_bytes > G15_TPC_BYTES || geo.tilemap_bytes > G15_TILEMAP_BYTES)
     {
         if (refusal != NULL)
@@ -2292,7 +2293,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
 
     if (!ru->clean)
         scrub_render_pass(ru);
-    compute_geometry(&cmd, ru->heap_meta.va, &geo);
+    compute_geometry(&cmd, ru->heap_meta.va,
+                     (job->boot != NULL && job->boot->config.is_g15c == 2u) ? 2u : 4u, &geo);
     ru->tpc_dirty = geo.tpc_bytes;
     ru->tilemap_dirty = geo.tilemap_bytes;
     ru->clean = 0u;
@@ -2492,7 +2494,8 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
      * header (full 288 KiB NC ctx_store/preempt/aux scrub runs on cross-VM handoff). */
     memset(cu->its.mem.cpu, 0, 16u);
     memset(cu->aux.memory.cpu, 0, 0x100u);
-    encode_compute_work(bs, gs, cu, &cmd, job->context, next_ord, target);
+    encode_compute_work(bs, gs, cu, &cmd, job->context, next_ord, target,
+                        (job->boot != NULL && job->boot->config.is_g15c == 2u) ? 1 : 0);
     memcpy(cu->work.mem.cpu, gs->scratch_cp_work, CP_WORK_COPY_BYTES);
 
     uint32_t cp_start = gs->q_cp.head;

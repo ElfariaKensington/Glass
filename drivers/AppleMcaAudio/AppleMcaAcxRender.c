@@ -61,8 +61,9 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
     PNTASI_MCA_ADAPTER Adapter;
     ACXSTREAM          Stream;
     PACX_RTPACKET      Packets;
-    WDFMEMORY         *PacketMemory;
-    PUCHAR             Buffer;      /* PacketCount * PacketSize, non-paged */
+    PMDL              *PacketMdls;
+    PUCHAR            *PacketBuffers;
+    BOOLEAN            SingleBuffer;
     ULONG              PacketCount;
     ULONG              PacketSize;
     /*
@@ -208,10 +209,10 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         (PNTASI_MCA_RENDER_STREAM_CONTEXT)Adapter->AcxRenderStreamContext;
     PUCHAR out = (PUCHAR)Out;
     ULONG remaining;
-    ULONG produced = 0;
+    ULONG real_frames = 0;
 
-    if (ctx == NULL || !ctx->Running || ctx->Buffer == NULL ||
-        ctx->PacketSize == 0u || !ctx->ClientPacketValid) {
+    if (ctx == NULL || !ctx->Running || ctx->PacketBuffers == NULL ||
+        ctx->PacketSize == 0u || ctx->PacketCount == 0u) {
         return 0;
     }
 
@@ -221,59 +222,80 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
      * Every chunk below is a whole number of frames, and that is an invariant
      * rather than a coincidence: ReadOffset starts at 0, PacketSize is
      * validated as a multiple of the frame size when the packets are
-     * allocated, and `remaining` starts as one.  So `available` is a multiple,
-     * `chunk` is the smaller of two multiples, and ReadOffset stays one.  If
-     * that ever stops holding, `produced` starts under-counting frames the
-     * cursor has already passed and the stream drifts.
+     * allocated, and `remaining` starts as one.
+     *
+     * The hardware packet clock (ReadOffset, CurrentPacket, FramesRendered,
+     * and AcxRtStreamNotifyPacketComplete) MUST keep advancing on every DMA
+     * period even during client underruns or after EOS.  Stopping the packet
+     * clock on an underrun deadlocks ACX/audiosrv, which waits for the next
+     * NotifyPacketComplete before submitting another SetRenderPacket.
      */
     while (remaining != 0u) {
         ULONG packet_index = ctx->ReadOffset / ctx->PacketSize;
         ULONG in_packet = ctx->ReadOffset % ctx->PacketSize;
         ULONG available = ctx->PacketSize - in_packet;
         ULONG chunk = (remaining < available) ? remaining : available;
+        BOOLEAN have_client_data = FALSE;
+        ULONG copy_bytes = 0u;
 
-        /* The bound on the copy below: ReadOffset + chunk can be at most
-         * (packet_index + 1) * PacketSize, so a packet index inside the array
-         * is what keeps the read inside the buffer. */
         if (packet_index >= ctx->PacketCount) {
             ctx->ReadOffset = 0;
-            break;
-        }
-        /*
-         * Stop at the packet the client last declared ready.  LastClientPacket
-         * is the index it released, so consuming past it means reading a
-         * packet that is still being filled.  Both counters are monotonic and
-         * share an origin, so a plain comparison is right.
-         */
-        if (ctx->CurrentPacket > ctx->LastClientPacket) {
-            break;
+            packet_index = 0;
+            in_packet = 0;
+            available = ctx->PacketSize;
+            chunk = (remaining < available) ? remaining : available;
         }
 
         /*
-         * End of stream truncates its own packet.  Everything after EosLength
-         * in it was never written by the client, and playing it would play
-         * whatever the previous pass through the circular buffer left there.
+         * If the OS is driving packet handshakes via EvtAcxStreamSetRenderPacket
+         * (ClientPacketValid == TRUE), only read packets it has released within
+         * the active ring window (wrap-safe).  In standard WaveRT notification
+         * mode (BUFFER_WITH_NOTIFICATION), audiosrv writes directly into the
+         * mapped circular packet buffers on each NotifyPacketComplete without
+         * calling SetRenderPacket, matching Microsoft's CRenderStreamEngine::
+         * ProcessPacket() sample; in that mode read directly from the zero-
+         * initialised packet buffers.
          */
-        if (ctx->EosSeen && ctx->CurrentPacket == ctx->EosPacket &&
-            in_packet + chunk > ctx->EosLength) {
-            chunk = (in_packet < ctx->EosLength)
-                        ? (ctx->EosLength - in_packet)
-                        : 0u;
-            chunk -= chunk % NTASI_MCA_RENDER_FRAME_BYTES;
-            if (chunk == 0u) {
-                break;
+        if (!ctx->ClientPacketValid ||
+            (ctx->LastClientPacket - ctx->CurrentPacket) < ctx->PacketCount) {
+            have_client_data = TRUE;
+        }
+
+        if (have_client_data) {
+            copy_bytes = chunk;
+
+            if (ctx->EosSeen) {
+                ULONG past_eos = ctx->CurrentPacket - ctx->EosPacket;
+
+                if (ctx->CurrentPacket == ctx->EosPacket) {
+                    if (in_packet >= ctx->EosLength) {
+                        copy_bytes = 0u;
+                    } else if (in_packet + copy_bytes > ctx->EosLength) {
+                        copy_bytes = ctx->EosLength - in_packet;
+                        copy_bytes -= copy_bytes % NTASI_MCA_RENDER_FRAME_BYTES;
+                    }
+                } else if (past_eos < 0x80000000u) {
+                    copy_bytes = 0u;
+                }
             }
         }
 
-        RtlCopyMemory(out, ctx->Buffer + ctx->ReadOffset, chunk);
+        if (copy_bytes > 0u) {
+            RtlCopyMemory(out, ctx->PacketBuffers[packet_index] + in_packet,
+                          copy_bytes);
+            real_frames += copy_bytes / NTASI_MCA_RENDER_FRAME_BYTES;
+        }
+        if (copy_bytes < chunk) {
+            RtlZeroMemory(out + copy_bytes, chunk - copy_bytes);
+        }
+
         out += chunk;
         remaining -= chunk;
         ctx->ReadOffset += chunk;
-        produced += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
+        ctx->FramesRendered += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
 
         if (ctx->ReadOffset % ctx->PacketSize == 0u) {
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
-
             ULONG completed = ctx->CurrentPacket;
 
             ctx->LastPacketQpc = (ULONGLONG)qpc.QuadPart;
@@ -288,8 +310,14 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         }
     }
 
-    ctx->FramesRendered += produced;
-    return produced;
+    /*
+     * When any real client frames were copied, Out is already completely
+     * populated (real audio + zeroed gaps), so return Frames to avoid
+     * AppleMcaRenderFillPeriodLocked overwriting the tail of Out.  Return 0
+     * only when the entire period had no client data so RenderUnderruns counts
+     * empty periods accurately.
+     */
+    return (real_frames > 0u) ? Frames : 0u;
 }
 
 /* ----------------------------------------------------- stream callbacks - */
@@ -315,6 +343,16 @@ static NTSTATUS AppleMcaEvtRenderStreamReleaseHardware(ACXSTREAM Stream)
         return STATUS_SUCCESS;
 
     AppleMcaRenderStop(ctx->Adapter);
+    WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
+    ctx->ReadOffset = 0;
+    ctx->CurrentPacket = 0;
+    ctx->FramesRendered = 0;
+    ctx->LastClientPacket = 0;
+    ctx->ClientPacketValid = FALSE;
+    ctx->EosSeen = FALSE;
+    ctx->EosPacket = 0;
+    ctx->EosLength = 0;
+    WdfSpinLockRelease(ctx->Adapter->CaptureLock);
     return STATUS_SUCCESS;
 }
 
@@ -327,20 +365,11 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
         return STATUS_INVALID_DEVICE_STATE;
 
     /*
-     * Mark the stream live BEFORE the hardware starts.  The refill runs from
-     * the capture timer and the first period is filled the moment the DMA is
-     * started; a stream still marked idle at that instant would contribute an
-     * underrun for no reason.
+     * Mark the stream live BEFORE the hardware starts.  Preserve any packets
+     * the client pre-rolled via EvtAcxStreamSetRenderPacket while paused so
+     * the first DMA refill consumes them instead of stalling or underrunning.
      */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    ctx->ReadOffset = 0;
-    ctx->CurrentPacket = 0;
-    ctx->FramesRendered = 0;
-    ctx->LastClientPacket = 0;
-    ctx->ClientPacketValid = FALSE;
-    ctx->EosSeen = FALSE;
-    ctx->EosPacket = 0;
-    ctx->EosLength = 0;
     ctx->Running = TRUE;
     ctx->Adapter->AcxRenderStreamRunning = TRUE;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
@@ -379,18 +408,14 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
     UNREFERENCED_PARAMETER(Stream);
 
     /*
-     * ADMAC's per-channel FIFO threshold for a 4-byte word, plus the ring the
-     * refill keeps ahead of the controller, plus the poll cadence.  With no
-     * interrupt connected a completed period is not visible to the host until
-     * the next timer tick, so the tick has to be in the number: reporting only
-     * the FIFO would tell the audio engine this path is an order of magnitude
-     * tighter than it is.
+     * ADMAC's per-channel FIFO threshold in bytes.  Report Delay = 0 (matching
+     * Microsoft's ACX StreamEngine sample) because reporting the full 95 ms
+     * software ring depth in HWLATENCY causes the Windows Audio Engine to
+     * reject shared/exclusive stream initialization with
+     * AUDCLNT_E_BUFFER_SIZE_ERROR (0x88890016).
      */
     *FifoSize = 0x18u * (NTASI_MCA_RENDER_ENDPOINT_CONTAINER / 8u);
-    *Delay = (NTASI_MCA_CAPTURE_TIMER_MS +
-              ((NTASI_MCA_RENDER_PERIOD_FRAMES * NTASI_MCA_RENDER_PERIODS * 1000u) /
-               NTASI_MCA_RENDER_ENDPOINT_RATE)) *
-             10000u;
+    *Delay = 0u;
     return STATUS_SUCCESS;
 }
 
@@ -398,25 +423,38 @@ static VOID AppleMcaFreeRenderPacketArray(PNTASI_MCA_RENDER_STREAM_CONTEXT Conte
 {
     ULONG index;
 
-    if (Context->PacketMemory != NULL) {
+    if (Context->PacketMdls != NULL) {
         for (index = 0; index < Context->PacketCount; index++) {
-            if (Context->PacketMemory[index] != NULL)
-                WdfObjectDelete(Context->PacketMemory[index]);
+            if (Context->PacketMdls[index] != NULL) {
+                PVOID raw = MmGetMdlVirtualAddress(Context->PacketMdls[index]);
+
+                IoFreeMdl(Context->PacketMdls[index]);
+                if (raw != NULL)
+                    ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            }
         }
-        ExFreePoolWithTag(Context->PacketMemory, NTASI_MCA_POOL_TAG);
-        Context->PacketMemory = NULL;
+        ExFreePoolWithTag(Context->PacketMdls, NTASI_MCA_POOL_TAG);
+        Context->PacketMdls = NULL;
+    }
+    if (Context->PacketBuffers != NULL) {
+        ExFreePoolWithTag(Context->PacketBuffers, NTASI_MCA_POOL_TAG);
+        Context->PacketBuffers = NULL;
     }
     if (Context->Packets != NULL) {
         ExFreePoolWithTag(Context->Packets, NTASI_MCA_POOL_TAG);
         Context->Packets = NULL;
     }
-    if (Context->Buffer != NULL) {
-        ExFreePoolWithTag(Context->Buffer, NTASI_MCA_POOL_TAG);
-        Context->Buffer = NULL;
-    }
+    Context->SingleBuffer = FALSE;
     Context->PacketCount = 0;
     Context->PacketSize = 0;
     Context->ReadOffset = 0;
+    Context->CurrentPacket = 0;
+    Context->FramesRendered = 0;
+    Context->LastClientPacket = 0;
+    Context->ClientPacketValid = FALSE;
+    Context->EosSeen = FALSE;
+    Context->EosPacket = 0;
+    Context->EosLength = 0;
 }
 
 static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
@@ -426,8 +464,10 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
 {
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = AppleMcaGetRenderStreamContext(Stream);
     PACX_RTPACKET packets = NULL;
-    WDFMEMORY *memory = NULL;
-    PUCHAR buffer = NULL;
+    PMDL *mdls = NULL;
+    PUCHAR *buffers = NULL;
+    ULONG allocBytes;
+    ULONG firstPacketOffset;
     NTSTATUS status;
     ULONG index;
 
@@ -447,60 +487,91 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                              sizeof(ACX_RTPACKET) * PacketCount,
                                              NTASI_MCA_POOL_TAG);
-    memory = (WDFMEMORY *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                          sizeof(WDFMEMORY) * PacketCount,
-                                          NTASI_MCA_POOL_TAG);
-    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     (SIZE_T)PacketCount * PacketSize,
-                                     NTASI_MCA_POOL_TAG);
-    if (packets == NULL || memory == NULL || buffer == NULL) {
+    mdls = (PMDL *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                   sizeof(PMDL) * PacketCount,
+                                   NTASI_MCA_POOL_TAG);
+    buffers = (PUCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                        sizeof(PUCHAR) * PacketCount,
+                                        NTASI_MCA_POOL_TAG);
+    if (packets == NULL || mdls == NULL || buffers == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
 
-    for (index = 0; index < PacketCount; index++) {
-        WDF_OBJECT_ATTRIBUTES attributes;
-        PUCHAR slice = buffer + (SIZE_T)index * PacketSize;
+    /*
+     * Match Microsoft's ACX StreamEngine::AllocateRtPackets layout: each packet
+     * gets a page-aligned, page-multiple NonPagedPool buffer + MDL, and packet 0
+     * is placed at `allocBytes - PacketSize` so packet 0 ends on a page boundary
+     * and packet 1 begins on a page boundary when ACX maps them adjacently into
+     * user space.
+     */
+    allocBytes = (ULONG)ROUND_TO_PAGES((SIZE_T)PacketSize);
+    firstPacketOffset = allocBytes - PacketSize;
 
-        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-        attributes.ParentObject = Stream;
-        status = WdfMemoryCreatePreallocated(&attributes, slice, PacketSize,
-                                             &memory[index]);
-        if (!NT_SUCCESS(status))
+    for (index = 0; index < PacketCount; index++) {
+        PUCHAR raw = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, allocBytes,
+                                             NTASI_MCA_POOL_TAG);
+        ULONG offset = (index == 0u) ? firstPacketOffset : 0u;
+        PMDL mdl;
+
+        if (raw == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
+        }
+        mdl = IoAllocateMdl(raw, allocBytes, FALSE, FALSE, NULL);
+        if (mdl == NULL) {
+            ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+        MmBuildMdlForNonPagedPool(mdl);
+        mdls[index] = mdl;
+        buffers[index] = raw + offset;
 
         ACX_RTPACKET_INIT(&packets[index]);
-        WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&packets[index].RtPacketBuffer, memory[index],
-                                          NULL);
-        packets[index].RtPacketOffset = 0;
+        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[index].RtPacketBuffer, mdl,
+                                       allocBytes);
+        packets[index].RtPacketOffset = offset;
         packets[index].RtPacketSize = PacketSize;
     }
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Packets = packets;
-    ctx->PacketMemory = memory;
-    ctx->Buffer = buffer;
+    ctx->PacketMdls = mdls;
+    ctx->PacketBuffers = buffers;
+    ctx->SingleBuffer = FALSE;
     ctx->PacketCount = PacketCount;
     ctx->PacketSize = PacketSize;
     ctx->ReadOffset = 0;
+    ctx->CurrentPacket = 0;
+    ctx->FramesRendered = 0;
+    ctx->LastClientPacket = 0;
     ctx->ClientPacketValid = FALSE;
+    ctx->EosSeen = FALSE;
+    ctx->EosPacket = 0;
+    ctx->EosLength = 0;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     *Packets = packets;
     return STATUS_SUCCESS;
 
 fail:
-    if (memory != NULL) {
+    if (mdls != NULL) {
         for (index = 0; index < PacketCount; index++) {
-            if (memory[index] != NULL)
-                WdfObjectDelete(memory[index]);
+            if (mdls[index] != NULL) {
+                PVOID raw = MmGetMdlVirtualAddress(mdls[index]);
+
+                IoFreeMdl(mdls[index]);
+                if (raw != NULL)
+                    ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            }
         }
-        ExFreePoolWithTag(memory, NTASI_MCA_POOL_TAG);
+        ExFreePoolWithTag(mdls, NTASI_MCA_POOL_TAG);
     }
+    if (buffers != NULL)
+        ExFreePoolWithTag(buffers, NTASI_MCA_POOL_TAG);
     if (packets != NULL)
         ExFreePoolWithTag(packets, NTASI_MCA_POOL_TAG);
-    if (buffer != NULL)
-        ExFreePoolWithTag(buffer, NTASI_MCA_POOL_TAG);
     return status;
 }
 

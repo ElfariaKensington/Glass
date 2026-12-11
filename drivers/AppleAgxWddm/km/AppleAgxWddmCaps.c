@@ -685,9 +685,13 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
                APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ516c ? 0x6031u : 0x8142u;
+    expectedChipId = isJ516c
+        ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? 0x6030u : 0x6031u)
+        : 0x8142u;
     expectedGen = isJ516c ? 15u : 17u;
-    expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
+    expectedVariant = isJ516c
+        ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? (uint32_t)'S' : (uint32_t)'C')
+        : (uint32_t)'G';
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||

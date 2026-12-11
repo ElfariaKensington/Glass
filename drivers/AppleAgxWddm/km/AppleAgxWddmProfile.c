@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleAgxWddm.h"
+#include "agxw_agx3_boot.h"
 
 /* No INF installs this value. It selects an inert diagnostic profile only;
  * trusted J813 resource/identity and firmware ownership are separate work. */
@@ -51,17 +52,26 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
         return STATUS_NOT_SUPPORTED;
     if (id == AGXW_PROFILE_J516C &&
         !(Adapter->StartMode == AGXW_START_MODE_FULL &&
-          Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified))
+          Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
+          Adapter->J813UnifiedResources.gpu[0].start == AGXW_G15C_SGX_BASE))
+        return STATUS_NOT_SUPPORTED;
+    if (id == AGXW_PROFILE_J514S &&
+        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
+          Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
+          Adapter->J813UnifiedResources.gpu[0].start == AGXW_G15S_SGX_BASE))
         return STATUS_NOT_SUPPORTED;
     /* The G17 startup is meaningless on any other profile; unified PDOs must
-     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C). */
+     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C, AURA6030 -> J514S). */
     if (id != AGXW_PROFILE_J813 && (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
                                     Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
                                     (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified)))
         return STATUS_NOT_SUPPORTED;
-    if (id != AGXW_PROFILE_J516C &&
-        Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified)
-        return STATUS_NOT_SUPPORTED;
+    if (Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified) {
+        uint32_t expectedId = (Adapter->J813UnifiedResources.gpu[0].start == AGXW_G15S_SGX_BASE)
+            ? AGXW_PROFILE_J514S : AGXW_PROFILE_J516C;
+        if (id != expectedId)
+            return STATUS_NOT_SUPPORTED;
+    }
     if (Adapter->HardwareProfile != NULL && Adapter->HardwareProfile != profile)
         return STATUS_INVALID_DEVICE_STATE;
     /* Same-profile G14 PnP restart retains the existing lifecycle contract.
@@ -139,6 +149,7 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     static const WCHAR requested[] = L"Requested J813 G17 (unverified)";
     static const WCHAR j516c_bios[] = L"Aura/Mu";
     static const WCHAR j516c_arch[] = L"Apple T6031 G15C";
+    static const WCHAR j514s_arch[] = L"Apple T6030 G15S";
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -150,6 +161,11 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     {
         RtlCopyMemory(version->BiosVersion, j516c_bios, sizeof(j516c_bios));
         RtlCopyMemory(version->GpuArchitecture, j516c_arch, sizeof(j516c_arch));
+    }
+    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S)
+    {
+        RtlCopyMemory(version->BiosVersion, j516c_bios, sizeof(j516c_bios));
+        RtlCopyMemory(version->GpuArchitecture, j514s_arch, sizeof(j514s_arch));
     }
     else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
     {

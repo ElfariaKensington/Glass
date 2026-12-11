@@ -109,14 +109,23 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
 {
     unsigned int i;
 
+    if (!Adapter->HardwareReady) {
+        Adapter->Telemetry.RenderPermitted = FALSE;
+        return;
+    }
+
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         UCHAR want = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
 
+        if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
+            continue;
+        }
         if (want == Adapter->SafetyProgrammedDvc[i]) {
             continue;
         }
         if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
             Adapter->SafetyProgrammedDvc[i] = want;
+            Adapter->Telemetry.AmpDvcReadback[i] = want;
         } else {
             /*
              * We could not make the amplifier quieter.  That is the one failure
@@ -175,6 +184,10 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
     }
 
     WdfSpinLockAcquire(adapter->HwLock);
+    if (!adapter->HardwareReady) {
+        WdfSpinLockRelease(adapter->HwLock);
+        return;
+    }
     was_tripped = adapter->Safety.tripped;
 
     AppleMcaSafetyPollAmps(adapter);
@@ -210,7 +223,10 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
      */
     ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
                                   ntasi_spksafe_j414s_speakers,
-                                  NTASI_TAS2764_DVC_LOCKED, TRUE,
+                                  NTASI_SPKSAFE_OUTPUT_AUTHORISED
+                                      ? NTASI_TAS2764_DVC_FLOOR
+                                      : NTASI_TAS2764_DVC_LOCKED,
+                                  TRUE,
                                   AppleMcaSafetyNow());
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */
@@ -219,6 +235,8 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
     WdfSpinLockRelease(Adapter->HwLock);
 
     if (Adapter->SafetyTimer != NULL) {
+        (VOID)WdfTimerStart(Adapter->SafetyTimer,
+                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
         return STATUS_SUCCESS;
     }
 

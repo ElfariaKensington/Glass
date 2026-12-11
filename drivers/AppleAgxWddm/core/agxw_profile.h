@@ -10,7 +10,8 @@ enum agxw_profile_id
 {
     AGXW_PROFILE_G14 = 0,
     AGXW_PROFILE_J813 = 1,
-    AGXW_PROFILE_J516C = 2
+    AGXW_PROFILE_J516C = 2,
+    AGXW_PROFILE_J514S = 3
 };
 struct agxw_hardware_profile
 {

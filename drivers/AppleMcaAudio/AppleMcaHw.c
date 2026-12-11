@@ -30,6 +30,21 @@ VOID AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value)
 
 /* -------------------------------------------------------------- PMGR ---- */
 
+static BOOLEAN AppleMcaPmgrTranslateOffset(PNTASI_MCA_ADAPTER Adapter, ULONG Offset,
+                                           ULONG *WindowOffset)
+{
+    ULONG base = Adapter->PmgrWindowBaseOffset;
+    ULONG rel;
+
+    if (Offset < base)
+        return FALSE;
+    rel = Offset - base;
+    if (rel + sizeof(ULONG) > Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST])
+        return FALSE;
+    *WindowOffset = rel;
+    return TRUE;
+}
+
 /*
  * Raise one pmgr_east power domain to PS_ACTIVE and wait for ACTUAL_PS to
  * follow.  Note the ordering constraint documented in
@@ -41,23 +56,37 @@ VOID AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value)
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
     PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+    ULONG window_offset = 0;
     ULONG waited = 0;
     ULONG value;
 
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    value = AppleMcaRead32(pmgr, Offset);
+    /*
+     * When the PMGR _CRS window is sliced above ps_sio (e.g. J514s starts at
+     * +0x1F8 to stay disjoint from KBL0 at +0x1B8/+0x1D8), ps_sio is already
+     * permanently active via KBL0/UART/iBoot and outside our aperture.
+     */
+    if (Offset < Adapter->PmgrWindowBaseOffset)
+        return STATUS_SUCCESS;
+
+    if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset)) {
+        Adapter->Telemetry.PmgrFailedOffset = Offset;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    value = AppleMcaRead32(pmgr, window_offset);
     if (((value & NTASI_MCA_PMGR_ACTUAL_PS_MASK) >> NTASI_MCA_PMGR_ACTUAL_PS_SHIFT) ==
         NTASI_MCA_PMGR_PS_ACTIVE) {
         return STATUS_SUCCESS; /* already up: iBoot or a previous start */
     }
 
-    AppleMcaModify32(pmgr, Offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
+    AppleMcaModify32(pmgr, window_offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
                      NTASI_MCA_PMGR_PS_ACTIVE);
 
     for (;;) {
-        value = AppleMcaRead32(pmgr, Offset);
+        value = AppleMcaRead32(pmgr, window_offset);
         if (((value & NTASI_MCA_PMGR_ACTUAL_PS_MASK) >> NTASI_MCA_PMGR_ACTUAL_PS_SHIFT) ==
             NTASI_MCA_PMGR_PS_ACTIVE) {
             return STATUS_SUCCESS;
@@ -76,11 +105,18 @@ NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
     PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+    ULONG window_offset = 0;
 
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    AppleMcaModify32(pmgr, Offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
+    if (Offset < Adapter->PmgrWindowBaseOffset)
+        return STATUS_SUCCESS;
+
+    if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset))
+        return STATUS_INVALID_PARAMETER;
+
+    AppleMcaModify32(pmgr, window_offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
                      NTASI_MCA_PMGR_PS_PWRGATE);
     return STATUS_SUCCESS;
 }
@@ -105,13 +141,23 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    for (i = 0; i < RTL_NUMBER_OF(chain); i++)
-        Adapter->Telemetry.PmgrBefore[i] = AppleMcaRead32(pmgr, chain[i]);
+    for (i = 0; i < RTL_NUMBER_OF(chain); i++) {
+        ULONG window_offset = 0;
+
+        if (AppleMcaPmgrTranslateOffset(Adapter, chain[i], &window_offset))
+            Adapter->Telemetry.PmgrBefore[i] = AppleMcaRead32(pmgr, window_offset);
+        else
+            Adapter->Telemetry.PmgrBefore[i] = 0x000000FFu;
+    }
 
     for (i = 0; i < RTL_NUMBER_OF(chain); i++) {
+        ULONG window_offset = 0;
         NTSTATUS status = AppleMcaPmgrRaise(Adapter, chain[i]);
 
-        Adapter->Telemetry.PmgrAfter[i] = AppleMcaRead32(pmgr, chain[i]);
+        if (AppleMcaPmgrTranslateOffset(Adapter, chain[i], &window_offset))
+            Adapter->Telemetry.PmgrAfter[i] = AppleMcaRead32(pmgr, window_offset);
+        else
+            Adapter->Telemetry.PmgrAfter[i] = 0x000000FFu;
         if (!NT_SUCCESS(status))
             return status;
     }

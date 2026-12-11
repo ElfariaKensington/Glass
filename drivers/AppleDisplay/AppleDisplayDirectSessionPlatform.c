@@ -3381,7 +3381,8 @@ BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
-           Run->C.Board->board_id == ASI_DCP_BOARD_J516C &&
+           (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
+            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 
