@@ -159,7 +159,10 @@ profile. Fixing it unblocks the battery and this driver at once.
 - The `last_notification`/count path collapses multiple events between polls to
   the newest value; that is why the primary path polls the authoritative `bHLD`
   state instead. A 60 ms poll catches every deliberate press.
-- Lid (`MSLD` / `SMC_EV_LID`) is decoded by the core but not published; the lid
-  switch belongs with `AppleLidAngle`/an `SW_LID` HID source and is out of scope
-  here.
+- HID has no lid switch usage. A lid change (`MSLD` / `SMC_EV_LID`) is
+  published as a System Control usage instead: closed is System Sleep, opened
+  is System Wake Up. Windows' modern standby acts on both; it does not see a
+  lid device, so the Control Panel lid action does not apply.
+- `PowerButtonMode` = 1 (driver parameter) restores the earlier Win+L lock chord
+  and leaves the lid unreported.
 - Everything past the two host-tested cores is unproven on hardware.

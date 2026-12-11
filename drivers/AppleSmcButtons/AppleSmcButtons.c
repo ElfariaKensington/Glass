@@ -360,6 +360,7 @@ AppleSmcButtonsEvtD0Entry(
         AppleSmcButtonsReadParameter(Device, L"EnableLongPress", 0) != 0;
     context->LockOnLidClose =
         AppleSmcButtonsReadParameter(Device, L"LockOnLidClose", 0) != 0;
+    context->PowerButtonMode = AppleSmcButtonsReadParameter(Device, L"PowerButtonMode", 0);
     context->TelemetryDirty = TRUE;
 
     /*

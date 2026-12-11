@@ -112,6 +112,14 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     KEVENT PollStop;
     BOOLEAN PollRunning;
 
+    /*
+     * PowerButtonMode (driver parameter, default 0): 0 = a press is a Windows
+     * power-button event and the lid reports sleep/wake, both through the HID
+     * System Control collection; 1 = the earlier Win+L lock chord, lid not
+     * reported.
+     */
+    ULONG PowerButtonMode;
+
     /* Diagnostics. */
     UINT32 PressCount;
     UINT32 LastNotificationSeen;
