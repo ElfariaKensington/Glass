@@ -1125,9 +1125,9 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
  * Bluetooth function would be far worse.
  */
 #define APPLE_BCM_WIFI_RX_BUFFER_SIZE 2048u
-#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 256u
+#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 1024u
 #define APPLE_BCM_WIFI_TX_BUFFER_SIZE 2048u
-#define APPLE_BCM_WIFI_TX_BUFFER_COUNT 256u
+#define APPLE_BCM_WIFI_TX_BUFFER_COUNT 512u
 #define APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE 4096u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_COUNT 8u
@@ -1394,6 +1394,13 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     APPLE_BCM_WIFI_RING TxFlowRing;
     BOOLEAN TxFlowRingLive;
     uint16_t TxFlowRingId;
+    APPLE_BCM_WIFI_RING TxUnicastFlowRing;
+    volatile BOOLEAN TxUnicastFlowRingLive;
+    volatile BOOLEAN TxUnicastFlowRingDeleted;
+    BOOLEAN TxUnicastFlowRingCreated;
+    uint16_t TxUnicastFlowRingId;
+    UCHAR TxUnicastBssid[6];
+    UCHAR TxUnicastSourceMac[6];
 
     /* Arena sub-allocations. */
     PUCHAR IoctlVirtual;
@@ -1448,10 +1455,17 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     /* Bounce-pool free lists, index-based so no pointer chasing at DISPATCH. */
     ULONG TxNextBuffer;
     uint8_t TxBufferIsDhcp[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    volatile LONG TxBufferIsEapol[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
+    volatile LONG PendingEapolTx;
+    KEVENT EapolTxIdle;
     ULONG RxPostedCount;
     ULONG EventPostedCount;
 
-    /* IOCTL channel. */
+    /* IOCTL channel. Serialized by IoctlMutex across concurrent PASSIVE WDI
+     * work items so background maintenance (e.g. stray-roam DISASSOC or
+     * SET_ADAPTER_CONFIGURATION MAC apply) never bounces DOT11_RESET / SCAN /
+     * CONNECT / ADD_CIPHER_KEYS with STATUS_DEVICE_BUSY. */
+    KMUTEX IoctlMutex;
     uint32_t NextRequestId;
     uint16_t NextTransactionId;
     volatile LONG IoctlPending;
@@ -1782,9 +1796,31 @@ NTSTATUS AppleBcmWifiHwIoctl(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
 
 /* Chunked CLM regulatory-blob download ("clmload"); without it the firmware has
  * no regulatory table and "chanspecs" is empty. BytesPushed may be NULL. */
+NTSTATUS AppleBcmWifiHwDownloadBlob(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char *LoadVar,
+    const char *StatusVar, const UCHAR *Data, uint32_t Length,
+    uint32_t *BytesPushed, uint32_t *FwStatusOut);
+
 NTSTATUS AppleBcmWifiHwDownloadClm(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
     uint32_t Length, uint32_t *BytesPushed);
+
+/* Query or apply the Broadcom "country" iovar (struct brcmf_fil_country_le).
+ * Mirrors Linux brcmf_cfg80211_update_country with Apple's trivial ISO-3166
+ * mapping (rev=0, falling back to rev=-1 if firmware requests default rev).
+ * Non-fatal: callers keep firmware's existing regulatory table on refusal. */
+NTSTATUS AppleBcmWifiHwGetCountry(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    struct apple_bcm_wifi_country *Out);
+NTSTATUS AppleBcmWifiHwSetCountry(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char Alpha2[2]);
+
+BOOLEAN AppleBcmWifiHwHasTxSpace(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+NTSTATUS AppleBcmWifiHwSetIovarU32(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const char *Name,
+    uint32_t Value);
 
 /* Activate firmware events (read-modify-write "event_msgs" at the firmware's own
  * mask length). Without it the chip emits no ESCAN_RESULT/LINK events. */
@@ -1832,6 +1868,39 @@ PUCHAR AppleBcmWifiHwGetTxBuffer(
 /* Submit the current TX slot after the caller has filled FrameLength bytes. */
 BOOLEAN AppleBcmWifiHwSubmitPreparedTransmit(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG FrameLength);
+
+BOOLEAN AppleBcmWifiHwSubmitPreparedTransmitEx(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG FrameLength,
+    BOOLEAN RingDoorbell);
+
+VOID AppleBcmWifiHwRingDoorbell(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/* Re-apply PM_OFF post-association and establish a dedicated unicast TX flow
+ * ring targeting the associated AP BSSID. PASSIVE_LEVEL. */
+VOID AppleBcmWifiHwConfigureConnectedLink(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR Bssid[6]);
+
+/* Immediately stop routing TX frames to the unicast flow ring (callable at
+ * <= DISPATCH_LEVEL, e.g. from unsolicited disconnect/roam events). */
+VOID AppleBcmWifiHwDetachUnicastFlowRing(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/* Detach and delete the unicast TX flow ring on firmware so disconnect/roam
+ * never leaves a stale ring bound to an old AP BSSID or station MAC.
+ * PASSIVE_LEVEL. */
+VOID AppleBcmWifiHwTeardownUnicastFlowRing(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/* Wait up to TimeoutMs for any in-flight 802.1X/EAPOL TX frames (such as
+ * 4-way handshake M4) to finish transmitting before installing pairwise/group
+ * cipher keys (mirrors brcmfmac brcmf_netdev_wait_pend8021x). PASSIVE_LEVEL. */
+VOID AppleBcmWifiHwWaitPendingEapolTx(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG TimeoutMs);
+
+/* Clear pending EAPOL TX tracking on port reset or hardware stop. */
+VOID AppleBcmWifiHwResetPendingEapolTx(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Create the single TX flow ring for the primary interface. */
 NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
@@ -1955,6 +2024,16 @@ NTSTATUS AppleBcmWifiReadBackplaneOtpWords16(
 VOID AppleBcmWifiIndicateReceive(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Frame,
     ULONG FrameLength);
+
+BOOLEAN AppleBcmWifiIndicateReceiveDeferred(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Frame,
+    ULONG FrameLength);
+
+VOID AppleBcmWifiFlushRxNotification(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+VOID AppleBcmWifiNotifyTxSpaceAvailable(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Called when a firmware event has been decoded; drives link state. */
 VOID AppleBcmWifiIndicateEvent(

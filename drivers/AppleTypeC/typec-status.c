@@ -115,7 +115,8 @@ static void PrintStatus(HANDLE h)
         };
         uint32_t pdoMv = ((p->ActivePdo >> 10) & 0x3FFu) * 50u;
         uint32_t pdoMa = (p->ActivePdo & 0x3FFu) * 10u;
-        print_fmt("  Port %u (HPM USID=0x%02x MODE='%s'):\n", p->PortIndex, p->HpmUsid, cc);
+        print_fmt("  Port %u (HPM USID=0x%02x MODE='%s'%s):\n",
+                  p->PortIndex, p->HpmUsid, cc, (p->Present == 2u) ? " PROXY-SHARED USB4-ONLY" : "");
         print_fmt("    Ace3: STATUS=0x%08x DATA_STATUS=0x%08x PWR=0x%04x PDO=0x%08x (%u mV / %u mA)\n",
                   p->AceStatus, p->AceDataStatus, p->AcePowerStatus, p->ActivePdo, pdoMv, pdoMa);
         print_fmt("    Link: plug=%u flip=%u role=%s/%s USB2=%u USB3=%u(gen2=%u) USB4=%u TBT=%u DP=%u cable_spd=%u partner=%04x:%04x\n",

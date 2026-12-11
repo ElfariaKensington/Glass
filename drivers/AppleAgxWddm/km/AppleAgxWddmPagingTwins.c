@@ -3991,22 +3991,32 @@ static ULONG AgxwRevokeFramesLocked(
             continue;
         if (marked_count < RTL_NUMBER_OF(marked))
             marked[marked_count++] = shadow->OwnerProcess;
-        /* Boot 2 (M3, case A): the revoke's own mark refuses the walked
-         * process's submits; it is counted as a walked change. */
-        if (AgxwUsesAgx3Backend(Adapter) && shadow->OwnerProcess != NULL &&
-            AgxwG17RenderProcessWalkedLocked(Adapter, shadow->OwnerProcess))
-            AgxwPagingWalkedChangeLocked(Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_REVOKE);
-        AgxwG17RenderNoteDroppedLocked(
-            Adapter, shadow->OwnerProcess,
-            agxw_g17_ddi_drop_where(
-                (uint32_t)Operation, 0u, 0u,
-                AGXW_RULE_A_DETAIL_REVOKED,
-                (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
-                    Adapter, shadow->OwnerProcess, 0u,
-                    AGXW_RULE_A_DETAIL_REVOKED, (ULONG)Operation, 0u, 0u)),
-            STATUS_SUCCESS,
-            agxw_g17_ddi_drop_detail(JournalVa, hit, 0u, 0, 0, 0),
-            InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+        /* Item 50+: on AGX3, native TLBI VMALLE1OS (issued by caller) reaches
+         * the GPU UAT directly and case-B idle wait already ensured no walked
+         * job is in flight over these pages. Zeroing the leaves, bumping UAT
+         * mutation generation, and flushing TLB enforces Rule A without
+         * permanently poisoning the process with G17DroppedUpdates (VidMm
+         * legally issues UNMAP_APERTURE_SEGMENT before UPDATE_PAGE_TABLE on
+         * eviction or shared-surface teardown). */
+        if (AgxwUsesAgx3Backend(Adapter)) {
+            if (shadow->OwnerProcess != NULL) {
+                AgxwG17RenderNotePteChangeLocked(Adapter, shadow->OwnerProcess);
+                if (AgxwG17RenderProcessWalkedLocked(Adapter, shadow->OwnerProcess))
+                    AgxwPagingWalkedChangeLocked(Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_REVOKE);
+            }
+        } else {
+            AgxwG17RenderNoteDroppedLocked(
+                Adapter, shadow->OwnerProcess,
+                agxw_g17_ddi_drop_where(
+                    (uint32_t)Operation, 0u, 0u,
+                    AGXW_RULE_A_DETAIL_REVOKED,
+                    (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                        Adapter, shadow->OwnerProcess, 0u,
+                        AGXW_RULE_A_DETAIL_REVOKED, (ULONG)Operation, 0u, 0u)),
+                STATUS_SUCCESS,
+                agxw_g17_ddi_drop_detail(JournalVa, hit, 0u, 0, 0, 0),
+                InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+        }
     }
     return revoked;
 }
@@ -4462,8 +4472,12 @@ NTSTATUS AgxwPagingWalkedIdleWaitLocked(
         if (!waited) {
             waited = TRUE;
             start = now;
-            deadline = now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+            deadline = now + AgxwPagingOwnerWait100nsLocked(Adapter);
             (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaits);
+        } else {
+            ULONGLONG allowed = AgxwPagingOwnerWait100nsLocked(Adapter);
+            if (start + allowed > deadline)
+                deadline = start + allowed;
         }
         if (now >= deadline) {
             status = AgxwPagingGpuOffLocked(Adapter, Operation);
@@ -4723,6 +4737,7 @@ static NTSTATUS AgxwApertureRequestOneLocked(
     BOOLEAN display_revoked = FALSE;
     BOOLEAN walked_wait = FALSE;
     ULONG cpu_user_polls = 0u;
+    ULONGLONG owner_start = 0u;
     ULONGLONG owner_deadline = 0u;
     ULONGLONG display_deadline = 0u;
     ULONGLONG walked_start = 0u;
@@ -4757,9 +4772,13 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                 continue;
             }
             if (owner_deadline == 0u) {
-                owner_deadline =
-                    now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+                owner_start = now;
+                owner_deadline = now + AgxwPagingOwnerWait100nsLocked(Adapter);
                 (VOID)InterlockedIncrement(&Adapter->PagingOwnerWaits);
+            } else {
+                ULONGLONG allowed = AgxwPagingOwnerWait100nsLocked(Adapter);
+                if (owner_start + allowed > owner_deadline)
+                    owner_deadline = owner_start + allowed;
             }
             /* Boot 2 (M3, case B): a walked process's work in flight. */
             if (!walked_wait &&

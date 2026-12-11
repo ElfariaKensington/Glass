@@ -193,6 +193,59 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     }
 
     KeMemoryBarrier();
+    {
+        const SIZE_T kFastChunkPages = 1024u;
+        const SIZE_T kFastChunkBytes = kFastChunkPages * PAGE_SIZE;
+        SIZE_T mdl_bytes = MmSizeOfMdl(NULL, kFastChunkBytes + PAGE_SIZE);
+        PMDL fast_mdl = (PMDL)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, mdl_bytes, AGXW_POOL_TAG);
+
+        if (fast_mdl != NULL) {
+            while (copied_bytes < Length) {
+                uint64_t source_offset = ApertureOffset + copied_bytes;
+                SIZE_T chunk_first_page = (SIZE_T)(source_offset / PAGE_SIZE);
+                SIZE_T chunk_page_offset =
+                    (SIZE_T)(source_offset & (PAGE_SIZE - 1u));
+                SIZE_T chunk = Length - copied_bytes;
+                SIZE_T chunk_pages;
+                PPFN_NUMBER pfns;
+                PVOID mapping;
+                BOOLEAN mapped_cached = TRUE;
+
+                if (chunk > kFastChunkBytes)
+                    chunk = kFastChunkBytes;
+                chunk_pages =
+                    (chunk_page_offset + chunk + PAGE_SIZE - 1u) / PAGE_SIZE;
+                MmInitializeMdl(fast_mdl, NULL, (ULONG)(chunk_pages * PAGE_SIZE));
+                fast_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+                pfns = MmGetMdlPfnArray(fast_mdl);
+                RtlCopyMemory(
+                    pfns, &Adapter->AperturePagePfns[chunk_first_page],
+                    chunk_pages * sizeof(*pfns));
+                mapping = MmMapLockedPagesSpecifyCache(
+                    fast_mdl, KernelMode, MmCached, NULL, FALSE,
+                    NormalPagePriority | MdlMappingNoExecute);
+                if (mapping == NULL) {
+                    mapped_cached = FALSE;
+                    mapping = MmMapLockedPagesSpecifyCache(
+                        fast_mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                        NormalPagePriority | MdlMappingNoExecute);
+                }
+                if (mapping == NULL)
+                    break;
+                if (mapped_cached && allocation->Plan.cached == 0u)
+                    KeFlushIoBuffers(fast_mdl, TRUE, TRUE);
+                RtlCopyMemory(
+                    (PUCHAR)Destination + copied_bytes,
+                    (PUCHAR)mapping + chunk_page_offset, chunk);
+                if (mapped_cached && allocation->Plan.cached == 0u)
+                    KeFlushIoBuffers(fast_mdl, TRUE, TRUE);
+                MmUnmapLockedPages(mapping, fast_mdl);
+                copied_bytes += chunk;
+            }
+            ExFreePoolWithTag(fast_mdl, AGXW_POOL_TAG);
+        }
+    }
     while (copied_bytes < Length) {
         uint64_t source_offset = ApertureOffset + copied_bytes;
         SIZE_T page_index = (SIZE_T)(source_offset / PAGE_SIZE);
@@ -2976,6 +3029,7 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
 
     if (Adapter == NULL || GpuVa == 0u || Length == 0u ||
         !AgxwG17RenderHasLiveShadowSlabs(Adapter) ||
+        Adapter->NonPrimaryCpuVisibleShadowCount == 0u ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     if (Length > UINT64_MAX - GpuVa)
@@ -3047,6 +3101,248 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
             return status;
     }
     return STATUS_SUCCESS;
+}
+
+#define AGXW_CDM_WALK_CHUNK_BYTES 2048u
+
+static BOOLEAN AgxwReadVmU32PhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    uint32_t VmId,
+    struct ntasi_agx_uat_walk_cache *WalkCache,
+    uint64_t *CachedPageVa,
+    uint64_t *CachedPagePa,
+    uint64_t *CachedChunkVa,
+    uint8_t ChunkBuf[AGXW_CDM_WALK_CHUNK_BYTES],
+    uint64_t GpuVa,
+    uint32_t *OutWord)
+{
+    uint64_t page_va = GpuVa & ~UINT64_C(0x3fff);
+    uint64_t chunk_va = GpuVa & ~((uint64_t)AGXW_CDM_WALK_CHUNK_BYTES - 1u);
+    uint64_t chunk_off = GpuVa & ((uint64_t)AGXW_CDM_WALK_CHUNK_BYTES - 1u);
+    uint64_t page_pa;
+
+    if (OutWord == NULL || (GpuVa & 3u) != 0u ||
+        chunk_off + sizeof(*OutWord) > AGXW_CDM_WALK_CHUNK_BYTES)
+        return FALSE;
+    if (*CachedChunkVa != chunk_va) {
+        MM_COPY_ADDRESS copy_addr;
+        SIZE_T copied = 0u;
+        if (*CachedPageVa == page_va && *CachedPagePa != 0u) {
+            page_pa = *CachedPagePa;
+        } else {
+            NTSTATUS st = AgxwMemoryPagingVirtualWalkLocked(
+                Adapter, VmId, page_va, NTASI_AGX_UAT_PERM_R,
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                WalkCache,
+#else
+                NULL,
+#endif
+                &page_pa, NULL);
+            if (!NT_SUCCESS(st) || page_pa == 0u)
+                return FALSE;
+            *CachedPageVa = page_va;
+            *CachedPagePa = page_pa;
+        }
+        copy_addr.PhysicalAddress.QuadPart =
+            (LONGLONG)(page_pa + (chunk_va - page_va));
+        if (!NT_SUCCESS(MmCopyMemory(ChunkBuf, copy_addr,
+                                     AGXW_CDM_WALK_CHUNK_BYTES,
+                                     MM_COPY_MEMORY_PHYSICAL, &copied)) ||
+            copied != AGXW_CDM_WALK_CHUNK_BYTES) {
+            *CachedChunkVa = UINT64_MAX;
+            return FALSE;
+        }
+        *CachedChunkVa = chunk_va;
+    }
+    RtlCopyMemory(OutWord, ChunkBuf + chunk_off, sizeof(*OutWord));
+    return TRUE;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
+    PAGXW_ADAPTER Adapter,
+    uint32_t VmId,
+    uint64_t BaseVa,
+    uint64_t EndVa,
+    PULONG LinksSyncedOut)
+{
+    uint64_t len;
+    uint64_t va;
+    uint64_t chunk_end;
+    uint64_t visited[128];
+    uint8_t chunk_buf[AGXW_CDM_WALK_CHUNK_BYTES];
+    uint32_t links = 0u;
+    uint32_t steps;
+    uint64_t cached_page_va = UINT64_MAX;
+    uint64_t cached_page_pa = 0u;
+    uint64_t cached_chunk_va = UINT64_MAX;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    NTSTATUS status;
+
+    if (LinksSyncedOut != NULL)
+        *LinksSyncedOut = 0u;
+    if (Adapter == NULL || BaseVa == 0u || EndVa <= BaseVa ||
+        !AgxwG17RenderHasLiveShadowSlabs(Adapter) ||
+        Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->NonPrimaryCpuVisibleShadowCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    len = EndVa - BaseVa;
+    if (len > UINT64_C(0x100000))
+        len = UINT64_C(0x100000);
+    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(Adapter, VmId, BaseVa, len);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Walk AGX3/G15C CDM stream records and sync every linked 128 KiB chunk
+     * (AGX_CDM_BLOCK_TYPE_STREAM_LINK = 1, matching HK_CMD_BO_SIZE) so
+     * shadow-backed continuation chunks are never read as stale/zero memory by
+     * CDM. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    va = BaseVa;
+    chunk_end = BaseVa + len;
+    visited[0] = BaseVa;
+    for (steps = 0u; steps < 65536u; steps++) {
+        uint32_t w0 = 0u;
+        uint32_t type;
+
+        if (va + 4u > chunk_end)
+            break;
+        if (!AgxwReadVmU32PhysicalLocked(Adapter, VmId, &walk_cache,
+                                         &cached_page_va, &cached_page_pa,
+                                         &cached_chunk_va, chunk_buf,
+                                         va, &w0))
+            break;
+        type = w0 >> 29u;
+        if (type == 0u) { /* AGX_CDM_BLOCK_TYPE_LAUNCH */
+            uint32_t mode = (w0 >> 27u) & 3u;
+            uint32_t rec_len = (mode == 2u) ? 24u
+                             : (mode == 1u) ? 36u
+                             : (mode == 0u) ? 40u : 0u;
+            if (rec_len == 0u || va + rec_len > chunk_end)
+                break;
+            va += rec_len;
+        } else if (type == 1u) { /* AGX_CDM_BLOCK_TYPE_STREAM_LINK */
+            uint32_t w1 = 0u;
+            uint64_t target;
+            BOOLEAN seen = FALSE;
+            BOOLEAN with_return = ((w0 >> 28u) & 1u) != 0u;
+            if (va + 8u > chunk_end || (w0 & 0x0fff0000u) != 0u || links >= 127u)
+                break;
+            if (!AgxwReadVmU32PhysicalLocked(Adapter, VmId, &walk_cache,
+                                             &cached_page_va, &cached_page_pa,
+                                             &cached_chunk_va, chunk_buf,
+                                             va + 4u, &w1))
+                break;
+            target = ((uint64_t)(w0 & 0xffffu) << 32) | (uint64_t)w1;
+            if (target == 0u || (target & 3u) != 0u)
+                break;
+            for (uint32_t k = 0u; k <= links; k++) {
+                if (visited[k] == target) {
+                    seen = TRUE;
+                    break;
+                }
+            }
+            if (!seen) {
+                status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                    Adapter, VmId, target, UINT64_C(0x20000));
+                if (!NT_SUCCESS(status))
+                    return status;
+                links++;
+                visited[links] = target;
+            }
+            if (with_return) {
+                va += 8u;
+            } else {
+                if (seen)
+                    break;
+                va = target;
+                chunk_end = target + UINT64_C(0x20000);
+                cached_page_va = UINT64_MAX;
+                cached_page_pa = 0u;
+                cached_chunk_va = UINT64_MAX;
+            }
+        } else if (type == 2u || type == 4u) { /* STREAM_TERMINATE / RETURN */
+            break;
+        } else if (type == 3u || type == 5u) { /* BARRIER / LINK_PADDING */
+            va += 4u;
+        } else {
+            break;
+        }
+    }
+    if (LinksSyncedOut != NULL)
+        *LinksSyncedOut = links;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwCaptureFaultShadowMetaLocked(
+    PAGXW_ADAPTER Adapter,
+    uint64_t PhysicalPage,
+    uint32_t PageOffset,
+    uint8_t *OutBuf)
+{
+    PAGXW_ALLOCATION allocation = NULL;
+    SIZE_T page_index = 0u;
+    uint32_t meta[8];
+    NTSTATUS st;
+
+    if (OutBuf == NULL)
+        return;
+    RtlZeroMemory(OutBuf, 1024u);
+    RtlZeroMemory(meta, sizeof(meta));
+    if (Adapter == NULL || PhysicalPage == 0u || KeGetCurrentIrql() > APC_LEVEL)
+        return;
+
+    st = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, PhysicalPage, &allocation, &page_index);
+    if (!NT_SUCCESS(st) || allocation == NULL) {
+        meta[0] = 0x45524944u; /* 'DIRE' (direct-mapped, not shadow) */
+        meta[1] = (uint32_t)Adapter->AllocationShadowLookupCount;
+        meta[2] = (uint32_t)(PhysicalPage & 0xffffffffu);
+        meta[3] = (uint32_t)(PhysicalPage >> 32);
+        RtlCopyMemory(OutBuf, meta, sizeof(meta));
+        return;
+    }
+
+    PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+        AgxwMemoryFallbackAtLocked(allocation, page_index);
+    meta[0] = 0x57444853u; /* 'SHDW' */
+    if (rec != NULL) {
+        uint32_t flags = 0u;
+        if (rec->Page.bound != 0u) flags |= (1u << 0);
+        if (rec->Page.gpu_dirty != 0u) flags |= (1u << 1);
+        if (rec->Page.cpu_authoritative != 0u) flags |= (1u << 2);
+        if (allocation->Plan.cpu_visible != 0u) flags |= (1u << 3);
+        if (allocation->Plan.cached != 0u) flags |= (1u << 4);
+        if (AgxwAllocationOwnsCanonicalBacking(allocation)) flags |= (1u << 5);
+        if (AgxwMemorySourceAliasMatches(&rec->Alias, rec->Page.source_pa)) flags |= (1u << 6);
+        if (allocation->Plan.primary) flags |= (1u << 7);
+        flags |= ((uint32_t)(rec->NonPrimaryWriteRefs & 0xffu) << 8);
+        flags |= ((uint32_t)(rec->Page.source_count & 0xffu) << 16);
+        meta[1] = flags;
+        meta[2] = (uint32_t)(rec->Page.source_pa[0] & 0xffffffffu);
+        meta[3] = (uint32_t)(rec->Page.source_pa[0] >> 32);
+        meta[4] = (uint32_t)(rec->LastCopyInSyncEpoch & 0xffffffffu);
+        meta[5] = (uint32_t)(rec->LastCopyInSyncEpoch >> 32);
+        meta[6] = (uint32_t)page_index;
+        meta[7] = (uint32_t)allocation->Plan.flags;
+
+        uint32_t sub = (PageOffset >> 12) & 3u;
+        uint32_t sub_off = PageOffset & 0xfffu;
+        if (sub < rec->Page.source_count && rec->Page.source_pa[sub] != 0u) {
+            SIZE_T to_copy = 1024u - sizeof(meta);
+            if (sub_off + to_copy > PAGE_SIZE)
+                to_copy = PAGE_SIZE - sub_off;
+            MM_COPY_ADDRESS src_addr;
+            SIZE_T copied = 0u;
+            src_addr.PhysicalAddress.QuadPart =
+                (LONGLONG)(rec->Page.source_pa[sub] + sub_off);
+            (VOID)MmCopyMemory(OutBuf + sizeof(meta), src_addr, to_copy,
+                               MM_COPY_MEMORY_PHYSICAL, &copied);
+        }
+    }
+    RtlCopyMemory(OutBuf, meta, sizeof(meta));
 }
 
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,

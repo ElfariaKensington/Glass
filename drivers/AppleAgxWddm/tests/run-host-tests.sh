@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=35
-EXPECTED_SANITIZE=34
+EXPECTED_PLAIN=36
+EXPECTED_SANITIZE=35
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -720,6 +720,13 @@ build_and_run agxw-submit \
 # WDDM may remove an index-zero cross-pipe barrier only after exact paired
 # Event-stamp, queue-record, slot-generation and scheduler-terminal proof.
 # This suite also materializes preserved/elided plans and pins ring order.
+build_and_run agxw-g13-command \
+    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/tests/AgxwG13CommandTests.c"
+
 build_and_run agxw-barrier-elision \
     -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
     "$root/core/agxw_barrier_elision.c" \
@@ -1001,6 +1008,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/tests/AgxwSubmitTests.c"
+
+    sanitize_and_run agxw-g13-command \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/tests/AgxwG13CommandTests.c"
 
     sanitize_and_run agxw-barrier-elision \
         -I "$root/core" \

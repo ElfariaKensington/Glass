@@ -26,6 +26,9 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
     ZwClose(key);
     if (status == STATUS_OBJECT_NAME_NOT_FOUND)
     {
+        /* A PnP restart keeps the profile the live identity selected. */
+        if (Adapter->HardwareProfile != NULL)
+            return STATUS_SUCCESS;
         id = AGXW_PROFILE_G14;
     }
     else if (!NT_SUCCESS(status))
@@ -60,6 +63,9 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
           Adapter->J813UnifiedResources.gpu[0].start == AGXW_G15S_SGX_BASE))
         return STATUS_NOT_SUPPORTED;
+    if (id == AGXW_PROFILE_T6000_G13 &&
+        Adapter->StartMode != AGXW_START_MODE_FULL)
+        return STATUS_NOT_SUPPORTED;
     /* The G17 startup is meaningless on any other profile; unified PDOs must
      * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C, AURA6030 -> J514S). */
     if (id != AGXW_PROFILE_J813 && (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
@@ -90,6 +96,35 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
         Adapter->Identity.gpu_revision = 0;
         Adapter->Identity.features = 0;
     }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwAdoptMeasuredGpuProfile(PAGXW_ADAPTER Adapter,
+                                     uint32_t GpuGeneration)
+{
+    const struct agxw_hardware_profile *profile;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    /* An explicit J813/J516C diagnostic profile is not overridden by the
+     * fused identity; it exists to exercise those profiles on other parts. */
+    if (Adapter->HardwareProfile != NULL &&
+        Adapter->HardwareProfile->id != AGXW_PROFILE_G14)
+        return STATUS_SUCCESS;
+    if (GpuGeneration == 13u)
+        profile = agxw_profile_lookup(AGXW_PROFILE_T6000_G13);
+    else if (GpuGeneration == 14u)
+        profile = agxw_profile_lookup(AGXW_PROFILE_G14);
+    else
+        return STATUS_NOT_SUPPORTED;
+    if (profile == NULL)
+        return STATUS_NOT_SUPPORTED;
+    if ((Adapter->Started || Adapter->FirmwareBooted ||
+         Adapter->HardwarePrepared || Adapter->VmTable.live_count ||
+         Adapter->UserUat.live_count) &&
+        Adapter->HardwareProfile != profile)
+        return STATUS_INVALID_DEVICE_STATE;
+    Adapter->HardwareProfile = profile;
     return STATUS_SUCCESS;
 }
 
@@ -150,6 +185,8 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     static const WCHAR j516c_bios[] = L"Aura/Mu";
     static const WCHAR j516c_arch[] = L"Apple T6031 G15C";
     static const WCHAR j514s_arch[] = L"Apple T6030 G15S";
+    static const WCHAR t6000_bios[] = L"Aura/Mu";
+    static const WCHAR t6000_arch[] = L"Apple T6000 G13S";
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -171,6 +208,11 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     {
         RtlCopyMemory(version->BiosVersion, unverified, sizeof(unverified));
         RtlCopyMemory(version->GpuArchitecture, requested, sizeof(requested));
+    }
+    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13)
+    {
+        RtlCopyMemory(version->BiosVersion, t6000_bios, sizeof(t6000_bios));
+        RtlCopyMemory(version->GpuArchitecture, t6000_arch, sizeof(t6000_arch));
     }
     else
     {

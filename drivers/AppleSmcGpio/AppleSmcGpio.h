@@ -83,8 +83,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     struct apple_smc_gpio_start_telemetry_v1 PublishedTelemetry;
 
     /*
-     * 0.7.0.0: Ftst system-mode fan unlock tracking and autonomous kernel
-     * thermal/fan watchdog with overheat shutdown protection.
+     * 0.7.0.0 / 0.7.7.0: Ftst system-mode fan unlock tracking and autonomous
+     * kernel thermal/fan watchdog with smoothed piecewise curve and overheat
+     * shutdown protection.
      */
     BOOLEAN FtstProbed;
     BOOLEAN FtstSupported;
@@ -92,13 +93,18 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 FanUserManualMask;
     UINT32 FanKernelManualMask;
     UINT32 FanCount;
+    UINT32 FanMinRpm[4];
+    UINT32 FanMaxRpm[4];
     UINT32 FanLastTargetRpm[4];
     UINT32 FanLastActualRpm[4];
+    struct ntasi_smc_fan_curve_state FanCurve;
+    UINT32 FanCurvePermille;
     LONG ThermalHotspotDeciC;
+    LONG ThermalSmoothedDeciC;
     LONG ThermalPressure;
     UINT32 ThermalCriticalStreak;
     UINT32 ThermalOverheatTrips;
-    ULONGLONG ThermalCoolSince100ns;
+    ULONGLONG LastThermalPoll100ns;
     BOOLEAN ThermalCurveActive;
     BOOLEAN ThermalThreadStarted;
     KEVENT ThermalStopEvent;

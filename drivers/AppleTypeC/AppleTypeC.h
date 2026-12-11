@@ -12,6 +12,7 @@
 
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
+    BOOLEAN         ProxyUsb4Only; /* Aura owns USB2PHY/DWC3/PIPE; driver touches ACIOPHY core + HPM only */
     uint32_t        PortIndex;
     uint8_t         SpmiBus;      /* 0 = nub-spmi-a0, 1 = nub-spmi-a1 (J516c Port 2) */
     uint8_t         HpmUsid;
@@ -99,6 +100,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     uint32_t        ChipId;
     uint32_t        BoardId;
     uint32_t        GuestPortMask;
+    uint32_t        ProxyUsb4PortMask;
     uint32_t        HandoffSections;
 
     APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];

@@ -87,6 +87,16 @@ int asi_disp_cursor_copy_argb(
     uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
     struct asi_disp_cursor_shape *out_shape);
 
+int asi_disp_cursor_copy_monochrome(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape);
+
+int asi_disp_cursor_copy_masked_color(
+    const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t x_hot, uint32_t y_hot, void *dst, size_t dst_capacity,
+    struct asi_disp_cursor_shape *out_shape);
+
 /* Clip a cursor top-left position against the source raster, then widen the
  * source and destination window with transparent pixels to DCP's safe 32x32
  * minimum. Windows already applies the hotspot before SetPointerPosition, so

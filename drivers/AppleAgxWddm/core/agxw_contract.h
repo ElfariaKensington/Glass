@@ -137,8 +137,9 @@ struct agxw_adapter_identity {
     uint32_t gpu_revision;     /* BCD; 0x10 == "B0", 0x20 == "C0" */
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
-    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G13/G14) or
-                                * AGXW_PARAMS_GLOBAL_G17_SIZE (G17 render) */
+    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G14), or
+                                * AGXW_PARAMS_GLOBAL_G17_SIZE for G13 and
+                                * the G17 render adapter */
     uint32_t submit_private_max_version; /* Highest accepted submit version */
 };
 
@@ -3216,6 +3217,15 @@ enum agxw_adopt_failure_reason {
 #define AGXW_J414S_GPU_REVISION   0x10u /* "B0" (Linux); J414s letter unverified */
 #define AGXW_J414S_MAX_FREQUENCY_KHZ 1398000u
 
+/* T6000 / M1 Pro pinned values. The maximum is the last entry of this J316s
+ * machine's live /arm-io/sgx "perf-states" table (1,296,000,000 Hz); Mu should
+ * publish the same number as ntasp,gpu-max-frequency-khz so this is only the
+ * fallback when _DSD is unavailable. */
+#define AGXW_T6000_CHIP_ID        0x6000u
+#define AGXW_T6000_GPU_GENERATION 13u
+#define AGXW_T6000_GPU_VARIANT    0x53u /* 'S' */
+#define AGXW_T6000_MAX_FREQUENCY_KHZ 1296000u
+
 /* Synthetic PCI-style identity reported through DxgkDdiGetVendorAndDevice, if
  * dxgkrnl asks. Advisory only -- see the header comment above. */
 #define AGXW_PCI_VENDOR_ID 0x106Bu /* Apple Inc., real PCI-SIG assignment */
@@ -3962,8 +3972,32 @@ enum agxw_escape_op {
     AGXW_ESC_GET_POOL = 2,   /* payload: struct agxw_escape_pool */
     /* Op 3 is reserved for VM_STATUS; it is not implemented or admitted. */
     AGXW_ESC_QUERY_ALLOCATION = 4, /* payload: struct agxw_allocation_info */
-    AGXW_ESC_OP_COUNT = 5
+    AGXW_ESC_G13_PRESENT_FB = 5,
+    AGXW_ESC_G13_PERF = 6,
+    AGXW_ESC_OP_COUNT = 7
 };
+
+struct agxw_g13_perf_info {
+    uint32_t valid;
+    uint32_t hwdata_a_size;
+    uint32_t max_freq_mhz;
+    uint32_t freq_mhz_int;
+    uint32_t temp_c;
+    uint32_t avg_power_mw;
+    uint64_t update_ts;
+    uint32_t head_words[24];
+};
+
+struct agxw_g13_present_fb {
+    uint64_t user_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch;
+    uint32_t allocation;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+_Static_assert(sizeof(struct agxw_g13_present_fb) == 32, "g13_present_fb.size");
 
 /* Device-scoped, read-only metadata for an allocation opened by the caller.
  * This is the wire contract consumed by G17 Mesa's allocation-info v1.
@@ -4030,9 +4064,9 @@ _Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
 /* sizeof(drm_asahi_params_global) in Mesa cd05d39 / Linux e50ba38
  * asahi_drm.h: the 592-byte block plus usc_generation, gpu_hal_generation,
  * memory_limit and client_memory_limit (core/agxw_agx3_params.h). A tail
- * extension of the 592-byte layout, so the contract version is unchanged:
- * the G17 render adapter announces it in params_blob_size and answers only
- * that size. */
+ * extension of the 592-byte layout, so the contract version is unchanged.
+ * G13 and the G17 render adapter announce it in params_blob_size and answer
+ * only that size; G14 keeps the 592-byte reply. */
 #define AGXW_PARAMS_GLOBAL_G17_SIZE 616u
 
 /* -------------------------------------------------------------------------

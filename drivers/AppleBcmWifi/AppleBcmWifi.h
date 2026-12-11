@@ -14,6 +14,7 @@
 
 #include "AppleBcmWifiCore.h"
 #include "AppleBcmWifiTelemetry.h"
+#include "../AppleWifiCommon/WifiCountry.h"
 #include "../AppleBcmCommon/AppleBcmDartClient.h"
 #include "../AppleBcmCommon/AppleBcmInterruptDiag.h"
 /* Defines APPLE_BCM_WIFI_HARDWARE and only forward-declares the device
@@ -33,9 +34,9 @@
  * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
  * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
  */
-#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 8u
 #define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
-#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 4u
 #define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
 
 /*
@@ -64,7 +65,7 @@
  * silently ignored -- a drop counter that never moves is evidence, and one
  * that does move is a tuning signal.
  */
-#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 2048u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
 #define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
@@ -158,6 +159,7 @@ typedef struct _APPLE_BCM_WIFI_PENDING_EAPOL_FRAME {
 /* Registry configuration under the device hardware key. */
 #define APPLE_BCM_WIFI_REG_SYNTHETIC_TRANSPORT L"SyntheticTransport"
 #define APPLE_BCM_WIFI_REG_MANIFEST_PATH L"ManifestPath"
+#define APPLE_BCM_WIFI_REG_COUNTRY L"WifiCountry"
 /*
  * Written by the driver, not the operator: a monotonic count of
  * EvtDevicePrepareHardware entries that survives device removal. Lives under
@@ -246,6 +248,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
     volatile LONG PollTicks;
+    LONG PollLastInterruptsClaimed;
 
     /*
      * The BAR access gate (0.149.0.0). KMDF takes a started device out of D0
@@ -355,6 +358,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     volatile LONG TxNotificationEnabled;
     volatile LONG RxNotificationEnabled;
+    volatile LONG TxBackpressured;
 
     /* Set by the WDI dispatch (any IRQL) when the v52 WDI trace fields change;
      * the passive poll timer persists them to the registry and clears this. */
@@ -424,6 +428,18 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     WDI_PHY_TYPE BandPhyTypes[3][8];
     WIFI_BAND_INFO BandInfo[3];
     WIFI_PHY_INFO PhyInfo[8];
+
+    /* Regulatory country state: active ISO-3166 alpha-2 programmed via the
+     * Broadcom "country" iovar, provenance, pinned flag (explicit WifiCountry
+     * registry override), and per-scan 802.11d Country IE vote accumulator
+     * (guarded by WdiLock). */
+    char ActiveCountry[2];
+    BOOLEAN ActiveCountryValid;
+    BOOLEAN CountryPinned;
+    enum apple_wifi_country_source ActiveCountrySource;
+    int32_t ActiveCountryRev;
+    struct apple_wifi_country_votes ScanCountryVotes;
+    BOOLEAN CountryUpdateQueued;
 } APPLE_BCM_WIFI_DEVICE_CONTEXT, *PAPPLE_BCM_WIFI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
@@ -524,5 +540,7 @@ VOID AppleBcmWifiReleaseBufferedEapol(
 VOID AppleBcmWifiClearBufferedEapol(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     BOOLEAN CountAsEpochChange);
+VOID AppleBcmWifiPublishCountryState(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 
 #endif

@@ -515,7 +515,9 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
-                                       Info->Pitch)
+                                       Info->Pitch) &&
+        !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
+                                     Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
         /* J813 / J815 / J516c gate 6: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
@@ -2004,18 +2006,30 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
          * guessed address: m1n1 retained the same physically contiguous
          * framebuffer at the same DVA in DCP SID5 and DISP0 SID0. Accept
          * exactly one common run large enough for the pinned mode. */
-        Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
-            &Device->DcpPlatform, ASI_DISP_J414S_FB_SIZE,
-            &RetainedPhysical, &RetainedDva, &RetainedLength);
-        Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
-        Device->StartTelemetry.retained_device_address = RetainedDva;
-        Device->StartTelemetry.retained_mapped_length = RetainedLength;
+        {
+            BOOLEAN IsT6000 = Device->DcpPlatform.DcpDart.IsT6000;
+            uint64_t MinFbSize = IsT6000
+                                     ? ((uint64_t)ASI_DISP_J516C_STRIDE *
+                                        ASI_DISP_J516C_HEIGHT)
+                                     : ASI_DISP_J414S_FB_SIZE;
+            Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+                &Device->DcpPlatform, MinFbSize,
+                &RetainedPhysical, &RetainedDva, &RetainedLength);
+            Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
+            Device->StartTelemetry.retained_device_address = RetainedDva;
+            Device->StartTelemetry.retained_mapped_length = RetainedLength;
+            if (NT_SUCCESS(Status)) {
+                RtlZeroMemory(&Device->PostDisplayInfo,
+                              sizeof(Device->PostDisplayInfo));
+                Device->PostDisplayInfo.Width =
+                    IsT6000 ? ASI_DISP_J516C_WIDTH : ASI_DISP_J414S_WIDTH;
+                Device->PostDisplayInfo.Height =
+                    IsT6000 ? ASI_DISP_J516C_HEIGHT : ASI_DISP_J414S_HEIGHT;
+                Device->PostDisplayInfo.Pitch =
+                    IsT6000 ? ASI_DISP_J516C_STRIDE : ASI_DISP_J414S_STRIDE;
+            }
+        }
         if (NT_SUCCESS(Status)) {
-            RtlZeroMemory(&Device->PostDisplayInfo,
-                          sizeof(Device->PostDisplayInfo));
-            Device->PostDisplayInfo.Width = ASI_DISP_J414S_WIDTH;
-            Device->PostDisplayInfo.Height = ASI_DISP_J414S_HEIGHT;
-            Device->PostDisplayInfo.Pitch = ASI_DISP_J414S_STRIDE;
             Device->PostDisplayInfo.ColorFormat = D3DDDIFMT_A8R8G8B8;
             Device->PostDisplayInfo.PhysicAddress = RetainedPhysical;
             Device->PostDisplayInfo.TargetId = D3DDDI_ID_UNINITIALIZED;
@@ -2468,8 +2482,13 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * attach the CTA-861 Display P3 + BT.2020 + ST 2084 HDR extension block.
      */
     {
-        uint32_t PanelWidthMm = ASI_DISP_J414S_WIDTH_MM;
-        uint32_t PanelHeightMm = ASI_DISP_J414S_HEIGHT_MM;
+        BOOLEAN Panel16 = asi_disp_fb_is_j516c_native(
+            Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
+            Device->PostDisplayInfo.Pitch);
+        uint32_t PanelWidthMm =
+            Panel16 ? ASI_DISP_J516C_WIDTH_MM : ASI_DISP_J414S_WIDTH_MM;
+        uint32_t PanelHeightMm =
+            Panel16 ? ASI_DISP_J516C_HEIGHT_MM : ASI_DISP_J414S_HEIGHT_MM;
         int EdidRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoard =
@@ -2542,12 +2561,18 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                  : AppleDisplayDirectOwnerActive()
                        ? asi_disp_timing_j813_fixed(RefreshHz,
                                                     &Device->NativeTiming)
+                 : Panel16
+                       ? asi_disp_timing_j516c_fixed(RefreshHz,
+                                                     &Device->NativeTiming)
                        : asi_disp_timing_j414s_fixed(RefreshHz,
                                                      &Device->NativeTiming)) !=
                 ASI_DISP_OK ||
 #else
-            asi_disp_timing_j414s_fixed(RefreshHz,
-                                        &Device->NativeTiming) != ASI_DISP_OK ||
+            (Panel16 ? asi_disp_timing_j516c_fixed(RefreshHz,
+                                                   &Device->NativeTiming)
+                     : asi_disp_timing_j414s_fixed(RefreshHz,
+                                                   &Device->NativeTiming)) !=
+                ASI_DISP_OK ||
 #endif
             asi_disp_fixed_refresh_period_100ns(
                 RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
@@ -3185,7 +3210,9 @@ static NTSTATUS AppleDisplayQueryAdapterInfo(
                 Cursor->CapabilityReady && Cursor->AdmissionOpen) {
                 Caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
                 Caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
-                Caps->PointerCaps.Color = 1;
+                Caps->PointerCaps.Monochrome = 1;
+        Caps->PointerCaps.Color = 1;
+        Caps->PointerCaps.MaskedColor = 1;
             }
         }
         KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);

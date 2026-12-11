@@ -578,8 +578,9 @@ static int agxw_submit_primary_validate(
     if (blob_size < sizeof(*v6) || submit->struct_size != sizeof(*v6) ||
         submit->in_sync_count != 0u || submit->out_sync_count != 0u ||
         submit->result_allocation != 0u ||
-        submit->flags != (AGXW_SUBMIT_READ_SET_COMPLETE |
-                          AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
+        (submit->flags & ~AGXW_SUBMIT_HOST_WRITES_RELEASED) !=
+            (AGXW_SUBMIT_READ_SET_COMPLETE |
+             AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
         v6->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
         v6->primary_write_range_count > AGXW_MAX_PRIMARY_WRITE_RANGES)
         return -1;
@@ -846,9 +847,17 @@ int agxw_submit_private_host_writes_released(
     const uint32_t required = AGXW_SUBMIT_READ_SET_COMPLETE |
                               AGXW_SUBMIT_CLEAN_SET_COMPLETE |
                               AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    const uint32_t required_v6 = AGXW_SUBMIT_READ_SET_COMPLETE |
+                                 AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+                                 AGXW_SUBMIT_HOST_WRITES_RELEASED;
 
-    return submit != NULL &&
-           submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+    if (submit == NULL)
+        return 0;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v6) &&
+        submit->flags == required_v6)
+        return 1;
+    return submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
            submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
            (submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) == 0u &&
            (submit->flags & required) == required;
@@ -1078,6 +1087,12 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
         break;
     case AGXW_ESC_QUERY_ALLOCATION:
         required = (uint32_t)sizeof(struct agxw_allocation_info);
+        break;
+    case AGXW_ESC_G13_PRESENT_FB:
+        required = (uint32_t)sizeof(struct agxw_g13_present_fb);
+        break;
+    case AGXW_ESC_G13_PERF:
+        required = (uint32_t)sizeof(struct agxw_g13_perf_info);
         break;
     default:
         return -1;

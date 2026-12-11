@@ -122,7 +122,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->max_frequency_khz = 1380000u;
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
-        out->max_commands_per_submission = MAX_COMMANDS; /* multi-command submission parity across AGX3 */
+        out->max_commands_per_submission = 64u; /* multi-command submission (<= AGXW_G17R_MAX_COMMANDS) */
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;
@@ -130,7 +130,24 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        /* Do NOT advertise AGXW_G17_FEATURE_SOFT_FAULTS on G15C: Linux g15/mod.rs:682
+         * & g15/params.rs:8 confirm G15 GLOBALS +0x1235=3 only drops unmapped shader
+         * writes, not unmapped reads (advertising SOFT_FAULTS makes Mesa speculate
+         * unguarded loads from NULL+offset -> UL1C level-0 unmapped read faults). */
+        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+                        AGXW_G17_FEATURE_FEW_PRIMITIVES |
+                        AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_RENDER_RAY_QUERY |
+                        AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
+                        AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                        AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                        AGXW_G17_FEATURE_RENDER_MESH_OUTPUT |
+                        AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS |
+                        AGXW_G17_FEATURE_TILE_BUFFER_48K |
+                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
         return 0;
     }
 
@@ -158,7 +175,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->max_frequency_khz = 1380000u;
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
-        out->max_commands_per_submission = MAX_COMMANDS;
+        out->max_commands_per_submission = 64u; /* multi-command submission (<= AGXW_G17R_MAX_COMMANDS) */
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;
@@ -166,7 +183,21 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        /* Match G15C v40 feature parity (do NOT advertise SOFT_FAULTS). */
+        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+                        AGXW_G17_FEATURE_FEW_PRIMITIVES |
+                        AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_RENDER_RAY_QUERY |
+                        AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
+                        AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                        AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                        AGXW_G17_FEATURE_RENDER_MESH_OUTPUT |
+                        AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS |
+                        AGXW_G17_FEATURE_TILE_BUFFER_48K |
+                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
         return 0;
     }
 

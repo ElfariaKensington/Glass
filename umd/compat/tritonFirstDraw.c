@@ -16,11 +16,11 @@
 #include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
-#define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
 static const WCHAR *const g_fd_device_keys[] = {
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6030\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0",
 };
 #define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
@@ -68,14 +68,15 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
     WCHAR driver[64], path[128];
     DWORD size;
     HKEY key;
-    LONG status;
+    LONG status = ERROR_FILE_NOT_FOUND;
+    size_t i;
 
     (void)once; (void)param; (void)ctx;
-    g_fd_step = "open Enum\\ACPI\\AURA*\\0";
-    status = ERROR_FILE_NOT_FOUND;
-    for (size_t i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
+    g_fd_step = "open Enum\\ACPI device key";
+    for (i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
                           KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            g_fd_step = "read Driver";
             size = sizeof(driver);
             status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
                                   driver, &size);
@@ -287,7 +288,10 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
                     "0x%08lx length %lu", (unsigned long)status, got);
         return TRUE;
     }
-    wcscpy(path, g_fd_log);
+    if (g_fd_log[0] != L'\0')
+        wcscpy(path, g_fd_log);
+    else
+        wcscpy(path, L"C:\\Users\\Public\\fd.log");
     slash = wcsrchr(path, L'\\');
     if (slash == NULL || slash == path ||
         (size_t)(slash - path) + 40u >= ARRAYSIZE(path)) {
@@ -395,6 +399,14 @@ tritonFdEnvClear(void *ctx)
     (void)ctx;
     (void)_putenv_s(FD_ENV, "");
     (void)SetEnvironmentVariableA(FD_ENV, NULL);
+}
+
+void
+tritonFdBridgeOff(unsigned generation)
+{
+    tritonFdEnvClear(NULL);
+    tritonFdLog("gate: G%u adapter has no runtime-device bridge; %s cleared, "
+                "the backend opens its own device", generation, FD_ENV);
 }
 
 /* Why the decision refused, for the log only (the decision is made by

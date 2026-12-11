@@ -667,14 +667,14 @@ VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
 
 /* 0.49.0.0: macOS-style dynamic unified GPU memory aperture sizing.
  * Queries installed OS physical memory and scales Segment 1 (Aperture) to 50%
- * of RAM (64 MiB aligned, clamped [1 GiB, 12 GiB]), with optional driver-key
+ * of RAM (64 MiB aligned, clamped [1 GiB, 32 GiB]), with optional driver-key
  * override AgxwApertureSizeMb. Zero static RAM carveout and zero reboot needed
  * to grow/shrink GPU working set dynamically. */
 static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject)
 {
     const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
-    const UINT64 kMaxBytes = UINT64_C(12) * 1024u * 1024u * 1024u; /* 12 GiB */
+    const UINT64 kMaxBytes = UINT64_C(32) * 1024u * 1024u * 1024u; /* 32 GiB */
     UINT64 target = kMinBytes;
     ULONG overrideMb = 0u;
 
@@ -870,7 +870,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->DisplayInitialized = TRUE;
     AgxwInitializeDisplayFlip(adapter);
     /* Publish a dynamic unified GPU memory aperture scaled to 50% of OS RAM
-     * (clamped [1 GiB, 12 GiB]) from the first capability query. */
+     * (clamped [1 GiB, 32 GiB]) from the first capability query. */
     adapter->ApertureSegmentSize =
         AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
     adapter->UmaDedicatedVramSize =

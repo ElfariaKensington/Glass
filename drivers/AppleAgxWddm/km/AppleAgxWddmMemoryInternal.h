@@ -113,6 +113,9 @@ struct _AGXW_ALLOCATION {
     SIZE_T ShadowPageCount;
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
+    uint32_t OwnerVmId;
+    uint32_t ShadowBucketVmId;
+    BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
     /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.
@@ -184,6 +187,14 @@ struct _AGXW_ALLOCATION {
     /* 0.44.0.0 Pillar 3: count of active/pending DCP scanout references
      * (distinct from DisplayReferenceCount which pins cached DART mappings). */
     volatile LONG DisplayScanoutActiveCount;
+    /* Intrusive tracking of non-primary CPU-authoritative (AGXW_VAPROT_USC)
+     * bound shadow pages so submit-time sync reaches every shader/Ioto BO
+     * regardless of the UMD v6 read-range cap. Mutated only under DeviceLock. */
+    ULONG CpuAuthShadowCount;
+    SIZE_T CpuAuthShadowMinPage;
+    SIZE_T CpuAuthShadowMaxPage;
+    struct _AGXW_ALLOCATION *CpuAuthShadowPrev;
+    struct _AGXW_ALLOCATION *CpuAuthShadowNext;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {

@@ -102,17 +102,30 @@ struct agxw_g15_boot_state {
     uint32_t recovery_events;
     uint32_t error_events;
     uint32_t last_error_words[18];
-    /* Hardware GMMU fault banks (T6031 4 clusters: SGX +0xd800 bank 0..3 -> +0xd8c0/+0xd8c8 << 6)
+    /* Hardware GMMU fault banks (T6031: SGX +0xd800 bank 0..15 -> +0xd8c0/+0xd8c8 << 6)
      * and hardware engine busy words (+0xc020 TA, +0xc120 FS) captured before SGX power-off. */
     uint64_t fault_status[4];
     uint64_t fault_addr[4];
+    uint64_t first_fault_bank;
+    uint64_t first_fault_status;
+    uint64_t first_fault_addr;
     uint64_t hw_busy[2];
-    /* Job-layer diagnostic snapshot populated on timeout/fault before boot_fault(). */
+    /* Live SGX RT/SCS registers + cp_descriptor cursors captured when 0 GMMU faults occur. */
+    uint64_t scs_regs[8];
+    /* Live SGX CDM/DM2 registers + per-core USC CDM PCs (0xa0a8/0xa0b0) captured on fault. */
+    uint64_t cdm_regs[16];
+    uint64_t usc_cdm[80];
+    /* Job-layer diagnostic snapshot populated on timeout/fault before boot_fault() or recovery. */
     uint64_t diag_words[8];
+    uint64_t last_recovery_gen;
+    uint32_t recoveries_succeeded;
+    uint32_t recoveries_failed;
+    uint8_t has_fault_snapshot;
     uint8_t halted;
     uint8_t crashlog_echoed;
     uint8_t log_buffer_sent;
     uint8_t boot_ready;
+    uint8_t pad_tail[3];
 };
 
 /* Core boot/lifecycle entrypoints dispatched from agxw_agx3_boot.c when config.is_g15c != 0. */
@@ -134,6 +147,7 @@ int agxw_g15_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
 int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort);
 int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out);
 void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
+void agxw_g15_boot_copy_xray(const struct agxw_g17_boot *b, uint8_t *dst, size_t dst_cap);
 void agxw_g15_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
 
 /* Helpers for agxw_g15_job.c */
@@ -150,6 +164,13 @@ uint32_t agxw_g15_boot_channel_producer(const struct agxw_g17_boot *b, uint32_t 
 int agxw_g15_boot_channel_passed(const struct agxw_g17_boot *b, uint32_t channel, uint32_t start,
                                  uint32_t record);
 int agxw_g15_boot_halted(struct agxw_g17_boot *b);
+uint32_t agxw_g15_boot_phase(const struct agxw_g17_boot *b);
+int agxw_g15_boot_has_fault_snapshot(const struct agxw_g17_boot *b);
+void agxw_g15_boot_clear_fault_capture(struct agxw_g17_boot *b);
+void agxw_g15_boot_capture_fault_snapshot(struct agxw_g17_boot *b);
+int agxw_g15_boot_drain_recovery_rings(struct agxw_g17_boot *b);
+int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
+                          void (*on_phase1)(void *ctx), void *ctx);
 
 /* Protection classes for agxw_g15_boot_map_fw() */
 #define AGXW_G15_PROT_FW 0u            /* 0x00c000000000044b */

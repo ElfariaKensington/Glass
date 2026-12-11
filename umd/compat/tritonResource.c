@@ -1100,6 +1100,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
      * divisible by 32 (e.g. J514s 3024x1964) use 128-byte-aligned rows
      * (12160 B/row = 95 * AIL_CACHELINE = 190 * 64 B DCP stride). */
     scanout_candidate = primary &&
+        tritonBridgeRuntimeDeviceRequested() &&
         tritonIsDirectScanoutCandidate(args, desc.Width, desc.Height, usage);
     /* primary_desc=1 on the back buffers proves DXGI accepted a flip-model
      * composition target; primary_desc=0 means it is still on blt-model. */
@@ -1728,6 +1729,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             if (SUCCEEDED(nt_hr) && resource->pResource != NULL)
                 hr = nt_hr;
         }
+    } else if (!tritonBridgeRuntimeDeviceRequested()) {
+        resource->pResource = NULL;
+        hr = DXGI_ERROR_UNSUPPORTED;
     } else {
         /* Unreachable: a non-adoptable primary already failed the create
          * before pfnAllocateCb.  Kept fail-closed (deallocate and refuse)

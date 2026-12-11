@@ -27,8 +27,20 @@ typedef struct _APPLE_SPI3_VHF_CONTEXT {
     UCHAR Interface;
 } APPLE_SPI3_VHF_CONTEXT, *PAPPLE_SPI3_VHF_CONTEXT;
 
+typedef struct _APPLE_SPI3_BOARD_PROFILE {
+    ULONGLONG SpiPa;
+    ULONGLONG ApGpioPa;
+    ULONGLONG NubGpioPa;
+    ULONG ApGpioMinLength;
+    ULONG ClkRefHz;
+    ULONG EnablePin;
+    ULONG ReadyPin;
+    ULONG ReadyInterruptGroup;
+} APPLE_SPI3_BOARD_PROFILE, *PAPPLE_SPI3_BOARD_PROFILE;
+
 typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     WDFDEVICE Device;
+    const APPLE_SPI3_BOARD_PROFILE *Board;
     WDFINTERRUPT InputInterrupt;
     WDFINTERRUPT SpiInterrupt;
     WDFWORKITEM VhfWorkItem;

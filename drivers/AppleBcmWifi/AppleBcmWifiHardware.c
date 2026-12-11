@@ -2997,8 +2997,10 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.tcm_backplane_base = (uint32_t)hw->TcmBackplaneBase;
     Context->StartTelemetry.tcm_backend = (uint32_t)hw->TcmBackend;
     KeInitializeEvent(&hw->IoctlComplete, NotificationEvent, FALSE);
+    KeInitializeEvent(&hw->EapolTxIdle, NotificationEvent, TRUE);
     KeInitializeSpinLock(&hw->SubmitLock);
     KeInitializeMutex(&hw->SubmitMutex, 0);
+    KeInitializeMutex(&hw->IoctlMutex, 0);
     AppleBcmWifiSetBackplaneDetail(Context, APPLE_BCM_WIFI_BACKPLANE_OK);
     Context->StartTelemetry.erom_core_count = 0;
     Context->StartTelemetry.erom_pointer = 0;
@@ -8367,11 +8369,14 @@ AppleBcmWifiRingDoorbell(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 static BOOLEAN
 AppleBcmWifiRingSubmitLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                              PAPPLE_BCM_WIFI_RING Ring, const void *Message,
-                             ULONG MessageLength)
+                             ULONG MessageLength, BOOLEAN RingDoorbell)
 {
     uint16_t slot = 0;
     PUCHAR destination;
     BOOLEAN firstDoorbell = FALSE;
+
+    if (!Ring->Live || Ring->Virtual == NULL)
+        return FALSE;
 
     AppleBcmWifiRingSyncFromDevice(Context, Ring);
     if (!AppleBcmWifiRingReserveForWrite(&Ring->State, &slot))
@@ -8418,7 +8423,8 @@ AppleBcmWifiRingSubmitLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     if (Ring->Id != (uint16_t)APPLE_BCM_WIFI_RING_H2D_CONTROL_SUBMIT) {
         AppleBcmWifiMsgbufReceipt(
             Context, APPLE_BCM_WIFI_MSGBUF_SAMPLE_SKIPPED_NON_CONTROL);
-        AppleBcmWifiRingDoorbell(Context);
+        if (RingDoorbell)
+            AppleBcmWifiRingDoorbell(Context);
         return TRUE;
     }
 
@@ -8509,9 +8515,9 @@ AppleBcmWifiRingSubmitLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 static BOOLEAN
-AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                       PAPPLE_BCM_WIFI_RING Ring, const void *Message,
-                       ULONG MessageLength)
+AppleBcmWifiRingSubmitEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                         PAPPLE_BCM_WIFI_RING Ring, const void *Message,
+                         ULONG MessageLength, BOOLEAN RingDoorbell)
 {
     BOOLEAN submitted;
     KIRQL oldIrql;
@@ -8522,29 +8528,24 @@ AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return FALSE;
 
     if (TcmSelectedBackend(Context) ==
-        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
+        !(Context->Hardware.DmaIndexMode &&
+          Context->Hardware.FixedPcie2Verified)) {
         /*
-         * THE BACKPLANE BACKEND'S LOCK SHAPE. Publishing the write index is
-         * a config-space window move, PASSIVE_LEVEL only -- and
-         * KeAcquireSpinLock RAISES to DISPATCH_LEVEL, so the spinlock path
-         * would carry every submit into the exact IRQL its own index publish
-         * refuses at. A KMUTEX serialises the same critical section while
-         * leaving the thread at PASSIVE_LEVEL.
-         *
-         * A submit attempted above PASSIVE_LEVEL is refused as backpressure
-         * BEFORE any state changes. On this backend that is not a lost
-         * message class: the ISR is fail-closed (no latch, so no DPC
-         * reposts), and the polled service path that produces reposts runs
-         * at PASSIVE_LEVEL by construction. Only a DISPATCH-level TX
-         * advance can land here, and FALSE is the documented ring-full
-         * answer its caller already handles.
+         * THE BACKPLANE BACKEND'S LOCK SHAPE (non-DMA-index / unverified-fixed
+         * fallback). Publishing the write index via config-space window moves
+         * is PASSIVE_LEVEL only, so guard with SubmitMutex and reject DISPATCH
+         * submits. When BOTH DmaIndexMode and FixedPcie2Verified are active,
+         * indices live in coherent host DMA memory and doorbells hit the fixed
+         * BAR0+0x2000 PCIe2 aperture, so the DISPATCH-safe spinlock path below
+         * is used for DPC event/RX buffer reposts and TX frames.
          */
         if (KeGetCurrentIrql() > PASSIVE_LEVEL)
             return FALSE;
         KeWaitForSingleObject(&Context->Hardware.SubmitMutex, Executive,
                               KernelMode, FALSE, NULL);
         submitted = AppleBcmWifiRingSubmitLocked(Context, Ring, Message,
-                                                 MessageLength);
+                                                 MessageLength, RingDoorbell);
         KeReleaseMutex(&Context->Hardware.SubmitMutex, FALSE);
         return submitted;
     }
@@ -8558,14 +8559,57 @@ AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      */
     KeAcquireSpinLock(&Context->Hardware.SubmitLock, &oldIrql);
     submitted = AppleBcmWifiRingSubmitLocked(Context, Ring, Message,
-                                             MessageLength);
+                                             MessageLength, RingDoorbell);
     KeReleaseSpinLock(&Context->Hardware.SubmitLock, oldIrql);
     return submitted;
 }
 
-/* Post one RX buffer onto the RXPOST submission ring. */
 static BOOLEAN
-AppleBcmWifiPostRxBuffer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Index)
+AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                       PAPPLE_BCM_WIFI_RING Ring, const void *Message,
+                       ULONG MessageLength)
+{
+    return AppleBcmWifiRingSubmitEx(Context, Ring, Message, MessageLength,
+                                    TRUE);
+}
+
+static VOID
+AppleBcmWifiSetRingLive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                        PAPPLE_BCM_WIFI_RING Ring, BOOLEAN Live)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    KIRQL oldIrql;
+
+    if (TcmSelectedBackend(Context) ==
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
+        !(hw->DmaIndexMode && hw->FixedPcie2Verified)) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            KeWaitForSingleObject(&hw->SubmitMutex, Executive, KernelMode,
+                                  FALSE, NULL);
+            Ring->Live = Live;
+            KeReleaseMutex(&hw->SubmitMutex, FALSE);
+        } else {
+            Ring->Live = Live;
+        }
+        return;
+    }
+
+    KeAcquireSpinLock(&hw->SubmitLock, &oldIrql);
+    Ring->Live = Live;
+    KeReleaseSpinLock(&hw->SubmitLock, oldIrql);
+}
+
+VOID
+AppleBcmWifiHwRingDoorbell(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context != NULL && Context->Hardware.FirmwareRunning)
+        AppleBcmWifiRingDoorbell(Context);
+}
+
+/* Post one RX buffer onto the RXPOST submission ring (with optional doorbell). */
+static BOOLEAN
+AppleBcmWifiPostRxBufferEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Index,
+                           BOOLEAN RingDoorbell)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     APPLE_BCM_WIFI_RX_BUFFER_POST post;
@@ -8580,9 +8624,9 @@ AppleBcmWifiPostRxBuffer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Index)
     post.DataBufferAddress.Low = (uint32_t)(iova & 0xffffffffu);
     post.DataBufferAddress.High = (uint32_t)(iova >> 32);
 
-    return AppleBcmWifiRingSubmit(
+    return AppleBcmWifiRingSubmitEx(
         Context, &hw->CommonRings[APPLE_BCM_WIFI_RING_H2D_RXPOST_SUBMIT],
-        &post, sizeof(post));
+        &post, sizeof(post), RingDoorbell);
 }
 
 /* Post one IOCTL-response or event buffer onto the control submission ring. */
@@ -8701,7 +8745,8 @@ AppleBcmWifiHandleEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
 static VOID
 AppleBcmWifiHandleRxComplete(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                             const UCHAR *Item)
+                             const UCHAR *Item, BOOLEAN *RxStaged,
+                             BOOLEAN *RxReposted)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     const APPLE_BCM_WIFI_RX_COMPLETE *complete =
@@ -8730,13 +8775,19 @@ AppleBcmWifiHandleRxComplete(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 (SIZE_T)bufferIndex * APPLE_BCM_WIFI_RX_BUFFER_SIZE +
                 dataOffset;
         AppleBcmDartArenaReadBarrier();
-        AppleBcmWifiIndicateReceive(Context, frame, dataLength);
+        if (AppleBcmWifiIndicateReceiveDeferred(Context, frame, dataLength) &&
+            RxStaged != NULL)
+            *RxStaged = TRUE;
     }
 
-    /* Return the buffer to the device. */
-    if (AppleBcmWifiPostRxBuffer(Context, bufferIndex) &&
-        hw->RxPostedCount < APPLE_BCM_WIFI_RX_BUFFER_COUNT)
-        hw->RxPostedCount++;
+    /* Return the buffer to the device without ringing the doorbell per frame;
+     * DrainRing rings the doorbell once for the whole batch. */
+    if (AppleBcmWifiPostRxBufferEx(Context, bufferIndex, FALSE)) {
+        if (hw->RxPostedCount < APPLE_BCM_WIFI_RX_BUFFER_COUNT)
+            hw->RxPostedCount++;
+        if (RxReposted != NULL)
+            *RxReposted = TRUE;
+    }
 }
 
 static VOID
@@ -8766,6 +8817,12 @@ AppleBcmWifiHandleTxStatus(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         telemetry->dhcp_tx_last_request_id = requestId;
         telemetry->dhcp_tx_last_completion = status->Completion.Status;
         telemetry->dhcp_tx_last_status = status->TxStatus;
+    }
+    if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT &&
+        InterlockedExchange(&Context->Hardware.TxBufferIsEapol[requestId], 0) !=
+            0) {
+        if (InterlockedDecrement(&Context->Hardware.PendingEapolTx) <= 0)
+            KeSetEvent(&Context->Hardware.EapolTxIdle, IO_NO_INCREMENT, FALSE);
     }
     if (status->Completion.Status != 0) {
         HW_LOG(DPFLTR_INFO_LEVEL,
@@ -8900,136 +8957,142 @@ AppleBcmWifiProcessMailboxData(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         HW_LOG(DPFLTR_INFO_LEVEL, "%s", "firmware left deep sleep\n");
 }
 
-/* Drain one completion ring. */
+/* Drain one completion ring (looping across wrap / mid-drain completions). */
 static ULONG
 AppleBcmWifiDrainRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                       PAPPLE_BCM_WIFI_RING Ring)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
-    ULONG processed = 0;
-    uint16_t available;
-    uint16_t first = 0;
+    ULONG totalProcessed = 0;
+    ULONG pass;
+    BOOLEAN rxStaged = FALSE;
+    BOOLEAN rxReposted = FALSE;
+    BOOLEAN txCompleted = FALSE;
 
     if (!Ring->Live || Ring->Virtual == NULL)
         return 0;
 
-    AppleBcmWifiRingSyncFromDevice(Context, Ring);
-    available = AppleBcmWifiRingReadAvailable(&Ring->State, &first);
-    if (available == 0)
-        return 0;
+    for (pass = 0; pass < 4u; pass++) {
+        ULONG processed = 0;
+        uint16_t available;
+        uint16_t first = 0;
 
-    AppleBcmDartArenaReadBarrier();
-    while (available-- > 0) {
-        /*
-         * Each item is decoded at rx_dataoffset into its slot, exactly as
-         * brcmf_msgbuf_process_rx() does (msgbuf.c:1404-1405:
-         * `buf + msgbuf->rx_dataoffset`). The offset was bounded below the
-         * smallest item size at shared-info time, and is 0 on every PCIe
-         * msgbuf firmware observed.
-         */
-        const UCHAR *item = Ring->Virtual +
-                            (SIZE_T)first * Ring->State.item_len +
-                            hw->RxDataOffset;
-        uint8_t type = item[0];
+        AppleBcmWifiRingSyncFromDevice(Context, Ring);
+        available = AppleBcmWifiRingReadAvailable(&Ring->State, &first);
+        if (available == 0)
+            break;
 
-        /* v47: the control-complete ring's own drain receipt. A ring that
-         * stayed SILENT (count 0) reads differently from one that carried
-         * messages none of which were IOCTL_CMPLT (count > 0, last type
-         * named). Single drainer, so the last-type store cannot race. */
-        if (Ring->Id == (uint16_t)APPLE_BCM_WIFI_RING_D2H_CONTROL_COMPLETE) {
-            (VOID)InterlockedIncrement(
-                (volatile LONG *)&Context->StartTelemetry
-                    .d2h_ctl_msgs_drained);
-            Context->StartTelemetry.d2h_ctl_last_msgtype = (uint32_t)type;
-        }
+        AppleBcmDartArenaReadBarrier();
+        while (available-- > 0) {
+            const UCHAR *item = Ring->Virtual +
+                                (SIZE_T)first * Ring->State.item_len +
+                                hw->RxDataOffset;
+            uint8_t type = item[0];
 
-        switch (type) {
-        case APPLE_BCM_WIFI_MSG_IOCTL_COMPLETE:
-            AppleBcmWifiHandleIoctlCompletion(Context, item);
-            break;
-        case APPLE_BCM_WIFI_MSG_WL_EVENT:
-            AppleBcmWifiHandleEvent(Context, item);
-            break;
-        case APPLE_BCM_WIFI_MSG_RX_COMPLETE:
-            AppleBcmWifiHandleRxComplete(Context, item);
-            break;
-        case APPLE_BCM_WIFI_MSG_TX_STATUS:
-            AppleBcmWifiHandleTxStatus(Context, item);
-            break;
-        case APPLE_BCM_WIFI_MSG_IOCTL_PTR_REQUEST_ACK:
-            /* The firmware acknowledging that it consumed the request
-             * pointer; the real answer arrives as IOCTL_COMPLETE. */
-            break;
-        case APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT:
-        case APPLE_BCM_WIFI_MSG_FLOW_RING_DELETE_CMPLT: {
-            const APPLE_BCM_WIFI_FLOWRING_RESPONSE *response =
-                (const APPLE_BCM_WIFI_FLOWRING_RESPONSE *)item;
-
-            HW_LOG(DPFLTR_INFO_LEVEL,
-                   "flow-ring %s completion: status=%u ring=%u\n",
-                   type == APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT
-                       ? "create"
-                       : "delete",
-                   response->Completion.Status,
-                   response->Completion.FlowRingId);
-            if (type == APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT &&
-                response->Completion.Status == 0)
-                Context->Hardware.TxFlowRingLive = TRUE;
-            break;
-        }
-        case APPLE_BCM_WIFI_MSG_GEN_STATUS: {
-            /* brcmf_msgbuf_process_gen_status() (msgbuf.c:1243-1252): the
-             * firmware's own general-error report. */
-            const APPLE_BCM_WIFI_STATUS_REPORT *report =
-                (const APPLE_BCM_WIFI_STATUS_REPORT *)item;
-
-            if (report->Completion.Status != 0) {
-                HW_LOG(DPFLTR_ERROR_LEVEL,
-                       "firmware reported general error %u\n",
-                       report->Completion.Status);
+            if (Ring->Id == (uint16_t)APPLE_BCM_WIFI_RING_D2H_CONTROL_COMPLETE) {
+                (VOID)InterlockedIncrement(
+                    (volatile LONG *)&Context->StartTelemetry
+                        .d2h_ctl_msgs_drained);
+                Context->StartTelemetry.d2h_ctl_last_msgtype = (uint32_t)type;
             }
-            break;
-        }
-        case APPLE_BCM_WIFI_MSG_RING_STATUS: {
-            /* brcmf_msgbuf_process_ring_status() (msgbuf.c:1254-1268): the
-             * message a firmware sends when it REJECTS a ring configuration
-             * -- it names the ring, which the old "unhandled type 0x02" log
-             * reduced to a hex byte. */
-            const APPLE_BCM_WIFI_STATUS_REPORT *report =
-                (const APPLE_BCM_WIFI_STATUS_REPORT *)item;
 
-            if (report->Completion.Status != 0) {
-                HW_LOG(DPFLTR_ERROR_LEVEL,
-                       "firmware reported ring %u error %u\n",
-                       report->Completion.FlowRingId,
-                       report->Completion.Status);
+            switch (type) {
+            case APPLE_BCM_WIFI_MSG_IOCTL_COMPLETE:
+                AppleBcmWifiHandleIoctlCompletion(Context, item);
+                break;
+            case APPLE_BCM_WIFI_MSG_WL_EVENT:
+                AppleBcmWifiHandleEvent(Context, item);
+                break;
+            case APPLE_BCM_WIFI_MSG_RX_COMPLETE:
+                AppleBcmWifiHandleRxComplete(Context, item, &rxStaged,
+                                             &rxReposted);
+                break;
+            case APPLE_BCM_WIFI_MSG_TX_STATUS:
+                AppleBcmWifiHandleTxStatus(Context, item);
+                txCompleted = TRUE;
+                break;
+            case APPLE_BCM_WIFI_MSG_IOCTL_PTR_REQUEST_ACK:
+                break;
+            case APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT:
+            case APPLE_BCM_WIFI_MSG_FLOW_RING_DELETE_CMPLT: {
+                const APPLE_BCM_WIFI_FLOWRING_RESPONSE *response =
+                    (const APPLE_BCM_WIFI_FLOWRING_RESPONSE *)item;
+
+                HW_LOG(DPFLTR_INFO_LEVEL,
+                       "flow-ring %s completion: status=%u ring=%u\n",
+                       type == APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT
+                           ? "create"
+                           : "delete",
+                       response->Completion.Status,
+                       response->Completion.FlowRingId);
+                if (type == APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE_CMPLT &&
+                    response->Completion.Status == 0) {
+                    if (response->Completion.FlowRingId ==
+                        Context->Hardware.TxUnicastFlowRingId)
+                        Context->Hardware.TxUnicastFlowRingLive = TRUE;
+                    else if (response->Completion.FlowRingId ==
+                             Context->Hardware.TxFlowRingId)
+                        Context->Hardware.TxFlowRingLive = TRUE;
+                } else if (type == APPLE_BCM_WIFI_MSG_FLOW_RING_DELETE_CMPLT &&
+                           response->Completion.FlowRingId ==
+                               Context->Hardware.TxUnicastFlowRingId) {
+                    Context->Hardware.TxUnicastFlowRingDeleted = TRUE;
+                }
+                break;
             }
-            break;
-        }
-        case APPLE_BCM_WIFI_MSG_D2H_MAILBOX_DATA: {
-            /* The mb_via_ctl D2H mailbox path (msgbuf.c:1327-1334,
-             * 1379-1382); previously dropped as "unhandled". */
-            const APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG *mailbox =
-                (const APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG *)item;
+            case APPLE_BCM_WIFI_MSG_GEN_STATUS: {
+                const APPLE_BCM_WIFI_STATUS_REPORT *report =
+                    (const APPLE_BCM_WIFI_STATUS_REPORT *)item;
 
-            AppleBcmWifiProcessMailboxData(Context, mailbox->Data);
-            break;
+                if (report->Completion.Status != 0) {
+                    HW_LOG(DPFLTR_ERROR_LEVEL,
+                           "firmware reported general error %u\n",
+                           report->Completion.Status);
+                }
+                break;
+            }
+            case APPLE_BCM_WIFI_MSG_RING_STATUS: {
+                const APPLE_BCM_WIFI_STATUS_REPORT *report =
+                    (const APPLE_BCM_WIFI_STATUS_REPORT *)item;
+
+                if (report->Completion.Status != 0) {
+                    HW_LOG(DPFLTR_ERROR_LEVEL,
+                           "firmware reported ring %u error %u\n",
+                           report->Completion.FlowRingId,
+                           report->Completion.Status);
+                }
+                break;
+            }
+            case APPLE_BCM_WIFI_MSG_D2H_MAILBOX_DATA: {
+                const APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG *mailbox =
+                    (const APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG *)item;
+
+                AppleBcmWifiProcessMailboxData(Context, mailbox->Data);
+                break;
+            }
+            default:
+                HW_LOG(DPFLTR_WARNING_LEVEL,
+                       "unhandled D2H message type 0x%02x on ring %u\n", type,
+                       Ring->Id);
+                break;
+            }
+            processed++;
+            first = (uint16_t)((first + 1u) % Ring->State.depth);
         }
-        default:
-            HW_LOG(DPFLTR_WARNING_LEVEL,
-                   "unhandled D2H message type 0x%02x on ring %u\n", type,
-                   Ring->Id);
-            break;
-        }
-        processed++;
-        first = (uint16_t)((first + 1u) % Ring->State.depth);
+
+        AppleBcmWifiRingCompleteRead(&Ring->State, (uint16_t)processed);
+        (VOID)AppleBcmWifiRingIndexWrite16(Context, Ring->ReadIndexSlot,
+                                           Ring->State.read_index);
+        totalProcessed += processed;
     }
 
-    AppleBcmWifiRingCompleteRead(&Ring->State, (uint16_t)processed);
-    /* Publish the new read index so the device can reuse the slots. */
-    (VOID)AppleBcmWifiRingIndexWrite16(Context, Ring->ReadIndexSlot,
-                                       Ring->State.read_index);
-    return processed;
+    if (rxReposted)
+        AppleBcmWifiRingDoorbell(Context);
+    if (rxStaged)
+        AppleBcmWifiFlushRxNotification(Context);
+    if (txCompleted)
+        AppleBcmWifiNotifyTxSpaceAvailable(Context);
+    return totalProcessed;
 }
 
 /*
@@ -9092,9 +9155,17 @@ AppleBcmWifiHwServiceRingsHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             (VOID)InterlockedIncrement(&hw->DrainCollisions);
         return;
     }
-    for (index = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT;
-         index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
-        processed += AppleBcmWifiDrainRing(Context, &hw->CommonRings[index]);
+    {
+        static const ULONG kDrainOrder[3] = {
+            APPLE_BCM_WIFI_RING_D2H_RX_COMPLETE,
+            APPLE_BCM_WIFI_RING_D2H_TX_COMPLETE,
+            APPLE_BCM_WIFI_RING_D2H_CONTROL_COMPLETE,
+        };
+        for (index = 0; index < RTL_NUMBER_OF(kDrainOrder); index++) {
+            processed += AppleBcmWifiDrainRing(
+                Context, &hw->CommonRings[kDrainOrder[index]]);
+        }
+    }
     /* How many messages this sweep actually CONSUMED. The return value used
      * to be discarded here, which is why the record could not tell "the
      * completion was never produced" from "it was produced and this drain
@@ -9298,9 +9369,17 @@ AppleBcmWifiHwPollServiceHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         return 0;
     }
 
-    for (index = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT;
-         index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
-        processed += AppleBcmWifiDrainRing(Context, &hw->CommonRings[index]);
+    {
+        static const ULONG kDrainOrder[3] = {
+            APPLE_BCM_WIFI_RING_D2H_RX_COMPLETE,
+            APPLE_BCM_WIFI_RING_D2H_TX_COMPLETE,
+            APPLE_BCM_WIFI_RING_D2H_CONTROL_COMPLETE,
+        };
+        for (index = 0; index < RTL_NUMBER_OF(kDrainOrder); index++) {
+            processed += AppleBcmWifiDrainRing(
+                Context, &hw->CommonRings[kDrainOrder[index]]);
+        }
+    }
     if (processed != 0)
         (VOID)InterlockedExchangeAdd(&hw->PollServiceMessages,
                                      (LONG)processed);
@@ -9447,10 +9526,12 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                    ? hw->MaxRxBufPost
                    : APPLE_BCM_WIFI_RX_BUFFER_COUNT;
     for (index = 0; index < rxTarget; index++) {
-        if (!AppleBcmWifiPostRxBuffer(Context, index))
+        if (!AppleBcmWifiPostRxBufferEx(Context, index, FALSE))
             break;
         hw->RxPostedCount++;
     }
+    if (hw->RxPostedCount != 0)
+        AppleBcmWifiRingDoorbell(Context);
     HW_LOG(DPFLTR_INFO_LEVEL,
            "posted %lu of %lu RX buffer(s) (firmware max_rxbufpost=%u)\n",
            hw->RxPostedCount, rxTarget, hw->MaxRxBufPost);
@@ -9594,16 +9675,24 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     ULONG waited;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (!hw->HostReady || !hw->FirmwareRunning)
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     if (InputLength > APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE ||
         OutputLength > APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE)
         return STATUS_INVALID_PARAMETER;
+
+    KeWaitForSingleObject(&hw->IoctlMutex, Executive, KernelMode, FALSE, NULL);
+
+    if (!hw->HostReady || !hw->FirmwareRunning) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
     if (InterlockedCompareExchange(&hw->IoctlPending, 1, 0) != 0) {
         /* One outstanding IOCTL at a time: the firmware's msgbuf IOCTL channel
          * is single-threaded and matching completions to requests relies on a
          * unique in-flight transaction id. */
-        return STATUS_DEVICE_BUSY;
+        status = STATUS_DEVICE_BUSY;
+        goto Exit;
     }
 
     hw->NextRequestId++;
@@ -9661,7 +9750,8 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "control submit ring is full; cannot issue command %u\n",
                Command);
-        return STATUS_DEVICE_BUSY;
+        status = STATUS_DEVICE_BUSY;
+        goto Exit;
     }
 
     /*
@@ -9718,11 +9808,11 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          * now rather than make D0Exit sit out the rest of a 2 s wait. */
         if (AppleBcmWifiHwClosing(Context))
             break;
-        if (!hw->InterruptSeen) {
-            /* Polled service. Safe here because AppleBcmWifiHwIoctl is only
-             * called at PASSIVE_LEVEL, where the config-space window may be
-             * touched. Already under HwRundown: the Held form, so a D0Exit
-             * that starts mid-wait cannot make the nested acquire fail. */
+        if (!hw->InterruptSeen || waited >= 50u) {
+            /* Polled service when MSI has not been seen, or as a bounded
+             * safety sweep if a single MSI was missed. Already under
+             * HwRundown: the Held form, so a D0Exit that starts mid-wait
+             * cannot make the nested acquire fail. */
             AppleBcmWifiHwServiceRingsHeld(Context);
         }
     }
@@ -9835,7 +9925,8 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                APPLE_BCM_WIFI_IOCTL_TIMEOUT_MS, hw->InterruptsClaimed,
                hw->InterruptsSpurious, hw->DpcRuns, hw->InterruptSeen);
         AppleBcmWifiDumpFirmwareConsole(Context);
-        return STATUS_IO_TIMEOUT;
+        status = STATUS_IO_TIMEOUT;
+        goto Exit;
     }
 
     if (ResponseLength != NULL)
@@ -9894,6 +9985,8 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 (volatile LONG *)&Context->StartTelemetry.ioctlresp_reposted);
         }
     }
+Exit:
+    KeReleaseMutex(&hw->IoctlMutex, FALSE);
     return status;
 }
 
@@ -10116,26 +10209,38 @@ AppleBcmWifiHwIovarGet(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, const char *Name,
 #define APPLE_BCM_WIFI_CLM_CHUNK_LEN        1400u
 
 NTSTATUS
-AppleBcmWifiHwDownloadClm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                          const UCHAR *Data, uint32_t Length,
-                          uint32_t *BytesPushed)
+AppleBcmWifiHwDownloadBlob(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                           const char *LoadVar, const char *StatusVar,
+                           const UCHAR *Data, uint32_t Length,
+                           uint32_t *BytesPushed, uint32_t *FwStatusOut)
 {
-    static const char kName[] = "clmload"; /* sizeof == 8, includes the NUL */
-    static const char kStatusName[] = "clmload_status";
-    UCHAR request[sizeof(kName) + 12u + APPLE_BCM_WIFI_CLM_CHUNK_LEN];
+    UCHAR *request;
+    size_t nameLen;
     uint32_t offset = 0;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (BytesPushed != NULL)
         *BytesPushed = 0;
-    if (Data == NULL || Length == 0)
+    if (FwStatusOut != NULL)
+        *FwStatusOut = 0xffffffffu;
+    if (LoadVar == NULL || Data == NULL || Length == 0)
         return STATUS_INVALID_PARAMETER;
+
+    nameLen = strlen(LoadVar) + 1u;
+    if (nameLen > 32u)
+        return STATUS_INVALID_PARAMETER;
+
+    request = (UCHAR *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, nameLen + 12u + APPLE_BCM_WIFI_CLM_CHUNK_LEN,
+        APPLE_BCM_WIFI_POOL_TAG);
+    if (request == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
     while (offset < Length) {
         uint32_t chunk = Length - offset;
         uint16_t flag = (uint16_t)((uint16_t)APPLE_BCM_WIFI_DLOAD_HANDLER_VER
                                    << APPLE_BCM_WIFI_DLOAD_FLAG_VER_SHIFT);
-        UCHAR *header = request + sizeof(kName);
+        UCHAR *header = request + nameLen;
 
         if (chunk > APPLE_BCM_WIFI_CLM_CHUNK_LEN)
             chunk = APPLE_BCM_WIFI_CLM_CHUNK_LEN;
@@ -10144,52 +10249,161 @@ AppleBcmWifiHwDownloadClm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         if (offset + chunk == Length)
             flag |= APPLE_BCM_WIFI_DL_END;
 
-        RtlZeroMemory(request, sizeof(kName) + 12u);
-        RtlCopyMemory(request, kName, sizeof(kName)); /* "clmload\0" */
-        header[0] = (UCHAR)(flag & 0xffu);            /* le16 flag */
+        RtlZeroMemory(request, nameLen + 12u);
+        RtlCopyMemory(request, LoadVar, nameLen);
+        header[0] = (UCHAR)(flag & 0xffu);
         header[1] = (UCHAR)((flag >> 8) & 0xffu);
-        header[2] = (UCHAR)(APPLE_BCM_WIFI_DL_TYPE_CLM & 0xffu); /* le16 dload_type */
+        header[2] = (UCHAR)(APPLE_BCM_WIFI_DL_TYPE_CLM & 0xffu);
         header[3] = 0;
-        header[4] = (UCHAR)(chunk & 0xffu);           /* le32 len */
+        header[4] = (UCHAR)(chunk & 0xffu);
         header[5] = (UCHAR)((chunk >> 8) & 0xffu);
         header[6] = (UCHAR)((chunk >> 16) & 0xffu);
         header[7] = (UCHAR)((chunk >> 24) & 0xffu);
         header[8] = 0;
         header[9] = 0;
         header[10] = 0;
-        header[11] = 0; /* le32 crc = 0 (firmware recomputes) */
+        header[11] = 0;
         RtlCopyMemory(header + 12u, Data + offset, chunk);
 
         status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, request,
-                                     (uint16_t)(sizeof(kName) + 12u + chunk),
-                                     NULL, 0, NULL);
+                                     (uint16_t)(nameLen + 12u + chunk), NULL, 0,
+                                     NULL);
         if (!NT_SUCCESS(status))
             break;
         offset += chunk;
     }
+    ExFreePoolWithTag(request, APPLE_BCM_WIFI_POOL_TAG);
     if (BytesPushed != NULL)
         *BytesPushed = offset;
 
-    /*
-     * Read the firmware's clmload_status once, as the reference does on its
-     * failure path (common.c:166-170): a nonzero value means the chip rejected
-     * the blob even though each SET_VAR was individually accepted. Recorded for
-     * telemetry, never fatal.
-     */
-    {
+    if (StatusVar != NULL) {
         UCHAR reply[4];
         uint16_t responseLength = 0;
 
         RtlZeroMemory(reply, sizeof(reply));
-        if (NT_SUCCESS(AppleBcmWifiHwIovarGet(Context, kStatusName, reply,
+        if (NT_SUCCESS(AppleBcmWifiHwIovarGet(Context, StatusVar, reply,
                                               sizeof(reply), &responseLength)) &&
             responseLength >= 4u) {
-            Context->StartTelemetry.clm_fw_status =
-                (uint32_t)reply[0] | ((uint32_t)reply[1] << 8) |
-                ((uint32_t)reply[2] << 16) | ((uint32_t)reply[3] << 24);
+            uint32_t fwSt = (uint32_t)reply[0] | ((uint32_t)reply[1] << 8) |
+                            ((uint32_t)reply[2] << 16) |
+                            ((uint32_t)reply[3] << 24);
+            if (FwStatusOut != NULL)
+                *FwStatusOut = fwSt;
         }
     }
     return status;
+}
+
+NTSTATUS
+AppleBcmWifiHwDownloadClm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                          const UCHAR *Data, uint32_t Length,
+                          uint32_t *BytesPushed)
+{
+    uint32_t fwStatus = 0;
+    NTSTATUS status = AppleBcmWifiHwDownloadBlob(
+        Context, "clmload", "clmload_status", Data, Length, BytesPushed,
+        &fwStatus);
+
+    if (fwStatus != 0xffffffffu)
+        Context->StartTelemetry.clm_fw_status = fwStatus;
+    return status;
+}
+
+NTSTATUS
+AppleBcmWifiHwGetCountry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                         struct apple_bcm_wifi_country *Out)
+{
+    UCHAR reply[APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES];
+    uint16_t responseLength = 0;
+    NTSTATUS status;
+
+    if (Context == NULL || Out == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->Hardware.HostReady)
+        return STATUS_DEVICE_NOT_READY;
+
+    RtlZeroMemory(reply, sizeof(reply));
+    status = AppleBcmWifiHwIovarGet(Context, "country", reply,
+                                    (uint16_t)sizeof(reply), &responseLength);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!AppleBcmWifiParseCountryReply(reply, (size_t)responseLength, Out))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleBcmWifiHwSetCountry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                         const char Alpha2[2])
+{
+    struct apple_bcm_wifi_country current;
+    struct apple_bcm_wifi_iovar_op op;
+    NTSTATUS status;
+    int32_t appliedRev = 0;
+
+    if (Context == NULL || !AppleWifiCountryIsValid(Alpha2))
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->Hardware.HostReady)
+        return STATUS_DEVICE_NOT_READY;
+
+    /* Match brcmf_cfg80211_update_country(): GET first and skip redundant SET
+     * when firmware is already operating under this ISO-3166 alpha-2 code. */
+    RtlZeroMemory(&current, sizeof(current));
+    if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &current))) {
+        if (current.country_abbrev[0] == Alpha2[0] &&
+            current.country_abbrev[1] == Alpha2[1] &&
+            current.ccode[0] == Alpha2[0] && current.ccode[1] == Alpha2[1]) {
+            Context->ActiveCountry[0] = Alpha2[0];
+            Context->ActiveCountry[1] = Alpha2[1];
+            Context->ActiveCountryValid = TRUE;
+            Context->ActiveCountryRev = current.rev;
+            HW_LOG(DPFLTR_INFO_LEVEL,
+                   "country %c%c already active in firmware (%.3s rev %ld)\n",
+                   Alpha2[0], Alpha2[1], current.ccode, (long)current.rev);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* Every Apple Silicon DTS sets brcm,ccode-map-trivial (ISO-3166 alpha-2
+     * with rev=0). If a board's CLM blob rejects rev=0 for a specific country,
+     * fall back once to rev=-1 so firmware picks its default table revision. */
+    if (!AppleBcmWifiBuildCountrySetOp(&op, Alpha2, 0))
+        return STATUS_INVALID_PARAMETER;
+    status = AppleBcmWifiHwIoctl(Context, op.command, op.payload,
+                                 op.payload_length, NULL, 0, NULL);
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "country %c%c rev=0 rejected (0x%08lx); retrying with rev=-1\n",
+               Alpha2[0], Alpha2[1], (ULONG)status);
+        appliedRev = -1;
+        if (!AppleBcmWifiBuildCountrySetOp(&op, Alpha2, -1))
+            return STATUS_INVALID_PARAMETER;
+        status = AppleBcmWifiHwIoctl(Context, op.command, op.payload,
+                                     op.payload_length, NULL, 0, NULL);
+    }
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "firmware rejected country %c%c (0x%08lx); keeping existing "
+               "regulatory domain\n",
+               Alpha2[0], Alpha2[1], (ULONG)status);
+        return status;
+    }
+
+    Context->ActiveCountry[0] = Alpha2[0];
+    Context->ActiveCountry[1] = Alpha2[1];
+    Context->ActiveCountryValid = TRUE;
+    Context->ActiveCountryRev = appliedRev;
+    if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &current))) {
+        Context->ActiveCountryRev = current.rev;
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "country %c%c active in firmware (abbrev=%.3s ccode=%.3s rev=%ld)\n",
+               Alpha2[0], Alpha2[1], current.country_abbrev, current.ccode,
+               (long)current.rev);
+    } else {
+        HW_LOG(DPFLTR_INFO_LEVEL, "country %c%c set in firmware (rev=%ld)\n",
+               Alpha2[0], Alpha2[1], (long)appliedRev);
+    }
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -10803,29 +11017,319 @@ AppleBcmWifiHwCreateTxFlowRingHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     return STATUS_SUCCESS;
 }
 
+VOID
+AppleBcmWifiHwDetachUnicastFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || !Context->Hardware.TxUnicastFlowRing.Live)
+        return;
+
+    AppleBcmWifiSetRingLive(Context, &Context->Hardware.TxUnicastFlowRing,
+                            FALSE);
+}
+
+VOID
+AppleBcmWifiHwTeardownUnicastFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw;
+    APPLE_BCM_WIFI_FLOWRING_DELETE_REQUEST delReq;
+    ULONG waited;
+
+    if (Context == NULL)
+        return;
+    hw = &Context->Hardware;
+
+    AppleBcmWifiHwDetachUnicastFlowRing(Context);
+    if (!hw->TxUnicastFlowRingCreated) {
+        RtlZeroMemory(hw->TxUnicastBssid, sizeof(hw->TxUnicastBssid));
+        RtlZeroMemory(hw->TxUnicastSourceMac, sizeof(hw->TxUnicastSourceMac));
+        return;
+    }
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL || !hw->HostReady ||
+        !hw->FirmwareRunning)
+        return;
+    if (!AppleBcmWifiHwAccessBegin(Context))
+        return;
+
+    RtlZeroMemory(&delReq, sizeof(delReq));
+    delReq.Header.Type = APPLE_BCM_WIFI_MSG_FLOW_RING_DELETE;
+    delReq.Header.InterfaceIndex = 0;
+    delReq.Header.RequestId = hw->TxUnicastFlowRingId;
+    delReq.FlowRingId = hw->TxUnicastFlowRingId;
+    delReq.Reason = 0;
+
+    hw->TxUnicastFlowRingDeleted = FALSE;
+    hw->TxUnicastFlowRingLive = FALSE;
+    if (AppleBcmWifiRingSubmit(
+            Context, &hw->CommonRings[APPLE_BCM_WIFI_RING_H2D_CONTROL_SUBMIT],
+            &delReq, sizeof(delReq))) {
+        for (waited = 0; waited < 500u;
+             waited += APPLE_BCM_WIFI_RING_POLL_INTERVAL_MS) {
+            if (hw->TxUnicastFlowRingDeleted || AppleBcmWifiHwClosing(Context))
+                break;
+            AppleBcmWifiStallMs(APPLE_BCM_WIFI_RING_POLL_INTERVAL_MS);
+            if (!hw->InterruptSeen || waited >= 20u)
+                AppleBcmWifiHwServiceRingsHeld(Context);
+        }
+        if (hw->TxUnicastFlowRingDeleted) {
+            HW_LOG(DPFLTR_INFO_LEVEL, "unicast TX flow ring %u deleted\n",
+                   hw->TxUnicastFlowRingId);
+        } else {
+            HW_LOG(DPFLTR_WARNING_LEVEL,
+                   "unicast TX flow ring %u delete not confirmed within 500 ms\n",
+                   hw->TxUnicastFlowRingId);
+        }
+    }
+
+    hw->TxUnicastFlowRingCreated = FALSE;
+    RtlZeroMemory(hw->TxUnicastBssid, sizeof(hw->TxUnicastBssid));
+    RtlZeroMemory(hw->TxUnicastSourceMac, sizeof(hw->TxUnicastSourceMac));
+    AppleBcmWifiHwAccessEnd(Context);
+}
+
+VOID
+AppleBcmWifiHwConfigureConnectedLink(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                     const UCHAR Bssid[6])
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    uint32_t pmOff = 0u;
+    BOOLEAN bssidValid = FALSE;
+    ULONG i;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL || !hw->HostReady ||
+        !hw->FirmwareRunning)
+        return;
+
+    /* Re-apply PM_OFF post-association so firmware never enters 802.11 PS
+     * beacon-sleep during TCP transfers. */
+    (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_PM, &pmOff,
+                              sizeof(pmOff), NULL, 0, NULL);
+
+    if (Bssid == NULL)
+        return;
+    for (i = 0; i < 6; ++i) {
+        if (Bssid[i] != 0u) {
+            bssidValid = TRUE;
+            break;
+        }
+    }
+    if (bssidValid) {
+        /* Authorize the AP peer SCB (BRCMF_C_SET_SCB_AUTHORIZE = 121),
+         * mirroring brcmf_cfg80211_change_station(NL80211_STA_FLAG_AUTHORIZED)
+         * after the host 4-way handshake installs pairwise keys. Without
+         * AUTH_8021X on the peer SCB, firmware withholds TX/RX A-MPDU Block-ACK
+         * aggregation. */
+        NTSTATUS authSt = AppleBcmWifiHwIoctl(
+            Context, APPLE_BCM_WIFI_C_SET_SCB_AUTHORIZE, Bssid, 6u, NULL, 0,
+            NULL);
+        if (!NT_SUCCESS(authSt)) {
+            HW_LOG(DPFLTR_WARNING_LEVEL,
+                   "BRCMF_C_SET_SCB_AUTHORIZE failed: 0x%08lx\n",
+                   (ULONG)authSt);
+        }
+    }
+    if (!bssidValid || hw->RingInfo.MaxFlowRings < 2)
+        return;
+    if (hw->TxUnicastFlowRing.Live && hw->TxUnicastFlowRingCreated &&
+        RtlEqualMemory(hw->TxUnicastBssid, Bssid, 6) &&
+        RtlEqualMemory(hw->TxUnicastSourceMac, Context->MacAddress, 6))
+        return;
+
+    /* If a unicast flow ring was previously created for another AP BSSID,
+     * another station MAC, or a detached association, delete it cleanly on
+     * firmware before re-initializing the ring slot (reusing its arena buffer). */
+    if (hw->TxUnicastFlowRingCreated || hw->TxUnicastFlowRing.Live)
+        AppleBcmWifiHwTeardownUnicastFlowRing(Context);
+
+    if (!AppleBcmWifiHwAccessBegin(Context))
+        return;
+
+    /* Create a dedicated unicast TX flow ring targeting the AP BSSID so
+     * firmware uses full 802.11n/ac/ax A-MPDU MCS rates instead of basic
+     * broadcast/multicast rates for TCP ACKs and uploads. */
+    {
+        APPLE_BCM_WIFI_FLOWRING_CREATE_REQUEST create;
+        const uint16_t maxItems = 512;
+        const uint16_t itemSize = 48;
+        SIZE_T bytes = (SIZE_T)maxItems * itemSize;
+        PVOID virtualAddress = hw->TxUnicastFlowRing.Virtual;
+        uint64_t iova = hw->TxUnicastFlowRing.Iova;
+        ULONG slotIndex = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT + 1u;
+        ULONG waited;
+
+        if (hw->DmaIndexMode &&
+            slotIndex >= hw->RingInfo.MaxSubmissionRings) {
+            AppleBcmWifiHwAccessEnd(Context);
+            return;
+        }
+
+        if (virtualAddress == NULL) {
+            if (!AppleBcmDartArenaAlloc(&Context->Arena, bytes,
+                                        NTASI_DART_CLIENT_PAGE_SIZE,
+                                        &virtualAddress, &iova)) {
+                AppleBcmWifiHwAccessEnd(Context);
+                return;
+            }
+        }
+        RtlZeroMemory(virtualAddress, bytes);
+
+        hw->TxUnicastFlowRingId =
+            (uint16_t)(APPLE_BCM_WIFI_FLOWRING_ID_START + 1u);
+        hw->TxUnicastFlowRing.Virtual = (PUCHAR)virtualAddress;
+        hw->TxUnicastFlowRing.Iova = iova;
+        hw->TxUnicastFlowRing.Id = hw->TxUnicastFlowRingId;
+        hw->TxUnicastFlowRing.HostToDevice = TRUE;
+        AppleBcmWifiRingStateInit(&hw->TxUnicastFlowRing.State, maxItems,
+                                  itemSize);
+
+        if (hw->DmaIndexMode) {
+            hw->TxUnicastFlowRing.WriteIndexSlot =
+                hw->DmaIndexLayout.h2d_write_offset +
+                slotIndex * (ULONG)hw->DmaIndexSize;
+            hw->TxUnicastFlowRing.ReadIndexSlot =
+                hw->DmaIndexLayout.h2d_read_offset +
+                slotIndex * (ULONG)hw->DmaIndexSize;
+        } else {
+            hw->TxUnicastFlowRing.WriteIndexSlot =
+                hw->RingInfo.H2DWriteIndexAddress +
+                slotIndex * (ULONG)sizeof(uint32_t);
+            hw->TxUnicastFlowRing.ReadIndexSlot =
+                hw->RingInfo.H2DReadIndexAddress +
+                slotIndex * (ULONG)sizeof(uint32_t);
+        }
+        (VOID)AppleBcmWifiRingIndexWrite16(
+            Context, hw->TxUnicastFlowRing.WriteIndexSlot, 0);
+        (VOID)AppleBcmWifiRingIndexWrite16(
+            Context, hw->TxUnicastFlowRing.ReadIndexSlot, 0);
+
+        RtlZeroMemory(&create, sizeof(create));
+        create.Header.Type = APPLE_BCM_WIFI_MSG_FLOW_RING_CREATE;
+        create.Header.InterfaceIndex = 0;
+        create.Header.RequestId = hw->TxUnicastFlowRingId;
+        RtlCopyMemory(create.DestinationAddress, Bssid, 6);
+        RtlCopyMemory(create.SourceAddress, Context->MacAddress, 6);
+        create.TrafficIdentifier = 0;
+        create.FlowRingId = hw->TxUnicastFlowRingId;
+        create.MaxItems = maxItems;
+        create.ItemLength = itemSize;
+        create.FlowRingAddress.Low = (uint32_t)(iova & 0xffffffffu);
+        create.FlowRingAddress.High = (uint32_t)(iova >> 32);
+
+        hw->TxUnicastFlowRingLive = FALSE;
+        if (!AppleBcmWifiRingSubmit(
+                Context,
+                &hw->CommonRings[APPLE_BCM_WIFI_RING_H2D_CONTROL_SUBMIT],
+                &create, sizeof(create))) {
+            AppleBcmWifiHwAccessEnd(Context);
+            return;
+        }
+
+        for (waited = 0; waited < 500u;
+             waited += APPLE_BCM_WIFI_RING_POLL_INTERVAL_MS) {
+            if (hw->TxUnicastFlowRingLive || AppleBcmWifiHwClosing(Context))
+                break;
+            AppleBcmWifiStallMs(APPLE_BCM_WIFI_RING_POLL_INTERVAL_MS);
+            if (!hw->InterruptSeen || waited >= 20u)
+                AppleBcmWifiHwServiceRingsHeld(Context);
+        }
+        if (hw->TxUnicastFlowRingLive) {
+            RtlCopyMemory(hw->TxUnicastBssid, Bssid, 6);
+            RtlCopyMemory(hw->TxUnicastSourceMac, Context->MacAddress, 6);
+            hw->TxUnicastFlowRingCreated = TRUE;
+            AppleBcmWifiSetRingLive(Context, &hw->TxUnicastFlowRing, TRUE);
+            HW_LOG(DPFLTR_INFO_LEVEL,
+                   "unicast TX flow ring %u live for AP %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   hw->TxUnicastFlowRingId, Bssid[0], Bssid[1], Bssid[2],
+                   Bssid[3], Bssid[4], Bssid[5]);
+        } else {
+            HW_LOG(DPFLTR_WARNING_LEVEL,
+                   "unicast TX flow ring %u not confirmed within 500 ms; "
+                   "keeping fallback TX flow ring %u\n",
+                   hw->TxUnicastFlowRingId, hw->TxFlowRingId);
+        }
+    }
+    AppleBcmWifiHwAccessEnd(Context);
+}
+
+NTSTATUS
+AppleBcmWifiHwSetIovarU32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                          const char *Name, uint32_t Value)
+{
+    UCHAR req[64];
+    size_t nlen;
+
+    if (Context == NULL || Name == NULL)
+        return STATUS_INVALID_PARAMETER;
+    nlen = strlen(Name) + 1u;
+    if (nlen + 4u > sizeof(req))
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(req, sizeof(req));
+    RtlCopyMemory(req, Name, nlen);
+    req[nlen + 0u] = (UCHAR)(Value & 0xffu);
+    req[nlen + 1u] = (UCHAR)((Value >> 8) & 0xffu);
+    req[nlen + 2u] = (UCHAR)((Value >> 16) & 0xffu);
+    req[nlen + 3u] = (UCHAR)((Value >> 24) & 0xffu);
+    return AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, req,
+                               (uint16_t)(nlen + 4u), NULL, 0, NULL);
+}
+
 static BOOLEAN
 AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                         ULONG FrameLength);
+                                         ULONG FrameLength,
+                                         BOOLEAN RingDoorbell);
 
 /* The TX post reaches the flow ring and its doorbell; held under HwRundown
  * like every other runtime BAR path. NetAdapterCx stops the queues before
  * D0Exit, so a refusal here is a backstop, not the expected path. */
 BOOLEAN
-AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                     ULONG FrameLength)
+AppleBcmWifiHwHasTxSpace(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw;
+    PAPPLE_BCM_WIFI_RING ring;
+    KIRQL oldIrql;
+    BOOLEAN hasSpace = FALSE;
+
+    if (Context == NULL)
+        return FALSE;
+    hw = &Context->Hardware;
+    ring = hw->TxUnicastFlowRing.Live ? &hw->TxUnicastFlowRing : &hw->TxFlowRing;
+    if (!ring->Live || ring->Virtual == NULL)
+        return FALSE;
+
+    if (TcmSelectedBackend(Context) ==
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
+        !(hw->DmaIndexMode && hw->FixedPcie2Verified)) {
+        return TRUE;
+    }
+
+    KeAcquireSpinLock(&hw->SubmitLock, &oldIrql);
+    if (ring->Live && ring->Virtual != NULL) {
+        uint16_t next;
+        AppleBcmWifiRingSyncFromDevice(Context, ring);
+        next = (uint16_t)((ring->State.write_index + 1u) % ring->State.depth);
+        hasSpace = (BOOLEAN)(next != ring->State.read_index);
+    }
+    KeReleaseSpinLock(&hw->SubmitLock, oldIrql);
+    return hasSpace;
+}
+
+BOOLEAN
+AppleBcmWifiHwSubmitPreparedTransmitEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                       ULONG FrameLength, BOOLEAN RingDoorbell)
 {
     BOOLEAN submitted;
 
     if (!AppleBcmWifiHwAccessBegin(Context))
         return FALSE;
-    submitted = AppleBcmWifiHwSubmitPreparedTransmitHeld(Context, FrameLength);
+    submitted = AppleBcmWifiHwSubmitPreparedTransmitHeld(Context, FrameLength,
+                                                         RingDoorbell);
     AppleBcmWifiHwAccessEnd(Context);
     return submitted;
 }
 
 static BOOLEAN
 AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                         ULONG FrameLength)
+                                         ULONG FrameLength,
+                                         BOOLEAN RingDoorbell)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     APPLE_BCM_WIFI_TX_POST post;
@@ -10833,6 +11337,10 @@ AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     PUCHAR frame;
     uint64_t bounceIova;
     BOOLEAN isDhcp = FALSE;
+    BOOLEAN isEapol = FALSE;
+    BOOLEAN useUnicastRing;
+    BOOLEAN submitted;
+    PAPPLE_BCM_WIFI_RING targetRing;
 
     /* v59 EAPOL datapath trace: record every frame the OS hands us, its DA and
      * ethertype, and whether it is EAPOL (0x888E) -- BEFORE the flow-ring/length
@@ -10850,8 +11358,10 @@ AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         t->dp_tx_total++;
         t->dp_tx_last_ethertype = et;
         RtlCopyMemory(t->dp_tx_last_da, frame, 6);
-        if (et == 0x888Eu)
+        if (et == 0x888Eu) {
             t->dp_tx_eapol++;
+            isEapol = TRUE;
+        }
     }
 
     if (frame == NULL || !hw->TxFlowRing.Live || !hw->FirmwareRunning)
@@ -10879,6 +11389,10 @@ AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     hw->TxBufferIsDhcp[bufferIndex] = 0;
+    if (InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 0) != 0) {
+        if (InterlockedDecrement(&hw->PendingEapolTx) <= 0)
+            KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+    }
     bounceIova = hw->TxPoolIova +
                  (uint64_t)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
 
@@ -10916,10 +11430,33 @@ AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     post.DataLength =
         (uint16_t)(FrameLength - APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
 
+    if (isEapol) {
+        InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 1);
+        InterlockedIncrement(&hw->PendingEapolTx);
+        KeClearEvent(&hw->EapolTxIdle);
+    }
+
+    useUnicastRing = (BOOLEAN)((frame[0] & 1u) == 0u && !isEapol &&
+                               hw->TxUnicastFlowRing.Live);
+    targetRing = useUnicastRing ? &hw->TxUnicastFlowRing : &hw->TxFlowRing;
+
     AppleBcmDartArenaWriteBarrier();
-    if (!AppleBcmWifiRingSubmit(Context, &hw->TxFlowRing, &post,
-                                sizeof(post)))
+    submitted = AppleBcmWifiRingSubmitEx(Context, targetRing, &post,
+                                         sizeof(post), RingDoorbell);
+    if (!submitted && useUnicastRing && !hw->TxUnicastFlowRing.Live) {
+        /* Unicast ring was detached concurrently (disconnect/roam); fall back
+         * cleanly to the primary TX flow ring. */
+        submitted = AppleBcmWifiRingSubmitEx(Context, &hw->TxFlowRing, &post,
+                                             sizeof(post), RingDoorbell);
+    }
+    if (!submitted) {
+        if (isEapol &&
+            InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 0) != 0) {
+            if (InterlockedDecrement(&hw->PendingEapolTx) <= 0)
+                KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+        }
         return FALSE;
+    }
 
     if (isDhcp) {
         hw->TxBufferIsDhcp[bufferIndex] = 1;
@@ -10928,6 +11465,63 @@ AppleBcmWifiHwSubmitPreparedTransmitHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
     hw->TxNextBuffer++;
     return TRUE;
+}
+
+BOOLEAN
+AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                     ULONG FrameLength)
+{
+    return AppleBcmWifiHwSubmitPreparedTransmitEx(Context, FrameLength, TRUE);
+}
+
+VOID
+AppleBcmWifiHwResetPendingEapolTx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG i;
+
+    for (i = 0; i < APPLE_BCM_WIFI_TX_BUFFER_COUNT; i++)
+        InterlockedExchange(&hw->TxBufferIsEapol[i], 0);
+    InterlockedExchange(&hw->PendingEapolTx, 0);
+    KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+}
+
+VOID
+AppleBcmWifiHwWaitPendingEapolTx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                 ULONG TimeoutMs)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG waited;
+    const ULONG stepMs = 5u;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL || !hw->FirmwareRunning)
+        return;
+
+    for (waited = 0; waited < TimeoutMs; waited += stepMs) {
+        LARGE_INTEGER timeout;
+
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0)
+            return;
+        KeClearEvent(&hw->EapolTxIdle);
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0) {
+            KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+            return;
+        }
+        timeout.QuadPart = -((LONGLONG)stepMs * 10 * 1000);
+        (VOID)KeWaitForSingleObject(&hw->EapolTxIdle, Executive, KernelMode,
+                                    FALSE, &timeout);
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0)
+            return;
+        if (!hw->InterruptSeen || waited >= 25u)
+            AppleBcmWifiHwServiceRings(Context);
+    }
+
+    if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) > 0) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "pending EAPOL TX count=%ld did not drain within %lu ms before "
+               "cipher-key install; continuing\n",
+               hw->PendingEapolTx, TimeoutMs);
+    }
 }
 
 PUCHAR
@@ -10985,9 +11579,18 @@ AppleBcmWifiHwStop(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         hw->CommonRings[index].Live = FALSE;
     hw->TxFlowRing.Live = FALSE;
     hw->TxFlowRingLive = FALSE;
+    hw->TxUnicastFlowRing.Live = FALSE;
+    hw->TxUnicastFlowRingLive = FALSE;
+    hw->TxUnicastFlowRingDeleted = FALSE;
+    hw->TxUnicastFlowRingCreated = FALSE;
+    hw->TxUnicastFlowRing.Virtual = NULL;
+    hw->TxUnicastFlowRing.Iova = 0;
+    RtlZeroMemory(hw->TxUnicastBssid, sizeof(hw->TxUnicastBssid));
+    RtlZeroMemory(hw->TxUnicastSourceMac, sizeof(hw->TxUnicastSourceMac));
     hw->RingsLive = FALSE;
     hw->HostReady = FALSE;
     hw->FirmwareRunning = FALSE;
+    AppleBcmWifiHwResetPendingEapolTx(Context);
     /* The DMA index buffer is an arena sub-allocation; it dies with the
      * arena the caller is about to hand back. Drop the mode and the pointer
      * NOW so no late accessor call can dereference freed memory -- the

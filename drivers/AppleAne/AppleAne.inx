@@ -15,7 +15,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ComputeAcceleratorA
 ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/05/2026,0.2.5.0
+DriverVer   = 12/09/2026,0.2.6.0
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
 

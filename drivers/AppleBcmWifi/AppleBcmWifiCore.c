@@ -2968,6 +2968,8 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
         ToUpperAscii("USI", expected_vendor_name, sizeof(expected_vendor_name));
     } else if (strcmp(Manifest->otp_bluetooth_vendor, "a") == 0) {
         ToUpperAscii("AMKOR", expected_vendor_name, sizeof(expected_vendor_name));
+    } else if (strcmp(Manifest->otp_bluetooth_vendor, "m") == 0) {
+        ToUpperAscii("MUR", expected_vendor_name, sizeof(expected_vendor_name));
     } else {
         ManifestSetError(Error, ErrorSize,
                          "bluetooth OTP vendor has no proven macOS-filename "
@@ -4505,5 +4507,71 @@ AppleBcmWifiBuildEventMaskExtOp(struct apple_bcm_wifi_iovar_op *Op)
     Op->command = APPLE_BCM_WIFI_C_SET_VAR;
     Op->payload_length =
         (uint16_t)(name_len + 4u + APPLE_BCM_WIFI_EVENT_MASK_BYTES);
+    return 1;
+}
+
+int
+AppleBcmWifiBuildCountrySetOp(struct apple_bcm_wifi_iovar_op *Op,
+                              const char Alpha2[2], int32_t Rev)
+{
+    static const char name[] = "country";
+    const size_t name_len = sizeof(name); /* 8 bytes including NUL */
+    uint8_t *body;
+    uint32_t rawRev;
+
+    if (Op == NULL || Alpha2 == NULL)
+        return 0;
+    if (Alpha2[0] < 'A' || Alpha2[0] > 'Z' ||
+        Alpha2[1] < 'A' || Alpha2[1] > 'Z')
+        return 0;
+    if ((Alpha2[0] == 'X' && Alpha2[1] == 'X') ||
+        (Alpha2[0] == 'X' && Alpha2[1] == 'Z') ||
+        (Alpha2[0] == 'Z' && Alpha2[1] == 'Z'))
+        return 0;
+    if (name_len + APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    body = Op->payload + name_len;
+    body[0] = (uint8_t)Alpha2[0];
+    body[1] = (uint8_t)Alpha2[1];
+    rawRev = (uint32_t)Rev;
+    body[4] = (uint8_t)(rawRev & 0xffu);
+    body[5] = (uint8_t)((rawRev >> 8) & 0xffu);
+    body[6] = (uint8_t)((rawRev >> 16) & 0xffu);
+    body[7] = (uint8_t)((rawRev >> 24) & 0xffu);
+    body[8] = (uint8_t)Alpha2[0];
+    body[9] = (uint8_t)Alpha2[1];
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES);
+    return 1;
+}
+
+int
+AppleBcmWifiParseCountryReply(const uint8_t *Buffer, size_t Length,
+                              struct apple_bcm_wifi_country *Out)
+{
+    uint32_t rawRev;
+
+    if (Buffer == NULL || Out == NULL ||
+        Length < APPLE_BCM_WIFI_COUNTRY_WIRE_BYTES)
+        return 0;
+
+    memset(Out, 0, sizeof(*Out));
+    Out->country_abbrev[0] = (char)Buffer[0];
+    Out->country_abbrev[1] = (char)Buffer[1];
+    Out->country_abbrev[2] = (char)Buffer[2];
+    Out->country_abbrev[3] = '\0';
+    rawRev = (uint32_t)Buffer[4] | ((uint32_t)Buffer[5] << 8) |
+             ((uint32_t)Buffer[6] << 16) | ((uint32_t)Buffer[7] << 24);
+    Out->rev = (int32_t)rawRev;
+    Out->ccode[0] = (char)Buffer[8];
+    Out->ccode[1] = (char)Buffer[9];
+    Out->ccode[2] = (char)Buffer[10];
+    Out->ccode[3] = '\0';
     return 1;
 }

@@ -152,6 +152,27 @@ const struct ntasi_ans_pmgr_domain_step
 
 static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
     {
+        "T6000/T6001", NTASI_ANS_T600X_ASC_BASE, NTASI_ANS_PMGR_T600X_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] =
+                NTASI_ANS_PMGR_T600X_OFFSET_ANS2,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST1_SYS,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+        },
+        {"APCIE_ST", "ANS2", "APCIE_ST_SYS", "APCIE_ST1_SYS"},
+        {[NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_T600X_EAST_BASE},
+    },
+    {
         "T602x", NTASI_ANS_T602X_ASC_BASE, NTASI_ANS_PMGR_T602X_EAST_BASE,
         {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_OFFSET_APCIE_ST,
@@ -168,6 +189,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
         },
         {"APCIE_ST", "ANS2", "APCIE_ST_SYS", "APCIE_ST1_SYS"},
+        {0},
     },
     {
         "T6030", NTASI_ANS_T6030_ASC_BASE, NTASI_ANS_PMGR_T6030_BASE,
@@ -187,6 +209,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
         },
         {"APCIE_ST", "ANS", "APCIE_SYS_ST", "(absent)"},
+        {0},
     },
     {
         "T6031/T6034", NTASI_ANS_T6031_ASC_BASE, NTASI_ANS_PMGR_T6031_BASE,
@@ -207,6 +230,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
         },
         {"APCIE_ST", "ANS", "APCIE_SYS_ST", "APCIE_SYS_ST1"},
+        {0},
     },
     {
         "T6040/T6041", NTASI_ANS_T604X_ASC_BASE, NTASI_ANS_PMGR_T604X_BASE,
@@ -227,6 +251,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
         },
         {"APCIE_ST0", "ANS", "APCIE_SYS_ST0", "APCIE_SYS_ST1"},
+        {0},
     },
     {
         "T8142", NTASI_ANS_T8142_ASC_BASE, NTASI_ANS_PMGR_T8142_BASE,
@@ -245,6 +270,7 @@ static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
             [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
         },
         {"APCIE_ST", "ANS", "APCIE_SYS_ST", "(absent)"},
+        {0},
     },
 };
 
@@ -297,9 +323,11 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
          * base makes these offsets land on always-on DRAM controller
          * power-state registers, so "close enough" is not acceptable here.
          */
-        if ((address & ~UINT64_C(0xffff)) != soc->block_base)
+        if ((address & ~UINT64_C(0xffff)) !=
+            ntasi_ans_pmgr_domain_block(soc, step->domain))
             return NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK;
-        if ((address - soc->block_base) != soc->offset[step->domain])
+        if ((address - ntasi_ans_pmgr_domain_block(soc, step->domain)) !=
+            soc->offset[step->domain])
             return NTASI_ANS_PMGR_LAYOUT_ERR_OFFSET;
         for (other = 0; other < index; ++other) {
             enum ntasi_ans_pmgr_domain_id prior =

@@ -11,7 +11,11 @@ enum agxw_profile_id
     AGXW_PROFILE_G14 = 0,
     AGXW_PROFILE_J813 = 1,
     AGXW_PROFILE_J516C = 2,
-    AGXW_PROFILE_J514S = 3
+    /* T6000/G13S, M1 Pro/Max. Same 39-bit UAT and user/kernel window as G14;
+     * the initdata graph differs and is selected from the measured SGX
+     * ID_VERSION generation, not from this profile id alone. */
+    AGXW_PROFILE_T6000_G13 = 3,
+    AGXW_PROFILE_J514S = 4
 };
 struct agxw_hardware_profile
 {

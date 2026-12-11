@@ -50,7 +50,19 @@ static const struct agxw_hardware_profile profiles[] = {
      UINT64_C(0x1100000000),
      UINT64_C(0x4000000000),
      UINT64_C(0x1000000000)},
-    /* J514s (T6030, G15S, 26C60): 42/42 UAT with dual 32 MiB-aligned KMD
+    /* T6000/G13S: the G13/G14 39-bit UAT and the G14 user/kernel split. */
+    {AGXW_PROFILE_T6000_G13,
+     {39, 0},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_VM_KERNEL_START,
+     AGXW_VM_ADDRESS_END,
+     0,
+     0,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    /* J514s (T6030, G15S, 26B123): 42/42 UAT with dual 32 MiB-aligned KMD
      * driver ranges matching J516c G15C layout. */
     {AGXW_PROFILE_J514S,
      {42, 42},
@@ -75,7 +87,8 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
     /* Only immutable source-defined profiles; never dereference a foreign
      * pointer to decide whether that pointer was valid. */
     return profile == &profiles[0] || profile == &profiles[1] ||
-           profile == &profiles[2] || profile == &profiles[3];
+           profile == &profiles[2] || profile == &profiles[3] ||
+           profile == &profiles[4];
 }
 
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
@@ -110,9 +123,10 @@ int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
     end = address + size;
     if (address < profile->user_start || end > profile->user_end)
         return 0;
-    if (profile->id == AGXW_PROFILE_G14)
+    if (profile->id == AGXW_PROFILE_G14 ||
+        profile->id == AGXW_PROFILE_T6000_G13)
     {
-        /* Preserve the established G14 command admission exactly. */
+        /* Preserve the established 39-bit command admission exactly. */
         return !(address <
                      AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE &&
                  AGXW_VM_KERNEL_CARVEOUT_BASE < end);
@@ -184,7 +198,7 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
     if (agxw_profile_valid(profile) && submit != NULL &&
         blob_size >= sizeof(*submit) &&
         submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) {
-        if (!agxw_profile_is_42bit(profile)) return -1;
+        if (!agxw_profile_is_42bit(profile) && profile->id != AGXW_PROFILE_T6000_G13) return -1;
         const struct agxw_va_layout layout = {
             profile->user_start, profile->user_end,
             profile->private_start, profile->private_end,

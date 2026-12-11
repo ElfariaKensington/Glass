@@ -167,7 +167,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
         caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
         caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
+        caps->PointerCaps.Monochrome = 1;
         caps->PointerCaps.Color = 1;
+        caps->PointerCaps.MaskedColor = 1;
     }
 #endif
     caps->MaxOverlays = 1;
@@ -600,8 +602,10 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
         } else if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
-                   Adapter->BackingPoolPartition.vidmm_local_size !=
+                   Adapter->BackingPoolPartition.vidmm_local_size <
                        AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
+                   Adapter->BackingPoolPartition.vidmm_local_size >
+                       AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
                    (Adapter->BackingPoolPartition.vidmm_local_base &
                     (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
                    Adapter->BackingPoolPartition.vidmm_local_base >
@@ -4405,6 +4409,32 @@ static NTSTATUS AgxwQueryNodePerfData(
         data->Voltage = perf.voltage_mv;
         data->VoltageMax = perf.max_voltage_mv ? perf.max_voltage_mv : 1010u;
         data->VoltageMaxOC = data->VoltageMax;
+    } else if (!AgxwUsesAgx3Backend(Adapter) && Adapter->InitdataPublished &&
+               Adapter->InitdataAllocationCount > NTASI_AGX_INITDATA_ALLOC_HWDATA_A) {
+        const PAGXW_INITDATA_ALLOCATION rec =
+            &Adapter->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A];
+        if (rec->Backing.CpuAddress != NULL && rec->Backing.Size >= 0x1d4u) {
+            static const uint32_t kT6000FreqMhz[7] = { 0u, 389u, 486u, 648u, 778u, 972u, 1296u };
+            static const uint32_t kT6000VoltMv[7]  = { 400u, 612u, 634u, 662u, 706u, 768u, 875u };
+            const uint8_t *base = (const uint8_t *)rec->Backing.CpuAddress;
+            uint32_t act_ps = 0u;
+            uint32_t freq_mhz = 389u;
+            uint32_t volt_mv = 612u;
+            KeMemoryBarrier();
+            RtlCopyMemory(&act_ps, base + 0x2cu, sizeof(act_ps));
+            if (act_ps < ARRAYSIZE(kT6000FreqMhz)) {
+                freq_mhz = kT6000FreqMhz[act_ps];
+                volt_mv = kT6000VoltMv[act_ps];
+            }
+            data->Frequency = (ULONGLONG)freq_mhz * 1000000ULL;
+            data->MaxFrequency = (ULONGLONG)(Adapter->MeasuredParams.max_frequency_khz
+                                             ? Adapter->MeasuredParams.max_frequency_khz
+                                             : 1296000u) * 1000ULL;
+            data->MaxFrequencyOC = data->MaxFrequency;
+            data->Voltage = volt_mv;
+            data->VoltageMax = 875u;
+            data->VoltageMaxOC = 875u;
+        }
     }
     return STATUS_SUCCESS;
 }

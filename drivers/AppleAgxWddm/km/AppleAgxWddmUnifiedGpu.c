@@ -22,6 +22,7 @@
 #include "AppleAgxWddm.h"
 #include <ntstrsafe.h>
 #include "agxw_agx3_boot.h"
+#include "agxw_g15_boot.h"
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
@@ -1904,7 +1905,8 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwFaultAddrHi");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrHi, sizeof(fAddrHi));
     }
-    if (P->job != NULL && P->job->faulted)
+    if (P->job != NULL &&
+        (P->job->faulted || *(const uint32_t *)P->job->word_scan_buf == 0x4644564du))
     {
         ULONG fGen = P->job->submitted_generation != 0u ? P->job->submitted_generation
                                                         : P->job->generation;
@@ -1921,7 +1923,7 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         if (*(const uint32_t *)P->job->word_scan_buf == 0x4644564du)
         {
             RtlInitUnicodeString(&name, L"AgxwFaultVdm");
-            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 2048u);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 4096u);
         }
     }
     if (P->job != NULL && P->job->generation_count != 0u)
@@ -2461,8 +2463,8 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
      * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
      * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if (p->boot.config.is_g15c != 0u &&
+        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
@@ -2504,6 +2506,12 @@ PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     return p != NULL ? &p->render : NULL;
+}
+
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)PlatformContext;
+    return p != NULL ? p->adapter : NULL;
 }
 
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops)
@@ -2676,8 +2684,8 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
         return;
     if (Job != NULL)
         p->job = Job;
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if (p->boot.config.is_g15c != 0u &&
+        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);

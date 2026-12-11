@@ -677,7 +677,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV2(
     OutCaps->supports_present_completion = 0;
     OutCaps->supports_vsync = 0;
     OutCaps->requires_quiesce_for_retirement = 1;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
@@ -1166,7 +1169,10 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     OutCaps->max_outstanding_presents = 1;
     OutCaps->frame_period_ns =
         Device->DcpPlatform.Rtkit.Swap.frame_period_ns;
-    OutCaps->dva_window_base = APPLE_DISPLAY_DART_IOVA_BASE;
+    OutCaps->dva_window_base =
+        Device->DcpPlatform.DcpDart.Runtime.iova_base != 0u
+            ? Device->DcpPlatform.DcpDart.Runtime.iova_base
+            : APPLE_DISPLAY_DART_IOVA_BASE;
     OutCaps->dva_window_size = APPLE_DISPLAY_DART_IOVA_LENGTH;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
@@ -2064,9 +2070,9 @@ NTSTATUS AppleDisplaySetPointerShape(
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;
 #else
-    /* DCP's blend surface consumes premultiplied 32-bpp ARGB only. Never
-     * claim monochrome or XOR/masked cursors that this path cannot express. */
-    if (pSetPointerShape->Flags.Value != 0x2u)
+    if (pSetPointerShape->Flags.Value != 0x1u &&
+        pSetPointerShape->Flags.Value != 0x2u &&
+        pSetPointerShape->Flags.Value != 0x4u)
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
@@ -2095,12 +2101,28 @@ NTSTATUS AppleDisplaySetPointerShape(
     ShadowAddress = Cursor->Shadows[ShadowIndex].CpuAddress;
     KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            pSetPointerShape->pPixels, pSetPointerShape->Width,
-            pSetPointerShape->Height, pSetPointerShape->Pitch,
-            pSetPointerShape->XHot, pSetPointerShape->YHot,
-            ShadowAddress,
-            ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        if (pSetPointerShape->Flags.Value == 0x1u) {
+            CoreStatus = asi_disp_cursor_copy_monochrome(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else if (pSetPointerShape->Flags.Value == 0x4u) {
+            CoreStatus = asi_disp_cursor_copy_masked_color(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else {
+            CoreStatus = asi_disp_cursor_copy_argb(
+                pSetPointerShape->pPixels, pSetPointerShape->Width,
+                pSetPointerShape->Height, pSetPointerShape->Pitch,
+                pSetPointerShape->XHot, pSetPointerShape->YHot,
+                ShadowAddress,
+                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);

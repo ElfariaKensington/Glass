@@ -274,6 +274,9 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     PUCHAR PmgrPageBase;
     ULONGLONG PmgrPagePhysical;
+    PUCHAR PmgrAuxPageBase;
+    ULONGLONG PmgrAuxPagePhysical;
+    BOOLEAN PmgrAuxMappedByMm;
     ULONG PmgrDeriveFlags;
     ULONG PmgrAns2VaOffset;
     /* ps_ans2 sampled at the two points that decide the diagnosis: after the

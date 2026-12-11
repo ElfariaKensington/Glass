@@ -1186,14 +1186,9 @@ static int AppleDisplayIomfbOpsMapPhysical(void *Opaque, uint64_t Physical,
 static int AppleDisplayIomfbPiodmaExtraInvalidate(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
 {
-    uint32_t PollReads;
-
     if (Platform->PiodmaSidDart != NULL &&
         Platform->PiodmaSidDart != Platform->PiodmaMapDart) {
-        return ntasi_dart_t8110_handoff_invalidate(
-                   &Platform->PiodmaSidDart->Io,
-                   Platform->PiodmaSidDart->Sid,
-                   NTASI_DART_T8110_HANDOFF_MAX_POLLS, &PollReads) == 0
+        return AppleDisplayDartPlatformInvalidate(Platform->PiodmaSidDart) == 0
                    ? 0
                    : -1;
     }
@@ -1513,14 +1508,25 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
      * IOMMU control, not display registers DCP maps for itself.
      */
     RtlZeroMemory(Regs, sizeof(Regs));
-    Regs[0].base = ASI_DISP_DCP_REG0_BASE;
-    Regs[0].length = ASI_DISP_DCP_REG0_LENGTH;
-    Regs[1].base = ASI_DISP_DCP_REG1_BASE;
-    Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
-    Regs[2].base = ASI_DISP_DCP_REG2_BASE;
-    Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
-    Regs[3].base = ASI_DISP_DCP_REG3_BASE;
-    Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    if (Platform->Dart != NULL && Platform->Dart->IsT6000) {
+        Regs[0].base = ASI_DISP_T6000_DCP_REG0_BASE;
+        Regs[0].length = ASI_DISP_T6000_DCP_REG0_LENGTH;
+        Regs[1].base = ASI_DISP_T6000_DCP_REG1_BASE;
+        Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
+        Regs[2].base = ASI_DISP_T6000_DCP_REG2_BASE;
+        Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
+        Regs[3].base = ASI_DISP_T6000_DCP_REG3_BASE;
+        Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    } else {
+        Regs[0].base = ASI_DISP_DCP_REG0_BASE;
+        Regs[0].length = ASI_DISP_DCP_REG0_LENGTH;
+        Regs[1].base = ASI_DISP_DCP_REG1_BASE;
+        Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
+        Regs[2].base = ASI_DISP_DCP_REG2_BASE;
+        Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
+        Regs[3].base = ASI_DISP_DCP_REG3_BASE;
+        Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    }
     Regs[4].base = APPLE_DISPLAY_IOMFB_PMGR_DCP_BASE;
     Regs[4].length = APPLE_DISPLAY_IOMFB_PMGR_DCP_LENGTH;
 
@@ -1537,6 +1543,12 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
     CoreStatus = asi_dcp_iomfb_client_init(
         &Platform->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &AppleDisplayIomfbOps,
         Platform, Regs, 5u, 4u, APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET, true);
+    if (CoreStatus == ASI_DCP_IOMFB_OK) {
+        Platform->Iomfb.panel_16 =
+            (Platform->SurfaceWidth == 3456u && Platform->SurfaceHeight == 2234u)
+                ? 1u
+                : 0u;
+    }
     if (CoreStatus != ASI_DCP_IOMFB_OK) {
         ExFreePoolWithTag(Platform->IomfbMappings,
                           APPLE_DISPLAY_RTKIT_POOL_TAG);

@@ -42,11 +42,13 @@
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_refusal.h"
 #include "agxw_agx3_translate.h"
+#include "agxw_g15_boot.h"
+#include "agxw_g15_job.h"
 
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
 #define AGXW_G17R_PAGE 0x4000u
-#define AGXW_G17R_MAX_COMMANDS 16u
+#define AGXW_G17R_MAX_COMMANDS 64u
 #define AGXW_G17R_PENDING 64u
 #define AGXW_G17R_PENDING_GLOBAL 256u
 #define AGXW_G17R_HANDOFF_JOURNAL 16
@@ -60,7 +62,7 @@
 #define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
 #define AGXW_G17R_OBJECT_PAGES 256u
 /* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
-#define AGXW_G17R_DESTROY_WAIT_MS 5000u
+#define AGXW_G17R_DESTROY_WAIT_MS 25000u
 /* Boot 2 (FAILURE-MODES-boot2-fence.md L6): KeBugCheckEx(VIDEO_TDR_FAILURE)'s
  * P2 when a lost session's GPU off cannot be confirmed; P3 the step, P4 the
  * last values read (AgxwG17SessionGpuOffLocked). The halt's tags, the high
@@ -133,12 +135,25 @@ typedef struct _AGXW_G17R_INFLIGHT_SLOT {
     UINT Fence;
     uint32_t Generation;
     BOOLEAN Compute;
+    UCHAR ComputeClass; /* 0 = other compute, 1 = AS build, 2 = Gen1 RT (SCS/IFT) */
+    BOOLEAN IsLongCompute;
     BOOLEAN FinalInSubmit;
     BOOLEAN SplitTaRecorded;
     LONGLONG SubmitQpc;
     LONGLONG FragQpc;
+    uint64_t CdmBase;
+    uint64_t TsPa[4]; /* [0]=vtx/cp start, [1]=vtx/cp end, [2]=frag start, [3]=frag end */
+    BOOLEAN HasTs;
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
 } AGXW_G17R_INFLIGHT_SLOT;
+
+/* Per-VM FIFO inflight tracking ring capacity (64 on G15C so slow B3 compute
+ * spikes at order_head never HoL-block out-of-order render/compute retirement;
+ * G17 remains capped at AGXW_G17_JOB_MAX_INFLIGHT = 16). */
+#define AGXW_G17R_MAX_INFLIGHT 64u
+_Static_assert((AGXW_G17R_MAX_INFLIGHT & (AGXW_G17R_MAX_INFLIGHT - 1u)) == 0u &&
+               AGXW_G17R_MAX_INFLIGHT >= AGXW_G17_JOB_MAX_INFLIGHT,
+               "AGXW_G17R_MAX_INFLIGHT power-of-two capacity");
 
 typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
@@ -146,6 +161,7 @@ typedef struct _AGXW_G17R_VM {
     BOOLEAN Published;
     BOOLEAN Stale;      /* root replaced under a live job session */
     BOOLEAN JobBroken;  /* open failed or the driver mappings could not be restored */
+    BOOLEAN Recovered;  /* G15C same-boot recovery proved GPU idle & retracted TTBAT */
     BOOLEAN Inflight;
     BOOLEAN Retained;   /* a destroyed device's job (slot >= AGXW_VM_CONTEXT_COUNT) */
     BOOLEAN Redirected; /* TTBAT names the empty root: VidMm's root may be freed */
@@ -164,7 +180,7 @@ typedef struct _AGXW_G17R_VM {
     ULONG Ordinal;
     uint32_t FirstGeneration;
     UINT InflightFence;
-    AGXW_G17R_INFLIGHT_SLOT InflightSlots[AGXW_G17_JOB_MAX_INFLIGHT];
+    AGXW_G17R_INFLIGHT_SLOT InflightSlots[AGXW_G17R_MAX_INFLIGHT];
     uint32_t InflightHead;
     uint32_t InflightTail;
     uint32_t InflightCount;
@@ -454,6 +470,19 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 HwSpanTotalTicks;
     volatile LONG64 HwComputeCount;
     volatile LONG64 HwComputeTotalTicks;
+    volatile LONG64 HwRtComputeCount;
+    volatile LONG64 HwRtComputeTotalTicks;
+    volatile LONG64 HwRtComputeMaxTicks;
+    volatile LONG64 HwAsComputeCount;
+    volatile LONG64 HwAsComputeTotalTicks;
+    volatile LONG64 HwAsComputeMaxTicks;
+    volatile LONG64 HwOtherComputeCount;
+    volatile LONG64 HwOtherComputeTotalTicks;
+    volatile LONG64 HwOtherComputeMaxTicks;
+    volatile LONG64 HwOtherComputeB0; /* < 100 us */
+    volatile LONG64 HwOtherComputeB1; /* 100..500 us */
+    volatile LONG64 HwOtherComputeB2; /* 500..2000 us */
+    volatile LONG64 HwOtherComputeB3; /* >= 2000 us */
     volatile LONG64 LastIrqQpc;
     volatile LONG64 FragDbToIrqCount;
     volatile LONG64 FragDbToIrqTotalUs;
@@ -493,6 +522,8 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG UmaSlabsFreed;
     volatile LONG UmaSharedHits;
     volatile LONG UmaRetirePending;
+    volatile LONG CdmLinkSyncs;
+    volatile LONG G15Recoveries;
     /* Heap-resident scratch for AgxwG17rCollectObjects & multi-command submit
      * parsing (serialized by DeviceLock; avoids kernel stack pressure). */
     const struct agxw_g17_job_object *CollectScratch[AGXW_G17R_OBJECTS];
@@ -534,7 +565,7 @@ static VOID AgxwG17rVmPushInflight(AGXW_G17R_VM *Vm, UINT Fence, uint32_t Genera
     slot->SubmitQpc = SubmitQpc;
     slot->FragQpc = FragQpc;
     slot->PrimaryWrites = PrimaryWrites;
-    Vm->InflightTail = (Vm->InflightTail + 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+    Vm->InflightTail = (Vm->InflightTail + 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
     Vm->InflightCount++;
     AgxwG17rVmSyncHead(Vm);
 }
@@ -544,14 +575,14 @@ static VOID AgxwG17rVmPopInflight(AGXW_G17R_VM *Vm)
     if (Vm->InflightCount == 0u)
         return;
     RtlZeroMemory(&Vm->InflightSlots[Vm->InflightHead], sizeof(Vm->InflightSlots[0]));
-    Vm->InflightHead = (Vm->InflightHead + 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+    Vm->InflightHead = (Vm->InflightHead + 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
     Vm->InflightCount--;
     AgxwG17rVmSyncHead(Vm);
 }
 
 static BOOLEAN AgxwG17rVmHasPrimaryWrites(const AGXW_G17R_VM *Vm)
 {
-    for (uint32_t i = 0u; i < AGXW_G17_JOB_MAX_INFLIGHT; i++)
+    for (uint32_t i = 0u; i < AGXW_G17R_MAX_INFLIGHT; i++)
         if (Vm->InflightSlots[i].PrimaryWrites != NULL)
             return TRUE;
     return FALSE;
@@ -561,11 +592,55 @@ static BOOLEAN AgxwG17rVmHasStandardPrimaryInflight(const AGXW_G17R_VM *Vm)
 {
     for (uint32_t i = 0u; i < Vm->InflightCount; i++)
     {
-        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (AgxwPrimaryWritesHasStandardPrimary(Vm->InflightSlots[idx].PrimaryWrites))
             return TRUE;
     }
     return FALSE;
+}
+
+static BOOLEAN AgxwG17rVmHasTimestampInflight(const AGXW_G17R_VM *Vm)
+{
+    for (uint32_t i = 0u; i < Vm->InflightCount; i++)
+    {
+        const uint32_t idx = (Vm->InflightHead + i) & (AGXW_G17R_MAX_INFLIGHT - 1u);
+        if (Vm->InflightSlots[idx].HasTs)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN AgxwG17rComputeTouchesQueries(const uint8_t *Payload, size_t Bytes)
+{
+    uint32_t flags = 0u;
+    if (Payload == NULL || Bytes < 4u)
+        return FALSE;
+    RtlCopyMemory(&flags, Payload, sizeof(flags));
+    return (flags & (1u << 17)) == 0u; /* !DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS */
+}
+
+static VOID AgxwG17rWriteTimestampPa(uint64_t Pa, uint64_t Ns)
+{
+    struct {
+        MDL Mdl;
+        PFN_NUMBER Pfn[2];
+    } storage;
+    PVOID mapped;
+
+    if (Pa == 0u || (Pa & 7u) != 0u || ((Pa & (PAGE_SIZE - 1u)) + sizeof(uint64_t)) > PAGE_SIZE)
+        return;
+    RtlZeroMemory(&storage, sizeof(storage));
+    MmInitializeMdl(&storage.Mdl, NULL, PAGE_SIZE);
+    storage.Mdl.MdlFlags |= MDL_PAGES_LOCKED;
+    MmGetMdlPfnArray(&storage.Mdl)[0] = (PFN_NUMBER)(Pa >> PAGE_SHIFT);
+    mapped = MmMapLockedPagesSpecifyCache(&storage.Mdl, KernelMode, MmCached, NULL, FALSE,
+                                          NormalPagePriority | MdlMappingNoExecute);
+    if (mapped != NULL)
+    {
+        *(volatile uint64_t *)((PUCHAR)mapped + (Pa & (PAGE_SIZE - 1u))) = Ns;
+        KeMemoryBarrier();
+        MmUnmapLockedPages(mapped, &storage.Mdl);
+    }
 }
 
 static uint64_t AgxwG17rReadHwTimestampDelta(const struct agxw_g17_job *Job,
@@ -1113,11 +1188,40 @@ static int AgxwG17rReadPhysical(void *Context, uint64_t Physical, void *Out, uin
     ULONG pages;
     PVOID mapped;
 
-    AGXW_UNUSED(Context);
     if (Out == NULL || Bytes == 0u || Bytes > AGXW_G17R_PAGE ||
         KeGetCurrentIrql() > APC_LEVEL || Physical == 0u || Physical >= (UINT64_C(1) << 48) ||
         (Physical & (AGXW_G17R_PAGE - 1u)) + Bytes > AGXW_G17R_PAGE)
         return -1;
+    /* Invariant S8: never alias WC Local Segment 2 carveout pages as MmCached. */
+    {
+        PAGXW_ADAPTER adapter = AgxwG17SessionPlatformAdapter(Context);
+        if (adapter != NULL && AgxwG17LocalPoolReady(adapter) &&
+            adapter->BackingPoolPartition.vidmm_local_size != 0u &&
+            Physical >= adapter->BackingPoolPartition.vidmm_local_base &&
+            Physical - adapter->BackingPoolPartition.vidmm_local_base <
+                adapter->BackingPoolPartition.vidmm_local_size &&
+            (uint64_t)Bytes <=
+                adapter->BackingPoolPartition.vidmm_local_size -
+                (Physical - adapter->BackingPoolPartition.vidmm_local_base))
+        {
+            PHYSICAL_ADDRESS mappingPhys;
+            SIZE_T localOff = (SIZE_T)(Physical & mask);
+            SIZE_T localBytes = (localOff + Bytes + PAGE_SIZE - 1u) & ~(SIZE_T)mask;
+            PVOID ioMapped;
+
+            if (localBytes == 0u || localBytes > AGXW_G17R_PAGE)
+                return -1;
+            mappingPhys.QuadPart = (LONGLONG)(Physical & ~mask);
+            ioMapped = MmMapIoSpaceEx(mappingPhys, localBytes, PAGE_READONLY | PAGE_WRITECOMBINE);
+            if (ioMapped == NULL)
+                return -1;
+            KeMemoryBarrier();
+            RtlCopyMemory(Out, (const uint8_t *)ioMapped + localOff, Bytes);
+            KeMemoryBarrier();
+            MmUnmapIoSpace(ioMapped, localBytes);
+            return 0;
+        }
+    }
     /* The compute stream resides in the declared read set already cleaned/WC-
      * released before AgxwG17RenderSubmitLocked; try MmCopyMemory first to
      * avoid global System-PTE allocation and cross-CPU TLB shootdown IPIs. */
@@ -1146,12 +1250,54 @@ static int AgxwG17rReadPhysical(void *Context, uint64_t Physical, void *Out, uin
                                           NormalPagePriority | MdlMappingNoExecute);
     if (mapped == NULL)
         return -1;
-    KeFlushIoBuffers(mdl, FALSE, TRUE);
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     KeMemoryBarrier();
     RtlCopyMemory(Out, (const uint8_t *)mapped + offset, Bytes);
     KeMemoryBarrier();
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     MmUnmapLockedPages(mapped, mdl);
     return 0;
+}
+
+static UCHAR AgxwG17rClassifyComputePayload(const void *Payload, uint32_t Bytes)
+{
+    const uint8_t *raw = (const uint8_t *)Payload;
+    uint32_t flags = 0u;
+
+    if (raw == NULL || Bytes < sizeof(flags))
+        return 0u;
+    if (Bytes >= AGXW_G17_UAPI_COMPUTE_SCS_LAYOUT + 8u)
+    {
+        uint64_t layout = 0u;
+        RtlCopyMemory(&layout, raw + AGXW_G17_UAPI_COMPUTE_SCS_LAYOUT, sizeof(layout));
+        if (((layout >> 32) & UINT64_C(0xffffffff)) != 0u)
+            return 2u;
+    }
+    if (Bytes >= AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 16u)
+    {
+        uint64_t ift = 0u;
+        RtlCopyMemory(&ift, raw + AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 8u, sizeof(ift));
+        if (ift != 0u)
+            return 2u;
+    }
+    RtlCopyMemory(&flags, raw, sizeof(flags));
+    if ((flags & (1u << 2)) != 0u) /* DRM_ASAHI_COMPUTE_AS_BUILD */
+        return 1u;
+    return 0u;
+}
+
+static BOOLEAN AgxwG17rIsLongComputePayload(const void *Payload, uint32_t Bytes)
+{
+    uint32_t flags = 0u;
+
+    if (Payload == NULL || Bytes < sizeof(flags))
+        return FALSE;
+    RtlCopyMemory(&flags, Payload, sizeof(flags));
+    if ((flags & (1u << 2)) != 0u) /* DRM_ASAHI_COMPUTE_AS_BUILD */
+        return TRUE;
+    if (Bytes > sizeof(struct ntasi_kmd_uapi_cmd_compute))
+        return TRUE;
+    return FALSE;
 }
 
 /* PASSIVE, FlushOwner, no driver lock (P1): the boot's first refused command,
@@ -1557,12 +1703,12 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     if (gotGpu || gotDie)
     {
         BOOLEAN activeFans = (InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0) > 0);
-        LONG tWarm = activeFans ? 920 : 860;
-        LONG tHot  = activeFans ? 960 : 910;
-        LONG tCrit = activeFans ? 1000 : 950;
-        LONG hWarm = activeFans ? 880 : 820;
-        LONG hHot  = activeFans ? 920 : 870;
-        LONG hCrit = activeFans ? 960 : 910;
+        LONG tWarm = activeFans ? 960 : 860;
+        LONG tHot  = activeFans ? 990 : 910;
+        LONG tCrit = activeFans ? 1030 : 950;
+        LONG hWarm = activeFans ? 910 : 820;
+        LONG hHot  = activeFans ? 950 : 870;
+        LONG hCrit = activeFans ? 990 : 910;
         const ULONG *caps = activeFans ? kCapsActive : kCapsFanless;
 
         hotDc = gpuDc > dieDc ? gpuDc : dieDc;
@@ -1651,7 +1797,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[74] = {
+    static const PCWSTR names[95] = {
         L"AgxwIrqCount",        L"AgxwIrqArmed",        L"AgxwIsrEntries",
         L"AgxwIsrClaims",       L"AgxwIsrUnclaimed",    L"AgxwIsrGfxMsgs",
         L"AgxwIsrGfx1Msgs",     L"AgxwIsrWakeDpc",      L"AgxwIsrOverflow",
@@ -1676,13 +1822,24 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwPrepTargetAvgUs", L"AgxwHwTaToFragGapAvgTicks",
         L"AgxwHwSpanAvgTicks",  L"AgxwTargetCacheHits", L"AgxwTargetCacheMisses",
         L"AgxwHwComputeAvgTicks", L"AgxwLimiterLimit",  L"AgxwFreqF32",
-        L"AgxwFaultPid",         L"AgxwHwComputeCount", L"AgxwHwComputeTotalMs"};
+        L"AgxwFaultPid",         L"AgxwHwComputeCount", L"AgxwHwComputeTotalMs",
+        L"AgxwCpuAuthShadowPages", L"AgxwCdmLinkSyncs", L"AgxwG15Recoveries",
+        L"AgxwHwRtCount",        L"AgxwHwRtTotalMs",    L"AgxwHwRtMaxUs",
+        L"AgxwHwAsCount",        L"AgxwHwAsTotalMs",    L"AgxwHwAsMaxUs",
+        L"AgxwHwOtherCompCount", L"AgxwHwOtherCompTotalMs",
+        L"AgxwHwRenderCount",    L"AgxwHwTaTotalMs",    L"AgxwHwFragTotalMs",
+        L"AgxwHwOthMaxUs",       L"AgxwHwOthB0",        L"AgxwHwOthB1",
+        L"AgxwHwOthB2",          L"AgxwHwOthB3",        L"AgxwSmcFanRpm",
+        L"AgxwSmcMaxFanRpm"};
     UNICODE_STRING name;
-    ULONG values[74];
+    ULONG values[95];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, prepTgtCnt, prepTgtUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
     LONG64 hwGapCnt, hwGapTicks, hwSpanCnt, hwSpanTicks, hwCompCnt, hwCompTicks;
+    LONG64 hwRtCnt, hwRtTicks, hwRtMaxTicks, hwAsCnt, hwAsTicks, hwAsMaxTicks;
+    LONG64 hwOtherCnt, hwOtherTicks, hwOtherMaxTicks;
+    LONG64 hwOtherB0, hwOtherB1, hwOtherB2, hwOtherB3;
     ULONG pmcRaised = 0u;
     LONG pmcStatus = 0;
     ULONG i;
@@ -1709,6 +1866,19 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     hwSpanTicks = InterlockedCompareExchange64(&St->HwSpanTotalTicks, 0, 0);
     hwCompCnt = InterlockedCompareExchange64(&St->HwComputeCount, 0, 0);
     hwCompTicks = InterlockedCompareExchange64(&St->HwComputeTotalTicks, 0, 0);
+    hwRtCnt = InterlockedCompareExchange64(&St->HwRtComputeCount, 0, 0);
+    hwRtTicks = InterlockedCompareExchange64(&St->HwRtComputeTotalTicks, 0, 0);
+    hwRtMaxTicks = InterlockedCompareExchange64(&St->HwRtComputeMaxTicks, 0, 0);
+    hwAsCnt = InterlockedCompareExchange64(&St->HwAsComputeCount, 0, 0);
+    hwAsTicks = InterlockedCompareExchange64(&St->HwAsComputeTotalTicks, 0, 0);
+    hwAsMaxTicks = InterlockedCompareExchange64(&St->HwAsComputeMaxTicks, 0, 0);
+    hwOtherCnt = InterlockedCompareExchange64(&St->HwOtherComputeCount, 0, 0);
+    hwOtherTicks = InterlockedCompareExchange64(&St->HwOtherComputeTotalTicks, 0, 0);
+    hwOtherMaxTicks = InterlockedCompareExchange64(&St->HwOtherComputeMaxTicks, 0, 0);
+    hwOtherB0 = InterlockedCompareExchange64(&St->HwOtherComputeB0, 0, 0);
+    hwOtherB1 = InterlockedCompareExchange64(&St->HwOtherComputeB1, 0, 0);
+    hwOtherB2 = InterlockedCompareExchange64(&St->HwOtherComputeB2, 0, 0);
+    hwOtherB3 = InterlockedCompareExchange64(&St->HwOtherComputeB3, 0, 0);
     dbIrqCnt = InterlockedCompareExchange64(&St->FragDbToIrqCount, 0, 0);
     dbIrqUs = InterlockedCompareExchange64(&St->FragDbToIrqTotalUs, 0, 0);
     AgxwG17SessionPmcCounters(Adapter, &pmcRaised, &pmcStatus);
@@ -1788,17 +1958,54 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[71] = (ULONG)InterlockedCompareExchange(&St->FaultPid, 0, 0);
     values[72] = hwCompCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwCompCnt;
     {
-        const LONG64 ticksPerMs = (St->Boot != NULL && St->Boot->config.is_g15c != 0u)
-                                      ? 24000ll
+        const LONG64 ticksPerUs = (St->Boot != NULL && St->Boot->config.is_g15c != 0u)
+                                      ? 24ll
                                       : ((St->Boot != NULL && St->Boot->ticks_per_us != 0u)
-                                             ? ((LONG64)St->Boot->ticks_per_us * 1000ll)
+                                             ? (LONG64)St->Boot->ticks_per_us
                                              : 0ll);
+        const LONG64 ticksPerMs = ticksPerUs * 1000ll;
         values[73] = (ticksPerMs > 0) ? (ULONG)(hwCompTicks / ticksPerMs) : 0u;
+        values[74] = Adapter->CpuAuthShadowPageCount;
+        values[75] = (ULONG)InterlockedCompareExchange(&St->CdmLinkSyncs, 0, 0);
+        values[76] = (ULONG)InterlockedCompareExchange(&St->G15Recoveries, 0, 0);
+        values[77] = hwRtCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwRtCnt;
+        values[78] = (ticksPerMs > 0) ? (ULONG)(hwRtTicks / ticksPerMs) : 0u;
+        values[79] = (ticksPerUs > 0) ? (ULONG)(hwRtMaxTicks / ticksPerUs) : 0u;
+        values[80] = hwAsCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwAsCnt;
+        values[81] = (ticksPerMs > 0) ? (ULONG)(hwAsTicks / ticksPerMs) : 0u;
+        values[82] = (ticksPerUs > 0) ? (ULONG)(hwAsMaxTicks / ticksPerUs) : 0u;
+        values[83] = hwOtherCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherCnt;
+        values[84] = (ticksPerMs > 0) ? (ULONG)(hwOtherTicks / ticksPerMs) : 0u;
+        values[85] = hwFragCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwFragCnt;
+        values[86] = (ticksPerMs > 0) ? (ULONG)(hwTaTicks / ticksPerMs) : 0u;
+        values[87] = (ticksPerMs > 0) ? (ULONG)(hwFragTicks / ticksPerMs) : 0u;
+        values[88] = (ticksPerUs > 0) ? (ULONG)(hwOtherMaxTicks / ticksPerUs) : 0u;
+        values[89] = hwOtherB0 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB0;
+        values[90] = hwOtherB1 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB1;
+        values[91] = hwOtherB2 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB2;
+        values[92] = hwOtherB3 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB3;
+        values[93] = (ULONG)InterlockedCompareExchange(&St->SmcFanRpm, 0, 0);
+        values[94] = (ULONG)InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0);
     }
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
         (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+    if (St->Boot != NULL && St->Boot->config.is_g15c && St->SharedJob != NULL)
+    {
+        UCHAR kvBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+        PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)kvBuf;
+        ULONG kvLen = 0u;
+        ULONG clusterMode = 0u;
+        RtlInitUnicodeString(&name, L"AgxwG15ClusterTaMode");
+        if (NT_SUCCESS(ZwQueryValueKey(Key, &name, KeyValuePartialInformation, kv,
+                                       (ULONG)sizeof(kvBuf), &kvLen)) &&
+            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG))
+        {
+            RtlCopyMemory(&clusterMode, kv->Data, sizeof(ULONG));
+        }
+        agxw_g15_job_set_cluster_ta_mode(St->SharedJob, clusterMode);
     }
 }
 
@@ -1928,7 +2135,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
         RtlCopyMemory(&st->JournalCopy, &st->Journal, sizeof(st->JournalCopy));
         KeReleaseSpinLock(&st->JournalLock, irql);
         status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
-                                         KEY_WRITE, &key);
+                                         KEY_READ | KEY_WRITE, &key);
         if (NT_SUCCESS(status))
         {
             RtlInitUnicodeString(&name, L"AgxwDdiJournal");
@@ -2244,6 +2451,50 @@ static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t Phys
     return 0u;
 }
 
+/* Walk Vm's 3-level 16 KiB UAT page table to resolve a client 42-bit GPU VA
+ * (encoded by d3dkmt_bo_bind_object as (handle << 14) + offset) to a physical
+ * address for host-published GPU timestamp writeback. */
+static uint64_t AgxwG17rResolveTimestampVaPaLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm,
+                                                   uint32_t Handle, uint32_t Offset)
+{
+    const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
+    uint64_t va, rootCpu, rootPde, midPa, midCpu, midPde, leafPa, leafCpu, leafPte;
+    uint32_t rIdx, mIdx, lIdx;
+
+    if (St == NULL || Vm == NULL || Vm->Root == 0u || Handle == 0u)
+        return 0u;
+    va = ((uint64_t)Handle << 14u) + (uint64_t)Offset;
+    if ((va & 7u) != 0u || va >= (UINT64_C(1) << 42u))
+        return 0u;
+    rIdx = (uint32_t)((va >> 36u) & 0x7ffu);
+    mIdx = (uint32_t)((va >> 25u) & 0x7ffu);
+    lIdx = (uint32_t)((va >> 14u) & 0x7ffu);
+    rootCpu = AgxwG17rResolveTableCpuLocked(St, Vm->Root);
+    if (rootCpu == 0u)
+        return 0u;
+    rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
+                                           (SIZE_T)rIdx * sizeof(uint64_t));
+    if ((rootPde & tableMask) != tableMask)
+        return 0u;
+    midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
+    midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
+    if (midCpu == 0u)
+        return 0u;
+    midPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)midCpu +
+                                          (SIZE_T)mIdx * sizeof(uint64_t));
+    if ((midPde & tableMask) != tableMask)
+        return 0u;
+    leafPa = midPde & NTASI_AGX_UAT_OFFSET_MASK;
+    leafCpu = AgxwG17rResolveTableCpuLocked(St, leafPa);
+    if (leafCpu == 0u)
+        return 0u;
+    leafPte = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)leafCpu +
+                                           (SIZE_T)lIdx * sizeof(uint64_t));
+    if ((leafPte & NTASI_AGX_UAT_PTE_VALID) == 0u)
+        return 0u;
+    return (leafPte & NTASI_AGX_UAT_OFFSET_MASK) + (va & (AGXW_G17R_PAGE - 1u));
+}
+
 /* Snapshot the exact root and mid PDEs covering every driver object (and its
  * guard pages) in Vm once ObjectsVerified is proven TRUE. All J813 driver VAs
  * lie in [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END), which sits under
@@ -2363,7 +2614,7 @@ static VOID AgxwG17rReclaimOrphanedTablesForProcessLocked(AGXW_G17R_STATE *St, H
         const AGXW_G17R_VM *vm = &St->Vm[v];
         if ((!vm->Assigned && !vm->Retained) || vm->Process != Process)
             continue;
-        if (vm->Inflight || vm->PendingCount != 0u || vm->JobBroken || vm->Stale)
+        if (vm->Inflight || vm->PendingCount != 0u || (vm->JobBroken && !vm->Recovered) || vm->Stale)
             return;
         if (vm->Published)
         {
@@ -2471,6 +2722,8 @@ static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
+static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AGXW_G17R_VM *Vm,
+                                             UINT HeadFence, LONG Result);
 static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St);
 static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Where);
 static int AgxwG17rPublishActiveLocked(AGXW_G17R_STATE *St, ULONG Slot, USHORT Ddi, ULONG Where);
@@ -2720,6 +2973,26 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_DESTROY_BUSY,
                        STATUS_DEVICE_BUSY, where,
                        ((ULONGLONG)vm->PendingCount << 32) | vm->InflightFence);
+        if (st->Boot != NULL && st->Boot->config.is_g15c &&
+            AgxwG17rRecoverG15FaultLocked(st, VmId, vm, vm->InflightFence,
+                                          AGXW_G17_JOB_ERR_TIMEOUT))
+        {
+            /* G15C same-boot recovery drained hardware queues, retracted TTBAT to
+             * EmptyRoot + TLBI ASIDE1OS, and parked SharedJob without powering off
+             * the GPU. Free this departing VM cleanly while keeping desktop/GPU alive. */
+            if (st->ActiveSlot == VmId)
+                (VOID)AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
+            if (st->SharedJobOwner == VmId)
+                AgxwG17rParkSharedJobLocked(st, VmId);
+            AgxwG17rFreeVmMapperLocked(st, vm);
+            if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
+            {
+                (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
+                AgxwG17rSyncOutstanding(st);
+            }
+            RtlZeroMemory(vm, sizeof(*vm));
+            return 0;
+        }
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported: the adapter is lost */
         if (st->Boot->running && !st->Boot->faulted)
@@ -4008,7 +4281,7 @@ static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag)
             snap.vm_inflight_count = ovm->InflightCount;
             for (uint32_t k = 0u; k < ovm->InflightCount && k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
             {
-                const uint32_t idx = (ovm->InflightHead + k) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+                const uint32_t idx = (ovm->InflightHead + k) & (AGXW_G17R_MAX_INFLIGHT - 1u);
                 snap.inflight_gen[k] = ovm->InflightSlots[idx].Generation;
                 snap.inflight_fence[k] = ovm->InflightSlots[idx].Fence;
                 snap.inflight_tslot[k] = ovm->InflightSlots[idx].Compute ? 1u : 0u;
@@ -4115,7 +4388,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
-        for (ULONG k = 0; k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
+        for (ULONG k = 0; k < AGXW_G17R_MAX_INFLIGHT; k++)
             AgxwPrimaryWritesQuarantineLocked(St->Adapter,
                                               &St->Vm[v].InflightSlots[k].PrimaryWrites);
         RtlZeroMemory(St->Vm[v].InflightSlots, sizeof(St->Vm[v].InflightSlots));
@@ -4132,19 +4405,22 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     }
 }
 
-static VOID AgxwG17rCaptureFaultVdmLocked(struct agxw_g17_job *Job)
+static VOID AgxwG17rCaptureFaultVdmLocked(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
+                                         BOOLEAN Force)
 {
     uint64_t enc;
     uint32_t done = 0u;
     uint64_t pte0 = 0u;
+    uint64_t pa0 = 0u;
     uint32_t hdr[6];
 
-    if (Job == NULL || !Job->faulted || Job->vm == NULL || Job->ops.read_physical == NULL ||
-        Job->parameters.encoder == 0u || KeGetCurrentIrql() > APC_LEVEL)
+    if (Job == NULL || (!Job->faulted && !Force) || Job->vm == NULL ||
+        Job->ops.read_physical == NULL || Job->parameters.encoder == 0u ||
+        KeGetCurrentIrql() > APC_LEVEL)
         return;
     enc = Job->parameters.encoder;
-    RtlZeroMemory(Job->word_scan_buf, 2048u);
-    while (done < 2024u)
+    RtlZeroMemory(Job->word_scan_buf, 4096u);
+    while (done < 1000u)
     {
         uint64_t at = enc + done;
         uint64_t page = at & ~((uint64_t)AGXW_G17R_PAGE - 1u);
@@ -4152,8 +4428,8 @@ static VOID AgxwG17rCaptureFaultVdmLocked(struct agxw_g17_job *Job)
         uint32_t chunk = (uint32_t)AGXW_G17R_PAGE - pageOff;
         uint64_t pa = 0u, pte = 0u;
 
-        if (chunk > 2024u - done)
-            chunk = 2024u - done;
+        if (chunk > 1000u - done)
+            chunk = 1000u - done;
         if (agxw_kernel_uat_translate(Job->vm, page, &pa, &pte) != 0)
         {
             if (done == 0u)
@@ -4161,7 +4437,10 @@ static VOID AgxwG17rCaptureFaultVdmLocked(struct agxw_g17_job *Job)
             break;
         }
         if (done == 0u)
+        {
             pte0 = pte;
+            pa0 = pa & ~((uint64_t)AGXW_G17R_PAGE - 1u);
+        }
         if (Job->ops.read_physical(Job->ops.context,
                                    (pa & ~((uint64_t)AGXW_G17R_PAGE - 1u)) + pageOff,
                                    Job->word_scan_buf + 24u + done, chunk) != 0)
@@ -4179,6 +4458,165 @@ static VOID AgxwG17rCaptureFaultVdmLocked(struct agxw_g17_job *Job)
     hdr[4] = (uint32_t)(pte0 & 0xffffffffu);
     hdr[5] = (uint32_t)(pte0 >> 32);
     RtlCopyMemory(Job->word_scan_buf, hdr, sizeof(hdr));
+    if (Adapter != NULL && pa0 != 0u)
+        AgxwCaptureFaultShadowMetaLocked(Adapter, pa0, (uint32_t)(enc & (AGXW_G17R_PAGE - 1u)),
+                                         Job->word_scan_buf + 1024u);
+    {
+        /* Probe USC window base (0x100_0000_0000) and RT window (0x100_1000_0000)
+         * in the faulting VM's live UAT page tables at word_scan_buf+1984..2047. */
+        uint64_t uat_probe[8];
+        uint64_t usc_pa = 0u, usc_pte = 0u, rt_pa = 0u, rt_pte = 0u;
+        int usc_rc = agxw_kernel_uat_translate(Job->vm, UINT64_C(0x10000000000), &usc_pa, &usc_pte);
+        int rt_rc = agxw_kernel_uat_translate(Job->vm, UINT64_C(0x10010000000), &rt_pa, &rt_pte);
+        uat_probe[0] = UINT64_C(0x50544155) | (((uint64_t)(uint32_t)usc_rc) << 32); /* 'UATP' + usc_rc */
+        uat_probe[1] = Job->vm_ttb[0];
+        uat_probe[2] = usc_pa;
+        uat_probe[3] = usc_pte;
+        uat_probe[4] = (uint64_t)(uint32_t)rt_rc;
+        uat_probe[5] = rt_pa;
+        uat_probe[6] = rt_pte;
+        uat_probe[7] = Job->vm->ttbr[0];
+        RtlCopyMemory(Job->word_scan_buf + 1984u, uat_probe, sizeof(uat_probe));
+    }
+    if (Job->boot != NULL && Job->boot->config.is_g15c)
+    {
+        uint32_t tail_done = 0u;
+        uint32_t cdm_len = 0u;
+        uint8_t work_regs[576];
+        uint32_t work_reg_count = 0u;
+
+        agxw_g15_boot_copy_xray(Job->boot, Job->word_scan_buf + 2048u, 784u);
+        RtlZeroMemory(work_regs, sizeof(work_regs));
+        work_reg_count = agxw_g15_job_copy_fault_work_regs(Job, work_regs, sizeof(work_regs),
+                                                           &cdm_len);
+        if (cdm_len > 0u && cdm_len <= 1000u)
+        {
+            /* Structured compute footer at 2832..4095 (1264 bytes):
+             *   2832..2847: 'GEOM', geom_count, work_reg_count, cdm_len
+             *   2848..3231: up to 8 indirect entries (48B each: off, pad, geom_va, g[3], l[3], prog_va)
+             *   3232..3807: firmware-mutated work+0x20 register list (576B = 48 * 12B)
+             *   3808..4095: first 288B of first indirect/direct dispatch Ioto program
+             */
+            uint8_t *foot = Job->word_scan_buf + 2832u;
+            uint32_t geom_count = 0u;
+            uint64_t first_ind_prog_va = 0u;
+            uint64_t first_dir_prog_va = 0u;
+            uint64_t first_prog_va = 0u;
+            uint32_t scan_limit = done < cdm_len ? done : cdm_len;
+            uint32_t off = 0u;
+
+            while (off + 4u <= scan_limit)
+            {
+                uint32_t w0 = 0u;
+                uint32_t tag;
+                RtlCopyMemory(&w0, Job->word_scan_buf + 24u + off, 4u);
+                tag = w0 >> 28;
+                if (tag == 0x6u || tag == 0x2u)
+                {
+                    off += 4u;
+                    continue;
+                }
+                if (tag == 0x1u && off + 24u <= scan_limit)
+                {
+                    uint32_t w[6];
+                    uint64_t prog_va;
+                    uint64_t geom_va;
+                    RtlCopyMemory(w, Job->word_scan_buf + 24u + off, 24u);
+                    prog_va = (((uint64_t)(w[1] >> 22) & 0x3ffu) << 38) | ((uint64_t)w[2] << 6);
+                    geom_va = ((uint64_t)w[4] << 32) | (uint64_t)w[5];
+                    if (first_ind_prog_va == 0u)
+                        first_ind_prog_va = prog_va;
+                    if (geom_count < 8u)
+                    {
+                        uint8_t *ent = foot + 16u + geom_count * 48u;
+                        uint32_t gvals[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+                        uint64_t gpa = 0u, gpte = 0u;
+                        uint64_t gpage = geom_va & ~((uint64_t)AGXW_G17R_PAGE - 1u);
+                        uint32_t gpoff = (uint32_t)(geom_va - gpage);
+                        if (geom_va != 0u && gpoff + 24u <= AGXW_G17R_PAGE &&
+                            agxw_kernel_uat_translate(Job->vm, gpage, &gpa, &gpte) == 0)
+                        {
+                            (void)Job->ops.read_physical(
+                                Job->ops.context,
+                                (gpa & ~((uint64_t)AGXW_G17R_PAGE - 1u)) + gpoff,
+                                gvals, 24u);
+                        }
+                        RtlCopyMemory(ent + 0u, &off, 4u);
+                        RtlCopyMemory(ent + 4u, &w[1], 4u);
+                        RtlCopyMemory(ent + 8u, &geom_va, 8u);
+                        RtlCopyMemory(ent + 16u, gvals, 24u);
+                        RtlCopyMemory(ent + 40u, &prog_va, 8u);
+                        geom_count++;
+                    }
+                    off += 24u;
+                    continue;
+                }
+                if (tag == 0x0u && off + 40u <= scan_limit)
+                {
+                    uint32_t w[4];
+                    uint64_t prog_va;
+                    RtlCopyMemory(w, Job->word_scan_buf + 24u + off, 16u);
+                    prog_va = (((uint64_t)(w[1] >> 22) & 0x3ffu) << 38) | ((uint64_t)w[2] << 6);
+                    if (first_dir_prog_va == 0u)
+                        first_dir_prog_va = prog_va;
+                    off += 40u;
+                    continue;
+                }
+                off += 4u;
+            }
+            first_prog_va = first_ind_prog_va != 0u ? first_ind_prog_va : first_dir_prog_va;
+            {
+                uint32_t ghdr[4] = {0x4d4f4547u, geom_count, work_reg_count, cdm_len}; /* 'GEOM' */
+                RtlCopyMemory(foot, ghdr, sizeof(ghdr));
+            }
+            RtlCopyMemory(foot + 400u, work_regs, sizeof(work_regs));
+            if (first_prog_va != 0u)
+            {
+                uint32_t pdone = 0u;
+                while (pdone < 288u)
+                {
+                    uint64_t at = first_prog_va + pdone;
+                    uint64_t page = at & ~((uint64_t)AGXW_G17R_PAGE - 1u);
+                    uint32_t poff = (uint32_t)(at - page);
+                    uint32_t chunk = (uint32_t)AGXW_G17R_PAGE - poff;
+                    uint64_t pa = 0u, pte = 0u;
+                    if (chunk > 288u - pdone)
+                        chunk = 288u - pdone;
+                    if (agxw_kernel_uat_translate(Job->vm, page, &pa, &pte) != 0)
+                        break;
+                    if (Job->ops.read_physical(
+                            Job->ops.context,
+                            (pa & ~((uint64_t)AGXW_G17R_PAGE - 1u)) + poff,
+                            foot + 976u + pdone, chunk) != 0)
+                        break;
+                    pdone += chunk;
+                }
+            }
+            tail_done = 0x80000000u | cdm_len;
+        }
+        else
+        {
+            while (tail_done < 1264u)
+            {
+                uint64_t at = enc + 1000u + tail_done;
+                uint64_t page = at & ~((uint64_t)AGXW_G17R_PAGE - 1u);
+                uint32_t pageOff = (uint32_t)(at - page);
+                uint32_t chunk = (uint32_t)AGXW_G17R_PAGE - pageOff;
+                uint64_t pa = 0u, pte = 0u;
+
+                if (chunk > 1264u - tail_done)
+                    chunk = 1264u - tail_done;
+                if (agxw_kernel_uat_translate(Job->vm, page, &pa, &pte) != 0)
+                    break;
+                if (Job->ops.read_physical(Job->ops.context,
+                                           (pa & ~((uint64_t)AGXW_G17R_PAGE - 1u)) + pageOff,
+                                           Job->word_scan_buf + 2832u + tail_done, chunk) != 0)
+                    break;
+                tail_done += chunk;
+            }
+        }
+        RtlCopyMemory(Job->word_scan_buf + 2052u, &tail_done, sizeof(tail_done));
+    }
 }
 
 /* Boot 2: Lost is set only once the GPU is off (AgxwG17rHaltLocked), so a
@@ -4193,11 +4631,162 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
             (VOID)InterlockedCompareExchange(&St->FaultPid,
                                              (LONG)(ULONG_PTR)proc->OwnerProcessId, 0);
     }
-    AgxwG17rCaptureFaultVdmLocked(Job);
+    AgxwG17rCaptureFaultVdmLocked(St->Adapter, Job, FALSE);
     AgxwG17rHaltLocked(St, Result, AGXW_G17R_HALT_LOSE);
     (VOID)InterlockedExchange(&St->Lost, 1);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
     AgxwG17rSchedulePersist(St, Job, Result);
+}
+
+/*
+ * Drop pending/in-flight WDDM tracking after G15C same-boot recovery proved
+ * the firmware queues and GPU DMA are completely drained & idle. Unlike
+ * AgxwG17rDropOutstanding, this NEVER halts or powers off the GPU and NEVER
+ * sets St->Lost. Preserves any fence already marked AGXW_VM_G17_FENCE_FAULTED.
+ */
+static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll, ULONG FaultSlot)
+{
+    (VOID)agxw_vm_g17_fence_drop(&St->Fences, DropAll ? AGXW_VM_G17_ALL_SLOTS : FaultSlot);
+    if (St->PendingQueue != NULL && St->PendingCount != 0u)
+    {
+        if (DropAll)
+        {
+            for (ULONG i = 0; i < St->PendingCount; i++)
+            {
+                ULONG idx = (St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL;
+                AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[idx];
+                AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrimaryWrites);
+                AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrepPrimaryWrites);
+            }
+            St->PendingHead = 0u;
+            St->PendingCount = 0u;
+            for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+                St->Vm[v].PendingCount = 0u;
+        }
+        else
+        {
+            ULONG oldHead = St->PendingHead;
+            ULONG oldCount = St->PendingCount;
+            ULONG kept = 0u;
+            for (ULONG i = 0; i < oldCount; i++)
+            {
+                ULONG srcIdx = (oldHead + i) % AGXW_G17R_PENDING_GLOBAL;
+                AGXW_G17R_PENDING_SUBMIT *src = &St->PendingQueue[srcIdx];
+                if (src->Slot == FaultSlot)
+                {
+                    AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrimaryWrites);
+                    AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrepPrimaryWrites);
+                }
+                else
+                {
+                    ULONG dstIdx = (oldHead + kept) % AGXW_G17R_PENDING_GLOBAL;
+                    if (dstIdx != srcIdx)
+                    {
+                        St->PendingQueue[dstIdx] = *src;
+                        src->PrimaryWrites = NULL;
+                        src->PrepPrimaryWrites = NULL;
+                    }
+                    kept++;
+                }
+            }
+            St->PendingCount = kept;
+            if (FaultSlot != 0u && FaultSlot < AGXW_G17R_SLOTS)
+                St->Vm[FaultSlot].PendingCount = 0u;
+        }
+    }
+    if (DropAll || St->InflightSlot == FaultSlot)
+        St->InflightSlot = 0u;
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+    {
+        if (!DropAll && v != FaultSlot)
+            continue;
+        for (ULONG k = 0; k < AGXW_G17R_MAX_INFLIGHT; k++)
+            AgxwPrimaryWritesCancelLocked(St->Adapter,
+                                          &St->Vm[v].InflightSlots[k].PrimaryWrites);
+        RtlZeroMemory(St->Vm[v].InflightSlots, sizeof(St->Vm[v].InflightSlots));
+        St->Vm[v].InflightHead = 0u;
+        St->Vm[v].InflightTail = 0u;
+        St->Vm[v].InflightCount = 0u;
+        AgxwG17rVmSyncHead(&St->Vm[v]);
+        if (St->Vm[v].Pending != NULL)
+        {
+            for (ULONG p = 0; p < AGXW_G17R_PENDING; p++)
+            {
+                AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrimaryWrites);
+                AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrepPrimaryWrites);
+            }
+        }
+        St->Vm[v].PendingCount = 0u;
+        St->Vm[v].PendingHead = 0u;
+    }
+    AgxwG17rSyncOutstanding(St);
+    AgxwG17rSyncFastPollLocked(St);
+    (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/*
+ * DeviceLock held. Execute 26B123 G15C same-boot recovery on a faulted job:
+ * captures fresh GMMU/XRAY/VDM diagnostics, executes Phase 1->2->3->0 + drain,
+ * marks ONLY the faulting VM JobBroken, stages FENCE_FAULTED for its head fence,
+ * parks SharedJob so DWM and new processes keep running at full speed with ZERO
+ * reboot, and schedules registry persistence. Returns TRUE on clean recovery;
+ * FALSE if the caller must fail-stop.
+ */
+static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AGXW_G17R_VM *Vm,
+                                             UINT HeadFence, LONG Result)
+{
+    struct agxw_g17_job *job = Vm != NULL ? Vm->Job : NULL;
+    struct agxw_vm_g17_fence *f;
+
+    if (St == NULL || St->Boot == NULL || !St->Boot->config.is_g15c || !St->Boot->running ||
+        St->Boot->faulted || job == NULL)
+        return FALSE;
+
+    if (Vm->Process != NULL)
+    {
+        PAGXW_PROCESS proc = (PAGXW_PROCESS)Vm->Process;
+        if (proc->Magic == AGXW_PROCESS_MAGIC)
+            (VOID)InterlockedExchange(&St->FaultPid, (LONG)(ULONG_PTR)proc->OwnerProcessId);
+    }
+
+    /* Capture VDM/CDM stream + XRAY + GEOM footer before recovery resets inflight slots. */
+    AgxwG17rCaptureFaultVdmLocked(St->Adapter, job, TRUE);
+
+    if (agxw_g15_job_recover(job) != 0)
+    {
+        agxw_g15_job_fail_stop(job, (int)Result, HeadFence);
+        return FALSE;
+    }
+
+    if (St->ActiveSlot == Slot)
+    {
+        if (AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_SERVICE,
+                                        AGXW_G17R_WHERE(Slot, Vm->Context, 0)) != 0)
+        {
+            agxw_g15_job_fail_stop(job, AGXW_G17_JOB_ERR_FIRMWARE, HeadFence);
+            return FALSE;
+        }
+        Vm->Redirected = TRUE;
+    }
+
+    (VOID)InterlockedIncrement(&St->G15Recoveries);
+    Vm->JobBroken = TRUE;
+    Vm->Recovered = TRUE;
+    f = agxw_vm_g17_fence_find(&St->Fences, HeadFence, Slot);
+    if (f != NULL)
+        f->state = AGXW_VM_G17_FENCE_FAULTED;
+
+    AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, STATUS_DEVICE_REMOVED,
+                   AGXW_G17R_WHERE(Slot, Vm->Context, 0),
+                   ((ULONGLONG)(ULONG)InterlockedCompareExchange(&St->G15Recoveries, 0, 0) << 32) |
+                       HeadFence);
+    AgxwG17rDropAfterRecoveryLocked(St, FALSE, Slot);
+    if (St->SharedJobOwner == Slot)
+        AgxwG17rParkSharedJobLocked(St, Slot);
+    (VOID)InterlockedExchange(&St->JournalDirty, 1);
+    (VOID)InterlockedExchange(&St->JournalUrgent, 1);
+    AgxwG17rSchedulePersist(St, St->SharedJob != NULL ? St->SharedJob : job, Result);
+    return TRUE;
 }
 
 /* Fix 1c/1d: check driver objects [StartIndex .. StartIndex + Count) of a slot's job;
@@ -4868,6 +5457,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     (VOID)InterlockedExchange64(&St->LastWorkTime, (LONG64)KeQueryInterruptTime());
     prepStart = KeQueryPerformanceCounter(&prepFreq);
+    if (St->Boot != NULL && St->Boot->config.is_g15c && Header != NULL)
+        agxw_g15_job_set_barriers_ctx(Vm->Job, Fence, ContextId, Header->vdm_barrier,
+                                      Header->cdm_barrier);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -4909,6 +5501,50 @@ completed:
         AgxwPrimaryWritesPublishedLocked(PrimaryWrites);
         AgxwG17rVmPushInflight(Vm, Fence, submittedGen, compute, FinalInSubmit,
                                doorbellQpc.QuadPart, fragQpc, PrimaryWrites);
+        if (compute && Payload != NULL && Bytes >= sizeof(struct ntasi_kmd_uapi_cmd_compute))
+        {
+            struct ntasi_kmd_uapi_cmd_compute cc;
+            const uint32_t pushedIdx =
+                (Vm->InflightTail + AGXW_G17R_MAX_INFLIGHT - 1u) &
+                (AGXW_G17R_MAX_INFLIGHT - 1u);
+            AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
+            uint32_t tsRaw[4] = {0u, 0u, 0u, 0u};
+            RtlCopyMemory(&cc, Payload, sizeof(cc));
+            pslot->CdmBase = cc.cdm_ctrl_stream_base;
+            pslot->ComputeClass =
+                AgxwG17rClassifyComputePayload(Payload, Bytes);
+            pslot->IsLongCompute =
+                AgxwG17rIsLongComputePayload(Payload, Bytes);
+            if (Bytes >= 0x40u)
+            {
+                RtlCopyMemory(tsRaw, (const uint8_t *)Payload + 0x30u, sizeof(tsRaw));
+                if (tsRaw[0] != 0u)
+                    pslot->TsPa[0] = AgxwG17rResolveTimestampVaPaLocked(St, Vm, tsRaw[0], tsRaw[1]);
+                if (tsRaw[2] != 0u)
+                    pslot->TsPa[1] = AgxwG17rResolveTimestampVaPaLocked(St, Vm, tsRaw[2], tsRaw[3]);
+                if (pslot->TsPa[0] != 0u || pslot->TsPa[1] != 0u)
+                    pslot->HasTs = TRUE;
+            }
+        }
+        else if (!compute && Payload != NULL && Bytes >= 0xf0u)
+        {
+            const uint32_t pushedIdx =
+                (Vm->InflightTail + AGXW_G17R_MAX_INFLIGHT - 1u) &
+                (AGXW_G17R_MAX_INFLIGHT - 1u);
+            AGXW_G17R_INFLIGHT_SLOT *pslot = &Vm->InflightSlots[pushedIdx];
+            uint32_t tsRaw[8] = {0u};
+            RtlCopyMemory(tsRaw, (const uint8_t *)Payload + 0xd0u, sizeof(tsRaw));
+            for (uint32_t ti = 0u; ti < 4u; ti++)
+            {
+                if (tsRaw[ti * 2u] != 0u)
+                {
+                    pslot->TsPa[ti] = AgxwG17rResolveTimestampVaPaLocked(
+                        St, Vm, tsRaw[ti * 2u], tsRaw[ti * 2u + 1u]);
+                    if (pslot->TsPa[ti] != 0u)
+                        pslot->HasTs = TRUE;
+                }
+            }
+        }
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
         /* Inline fast TA->Fragment handoff: poll briefly (AgxwTaInlineUs,
@@ -5024,7 +5660,7 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 
         if (vm->Process != Process || (!vm->Assigned && !vm->Retained))
             continue;
-        if (vm->Inflight || vm->PendingCount != 0u || vm->JobBroken)
+        if (vm->Inflight || vm->PendingCount != 0u || (vm->JobBroken && !vm->Recovered))
             return TRUE;
         if (vm->Job != NULL &&
             (lost || vm->Job->faulted || !agxw_g17_job_retirement_proven(vm->Job)))
@@ -5096,6 +5732,47 @@ BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
     if (st == NULL || VmId == 0u || VmId >= AGXW_G17R_SLOTS)
         return FALSE;
     return (st->Vm[VmId].Inflight || st->Vm[VmId].PendingCount != 0u) ? TRUE : FALSE;
+}
+
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL)
+        return FALSE;
+    for (uint32_t s = 1u; s < AGXW_G17R_SLOTS; s++)
+    {
+        const AGXW_G17R_VM *vm = &st->Vm[s];
+        for (uint32_t k = 0u; k < vm->InflightCount; k++)
+        {
+            const uint32_t idx = (vm->InflightHead + k) & (AGXW_G17R_MAX_INFLIGHT - 1u);
+            if (vm->InflightSlots[idx].IsLongCompute)
+                return TRUE;
+        }
+        if (st->SharedContext == 0u && vm->Pending != NULL)
+        {
+            for (uint32_t k = 0u; k < vm->PendingCount; k++)
+            {
+                const AGXW_G17R_PENDING_SUBMIT *p =
+                    &vm->Pending[(vm->PendingHead + k) % AGXW_G17R_PENDING];
+                if (p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE &&
+                    AgxwG17rIsLongComputePayload(p->Payload, p->Bytes))
+                    return TRUE;
+            }
+        }
+    }
+    if (st->SharedContext != 0u && st->PendingQueue != NULL)
+    {
+        for (uint32_t k = 0u; k < st->PendingCount; k++)
+        {
+            const AGXW_G17R_PENDING_SUBMIT *p =
+                &st->PendingQueue[(st->PendingHead + k) % AGXW_G17R_PENDING_GLOBAL];
+            if (p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE &&
+                AgxwG17rIsLongComputePayload(p->Payload, p->Bytes))
+                return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter)
@@ -5469,13 +6146,19 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
     }
 
-    /* When dynamic 16 KiB UMA shadow slabs are live, ensure control streams
-     * (CDM/VDM, scissor, depth-bias) are copied in from VidMm 4 KiB source
-     * pages before command validation (which reads CDM stream words) and GPU
-     * execution. O(1) no-op whenever no UMA shadow slabs exist. */
+    /* When dynamic 16 KiB UMA shadow slabs are live, ensure CPU-authoritative
+     * USC/Ioto shadow pages and all control streams (including linked CDM
+     * continuation chunks, VDM, scissor, depth-bias) are copied in from VidMm
+     * 4 KiB source pages before command validation and GPU execution. O(1)
+     * no-op whenever no UMA shadow slabs exist. */
     if (AgxwG17RenderHasLiveShadowSlabs(Adapter))
     {
-        for (uint32_t i = 0u; i < cmdCount; i++)
+        uint64_t preEpoch = 0u;
+        status = AgxwBeginAllocationShadowCopyEpochLocked(Adapter, &preEpoch);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = AgxwSyncAllCpuAuthShadowsForGpuLocked(Adapter);
+        for (uint32_t i = 0u; NT_SUCCESS(status) && i < cmdCount; i++)
         {
             const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
             if (pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_compute))
@@ -5485,13 +6168,30 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 if (cc.cdm_ctrl_stream_base != 0u &&
                     cc.cdm_ctrl_stream_end > cc.cdm_ctrl_stream_base)
                 {
-                    uint64_t len = cc.cdm_ctrl_stream_end - cc.cdm_ctrl_stream_base;
-                    if (len > UINT64_C(0x100000))
-                        len = UINT64_C(0x100000);
-                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                        Adapter, VmId, cc.cdm_ctrl_stream_base, len);
-                    if (!NT_SUCCESS(status))
-                        return status;
+                    ULONG linksSynced = 0u;
+                    status = AgxwSyncLinkedCdmStreamForGpuLocked(
+                        Adapter, VmId, cc.cdm_ctrl_stream_base,
+                        cc.cdm_ctrl_stream_end, &linksSynced);
+                    if (linksSynced != 0u)
+                        (VOID)InterlockedExchangeAdd(&st->CdmLinkSyncs, (LONG)linksSynced);
+                }
+                if (NT_SUCCESS(status) &&
+                    pc->Header.size >= AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 24u)
+                {
+                    uint64_t iftPool = 0u, iftBytes = 0u;
+                    RtlCopyMemory(&iftPool,
+                                  (const uint8_t *)pc->Payload +
+                                      AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 8u,
+                                  sizeof(iftPool));
+                    RtlCopyMemory(&iftBytes,
+                                  (const uint8_t *)pc->Payload +
+                                      AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 16u,
+                                  sizeof(iftBytes));
+                    if (iftPool != 0u && iftBytes != 0u)
+                    {
+                        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                            Adapter, VmId, iftPool, iftBytes);
+                    }
                 }
             }
             else if (!pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_render))
@@ -5502,25 +6202,39 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 {
                     status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
                         Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000));
-                    if (!NT_SUCCESS(status))
-                        return status;
                 }
-                if (rc.isp_scissor_base != 0u)
+                if (NT_SUCCESS(status) && rc.isp_scissor_base != 0u)
                 {
                     status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
                         Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE);
-                    if (!NT_SUCCESS(status))
-                        return status;
                 }
-                if (rc.isp_dbias_base != 0u)
+                if (NT_SUCCESS(status) && rc.isp_dbias_base != 0u)
                 {
                     status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
                         Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE);
-                    if (!NT_SUCCESS(status))
-                        return status;
+                }
+                for (uint32_t rqStage = 0u; NT_SUCCESS(status) && rqStage < 2u; rqStage++)
+                {
+                    size_t rqOff = AGXW_G17_UAPI_RENDER_RAY_QUERY + (size_t)rqStage * 56u;
+                    if (pc->Header.size >= rqOff + 32u)
+                    {
+                        uint64_t iftPool = 0u, iftBytes = 0u;
+                        RtlCopyMemory(&iftPool, (const uint8_t *)pc->Payload + rqOff + 16u,
+                                      sizeof(iftPool));
+                        RtlCopyMemory(&iftBytes, (const uint8_t *)pc->Payload + rqOff + 24u,
+                                      sizeof(iftBytes));
+                        if (iftPool != 0u && iftBytes != 0u)
+                        {
+                            status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                                Adapter, VmId, iftPool, iftBytes);
+                        }
+                    }
                 }
             }
         }
+        (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     /* Validate all commands against THIS VM synchronously before handoff,
@@ -5618,11 +6332,17 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->Job != NULL &&
                          !vm->JobBroken && !vm->Stale && !vm->Redirected &&
                          vm->InflightCount > 0u &&
-                         vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+                         vm->InflightCount < ((st->Boot != NULL && st->Boot->config.is_g15c)
+                                                  ? AGXW_G17R_MAX_INFLIGHT
+                                                  : AGXW_G17_JOB_MAX_INFLIGHT) &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
+                         !(pc->Compute &&
+                           AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
+                           AgxwG17rVmHasTimestampInflight(vm)) &&
                          (pc->Compute
-                              ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                              ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, pc->Payload,
+                                                                       pc->Header.size) != 0)
                               : (agxw_g17_job_can_pipeline(vm->Job, pc->Payload,
                                                            pc->Header.size) != 0)))
                 {
@@ -5639,11 +6359,17 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->PendingCount == 0u &&
                          vm->Job != NULL &&
                          !vm->JobBroken && !vm->Stale && !vm->Redirected &&
-                         vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+                         vm->InflightCount < ((st->Boot != NULL && st->Boot->config.is_g15c)
+                                                  ? AGXW_G17R_MAX_INFLIGHT
+                                                  : AGXW_G17_JOB_MAX_INFLIGHT) &&
                          !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
+                         !(pc->Compute &&
+                           AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
+                           AgxwG17rVmHasTimestampInflight(vm)) &&
                          (pc->Compute
-                              ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                              ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, pc->Payload,
+                                                                       pc->Header.size) != 0)
                               : (agxw_g17_job_can_pipeline(vm->Job, pc->Payload,
                                                            pc->Header.size) != 0)))
                 {
@@ -6049,7 +6775,8 @@ BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter)
     for (ULONG i = 0; i < AGXW_G17R_SLOTS; i++) {
         AGXW_G17R_VM *vm = &st->Vm[i];
         if (vm->Inflight || vm->PendingCount != 0 || AgxwG17rVmHasPrimaryWrites(vm) ||
-            vm->JobBroken || (vm->Job != NULL && !agxw_g17_job_retirement_proven(vm->Job)))
+            (vm->JobBroken && !vm->Recovered) ||
+            (vm->Job != NULL && !agxw_g17_job_retirement_proven(vm->Job)))
             return FALSE;
     }
     return TRUE;
@@ -6110,7 +6837,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
     if (st->Boot->current_effort != 0u)
     {
         ULONG holdMs = st->IdleEffortHoldMs;
-        if (InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 1 && holdMs > 32u)
+        if (InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
             holdMs = 32u;
         if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
             return TRUE;
@@ -6225,7 +6952,9 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         St->ActiveSlot != Slot || AgxwG17rVmHasStandardPrimaryInflight(vm))
         return 0;
     while (St->PendingCount != 0u && vm->InflightCount > 0u &&
-           vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT)
+           vm->InflightCount < ((St->Boot != NULL && St->Boot->config.is_g15c)
+                                    ? AGXW_G17R_MAX_INFLIGHT
+                                    : AGXW_G17_JOB_MAX_INFLIGHT))
     {
         AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[St->PendingHead];
         AGXW_PRIMARY_WRITE_SET *primaryWrites;
@@ -6239,7 +6968,9 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
             (p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && !pCompute) ||
             AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) ||
             p->PrepPrimaryWrites != NULL ||
-            (pCompute ? (agxw_g17_job_can_pipeline_compute(vm->Job) == 0)
+            (pCompute && AgxwG17rComputeTouchesQueries(p->Payload, p->Bytes) &&
+             AgxwG17rVmHasTimestampInflight(vm)) ||
+            (pCompute ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job, p->Payload, p->Bytes) == 0)
                       : (agxw_g17_job_can_pipeline(vm->Job, p->Payload, p->Bytes) == 0)))
             break;
         primaryWrites = p->PrimaryWrites;
@@ -6301,6 +7032,14 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (nextVm != NULL && nextVm->PendingCount != 0u)
             nextVm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, nextSlot);
+        if (nextVm != NULL && nextVm->JobBroken && St->Boot != NULL && St->Boot->config.is_g15c)
+        {
+            AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
+            AgxwPrimaryWritesCancelLocked(St->Adapter, &prepPrimary);
+            if (f != NULL && f->state != AGXW_VM_G17_FENCE_FAULTED)
+                f->state = AGXW_VM_G17_FENCE_DROPPED;
+            continue;
+        }
         if (nextVm == NULL || !nextVm->Assigned || !nextVm->Published)
         {
             status = STATUS_INVALID_DEVICE_STATE;
@@ -6410,9 +7149,9 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         if ((wasDraw || wasCompute) && result == AGXW_G17_JOB_SERVICE_PENDING &&
             agxw_g17_job_needs_settle(vm->Job) != 0)
         {
-            for (ULONG settle = 0u; settle < 10u; settle++)
+            for (ULONG settle = 0u; settle < 6u; settle++)
             {
-                KeStallExecutionProcessor(5u);
+                KeStallExecutionProcessor(1u);
                 result = agxw_g17_job_service(vm->Job, &tag);
                 if (result != AGXW_G17_JOB_SERVICE_PENDING)
                 {
@@ -6428,12 +7167,14 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
             AgxwG17rSyncFastPollLocked(St);
             break;
         }
-        if (wasDraw && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        if (!headSlot->Compute && result == AGXW_G17_JOB_SERVICE_RETIRED)
         {
             uint64_t taStart = 0u, taEnd = 0u, fragStart = 0u, fragEnd = 0u;
+            BOOLEAN haveHwTs;
             KeMemoryBarrier();
-            if (agxw_g17_job_read_timestamps(vm->Job, headGen, &taStart, &taEnd,
-                                             &fragStart, &fragEnd))
+            haveHwTs = (agxw_g17_job_read_timestamps(vm->Job, headGen, &taStart, &taEnd,
+                                                     &fragStart, &fragEnd) != 0);
+            if (haveHwTs)
             {
                 if (!headSlot->SplitTaRecorded && taStart != 0u && taEnd > taStart &&
                     (taEnd - taStart) < UINT64_C(0x100000000))
@@ -6463,16 +7204,86 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
                                                    (LONG64)(fragEnd - taStart));
                 }
             }
+            if (headSlot->HasTs)
+            {
+                const uint64_t ticks4[4] = {
+                    taStart,
+                    taEnd != 0u ? taEnd : taStart,
+                    fragStart != 0u ? fragStart : (taEnd != 0u ? taEnd : taStart),
+                    fragEnd != 0u ? fragEnd : (fragStart != 0u ? fragStart : taEnd)
+                };
+                for (uint32_t ti = 0u; ti < 4u; ti++)
+                {
+                    if (headSlot->TsPa[ti] != 0u)
+                    {
+                        uint64_t ns = 0u;
+                        if (!haveHwTs || ticks4[ti] == 0u ||
+                            agxw_clock_ticks_to_ns(24000000u, ticks4[ti], &ns) != 0 || ns == 0u)
+                            ns = 1u;
+                        AgxwG17rWriteTimestampPa(headSlot->TsPa[ti], ns);
+                    }
+                }
+            }
         }
-        if (wasCompute && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        if (headSlot->Compute && result == AGXW_G17_JOB_SERVICE_RETIRED)
         {
             uint64_t cStart = 0u, cEnd = 0u;
+            BOOLEAN haveHwTs;
             KeMemoryBarrier();
-            if (agxw_g17_job_read_compute_timestamps(vm->Job, headGen, &cStart, &cEnd) &&
-                cStart != 0u && cEnd > cStart && (cEnd - cStart) < UINT64_C(0x100000000))
+            haveHwTs = (agxw_g17_job_read_compute_timestamps(vm->Job, headGen, &cStart, &cEnd) != 0);
+            if (headSlot->HasTs)
             {
+                const uint64_t ticks2[2] = { cStart, cEnd != 0u ? cEnd : cStart };
+                for (uint32_t ti = 0u; ti < 2u; ti++)
+                {
+                    if (headSlot->TsPa[ti] != 0u)
+                    {
+                        uint64_t ns = 0u;
+                        if (!haveHwTs || ticks2[ti] == 0u ||
+                            agxw_clock_ticks_to_ns(24000000u, ticks2[ti], &ns) != 0 || ns == 0u)
+                            ns = 1u;
+                        AgxwG17rWriteTimestampPa(headSlot->TsPa[ti], ns);
+                    }
+                }
+            }
+            if (cStart != 0u && cEnd > cStart && (cEnd - cStart) < UINT64_C(0x100000000))
+            {
+                const LONG64 ticks = (LONG64)(cEnd - cStart);
                 (VOID)InterlockedIncrement64(&St->HwComputeCount);
-                (VOID)InterlockedExchangeAdd64(&St->HwComputeTotalTicks, (LONG64)(cEnd - cStart));
+                (VOID)InterlockedExchangeAdd64(&St->HwComputeTotalTicks, ticks);
+                if (headSlot->ComputeClass == 2u)
+                {
+                    LONG64 curMax = InterlockedCompareExchange64(&St->HwRtComputeMaxTicks, 0, 0);
+                    (VOID)InterlockedIncrement64(&St->HwRtComputeCount);
+                    (VOID)InterlockedExchangeAdd64(&St->HwRtComputeTotalTicks, ticks);
+                    if (ticks > curMax)
+                        (VOID)InterlockedCompareExchange64(&St->HwRtComputeMaxTicks, ticks, curMax);
+                }
+                else if (headSlot->ComputeClass == 1u)
+                {
+                    LONG64 curMax = InterlockedCompareExchange64(&St->HwAsComputeMaxTicks, 0, 0);
+                    (VOID)InterlockedIncrement64(&St->HwAsComputeCount);
+                    (VOID)InterlockedExchangeAdd64(&St->HwAsComputeTotalTicks, ticks);
+                    if (ticks > curMax)
+                        (VOID)InterlockedCompareExchange64(&St->HwAsComputeMaxTicks, ticks, curMax);
+                }
+                else
+                {
+                    LONG64 curMax = InterlockedCompareExchange64(&St->HwOtherComputeMaxTicks, 0, 0);
+                    (VOID)InterlockedIncrement64(&St->HwOtherComputeCount);
+                    (VOID)InterlockedExchangeAdd64(&St->HwOtherComputeTotalTicks, ticks);
+                    if (ticks > curMax)
+                        (VOID)InterlockedCompareExchange64(&St->HwOtherComputeMaxTicks, ticks, curMax);
+                    /* 24 MHz G15C ticks: 100us=2400, 500us=12000, 2000us=48000 */
+                    if (ticks < 2400ll)
+                        (VOID)InterlockedIncrement64(&St->HwOtherComputeB0);
+                    else if (ticks < 12000ll)
+                        (VOID)InterlockedIncrement64(&St->HwOtherComputeB1);
+                    else if (ticks < 48000ll)
+                        (VOID)InterlockedIncrement64(&St->HwOtherComputeB2);
+                    else
+                        (VOID)InterlockedIncrement64(&St->HwOtherComputeB3);
+                }
             }
         }
         if (headSlot->PrimaryWrites != NULL && result >= 0)
@@ -6491,6 +7302,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         f = agxw_vm_g17_fence_find(&St->Fences, headFence, Slot);
         if (result < 0)
         {
+            if (AgxwG17rRecoverG15FaultLocked(St, Slot, vm, headFence, result))
+                return 0;
             if (St->InflightSlot == Slot)
                 St->InflightSlot = 0u;
             vm->JobBroken = TRUE;
@@ -6522,6 +7335,11 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
                 if (deltaUs > (LONG64)curMax)
                     (VOID)InterlockedExchange(&St->SubmitRetireMaxUs,
                                               deltaUs > (LONG64)MAXLONG ? MAXLONG : (LONG)deltaUs);
+                if (headSlot->Compute && deltaUs > 500000ll)
+                {
+                    AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_TIB,
+                                   (LONG)(deltaUs / 1000ll), headFence, headSlot->CdmBase);
+                }
                 if (headSlot->FragQpc != 0 && nowQpc.QuadPart > headSlot->FragQpc)
                 {
                     LONG64 fragUs = ((nowQpc.QuadPart - headSlot->FragQpc) * 1000000ll) / freq.QuadPart;
@@ -6584,12 +7402,16 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
     }
     while (vm->Pending != NULL && vm->PendingCount != 0u &&
            (!vm->Inflight ||
-            (vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
+            (vm->InflightCount < ((St->Boot != NULL && St->Boot->config.is_g15c)
+                                      ? AGXW_G17R_MAX_INFLIGHT
+                                      : AGXW_G17_JOB_MAX_INFLIGHT) &&
              !AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) &&
              vm->Pending[vm->PendingHead].PrepPrimaryWrites == NULL &&
              !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
              (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE
-                  ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                  ? (agxw_g17_job_can_pipeline_compute_cmd(vm->Job,
+                                                           vm->Pending[vm->PendingHead].Payload,
+                                                           vm->Pending[vm->PendingHead].Bytes) != 0)
                   : (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
                      agxw_g17_job_can_pipeline(vm->Job, vm->Pending[vm->PendingHead].Payload,
                                                vm->Pending[vm->PendingHead].Bytes) != 0)))))
@@ -6725,6 +7547,16 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
                  ((ULONGLONG)St->Stall.fence << 32);
     AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_IO_TIMEOUT,
                    whereSnap, detailSnap);
+    if (St->Boot != NULL && St->Boot->config.is_g15c && St->Boot->running && !St->Boot->faulted)
+    {
+        ULONG fSlot = St->InflightSlot != 0u ? St->InflightSlot : St->ActiveSlot;
+        AGXW_G17R_VM *fVm =
+            (fSlot != 0u && fSlot < AGXW_G17R_SLOTS) ? &St->Vm[fSlot] : NULL;
+        if (fVm != NULL && fVm->Job != NULL &&
+            AgxwG17rRecoverG15FaultLocked(St, fSlot, fVm, fVm->InflightFence,
+                                          AGXW_G17_JOB_ERR_TIMEOUT))
+            return TRUE;
+    }
     if (St->Boot->running && !St->Boot->faulted)
         agxw_g17_boot_fault(St->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x544452u /* 'TDR' */);
     AgxwG17rDropOutstanding(St);
@@ -6761,7 +7593,7 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
         if (St->Boot != NULL && St->Boot->current_effort != 0u)
         {
             ULONG holdMs = St->IdleEffortHoldMs;
-            if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 1 && holdMs > 32u)
+            if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
                 holdMs = 32u;
             if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
                 (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);
@@ -6779,6 +7611,14 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
             St->IdlePolls++;
             if (result != 0)
             {
+                if (St->Boot->config.is_g15c &&
+                    agxw_g15_boot_recover(St->Boot, 0, NULL, NULL) == 0)
+                {
+                    (VOID)InterlockedIncrement(&St->G15Recoveries);
+                    (VOID)InterlockedExchange(&St->JournalDirty, 1);
+                    AgxwG17rSchedulePersist(St, St->SharedJob, result);
+                    return;
+                }
                 /* A recovery report or a crash with nothing in flight. */
                 agxw_g17_boot_fault(St->Boot, result, 0x49444c45u /* 'IDLE' */);
                 AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, result,
@@ -7113,6 +7953,120 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
 /* ---- TDR ------------------------------------------------------------------------------ */
 
 _Use_decl_annotations_
+/*
+ * PASSIVE_LEVEL, DeviceLock held. G15C same-boot TDR recovery inside
+ * DxgkDdiResetFromTimeout: if the GPU already recovered in-place (or finishes
+ * cleanly / hits its 4s firmware watchdog Phase 1 within 6.5s), recover in-place,
+ * drop all pre-TDR WDDM fences/pending work, keep St->Lost == 0 and Boot->running == 1,
+ * and return TRUE. Returns FALSE only if the firmware failed to recover, letting
+ * the caller fall back to hard fail-stop (AgxwG17rTakeTimeoutLocked).
+ */
+static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
+{
+    if (St == NULL || St->Boot == NULL || !St->Boot->config.is_g15c || !St->Boot->running ||
+        St->Boot->faulted || InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
+        return FALSE;
+
+    /* Case 1: GPU is already idle (recovered earlier in ServiceSlotLocked or benign TDR). */
+    if (St->InflightSlot == 0u)
+    {
+        if (agxw_g15_boot_halted(St->Boot))
+        {
+            int rst = (St->SharedJob != NULL && St->SharedJob->published)
+                          ? agxw_g15_job_recover(St->SharedJob)
+                          : agxw_g15_boot_recover(St->Boot, 0, NULL, NULL);
+            if (rst != 0)
+                return FALSE;
+            (VOID)InterlockedIncrement(&St->G15Recoveries);
+        }
+        (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+        AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
+        if (St->ActiveSlot != 0u)
+        {
+            ULONG oldActive = St->ActiveSlot;
+            if (AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET, 0u) == 0 &&
+                oldActive < AGXW_G17R_SLOTS)
+                St->Vm[oldActive].Redirected = TRUE;
+        }
+        if (St->SharedJobOwner != 0u)
+            AgxwG17rParkSharedJobLocked(St, St->SharedJobOwner);
+        AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
+                       (ULONGLONG)(ULONG)InterlockedCompareExchange(&St->G15Recoveries, 0, 0));
+        (VOID)InterlockedExchange(&St->JournalDirty, 1);
+        AgxwG17rSchedulePersist(St, St->SharedJob, STATUS_SUCCESS);
+        return TRUE;
+    }
+
+    /* Case 2: A G15C job is still in flight when TdrDelay expired. Wait up to 6.5s
+     * for either (a) clean completion or (b) firmware watchdog Phase 1 recovery. */
+    ULONG slot = St->InflightSlot;
+    if (slot == 0u || slot >= AGXW_G17R_SLOTS || St->Vm[slot].Job == NULL)
+        return FALSE;
+    AGXW_G17R_VM *vm = &St->Vm[slot];
+    for (ULONG ms = 0u; ms < 6500u; ms++)
+    {
+        uint64_t tag = 0u;
+        int r = agxw_g15_job_service(vm->Job, &tag);
+        if (r == AGXW_G17_JOB_SERVICE_RETIRED)
+        {
+            if (vm->InflightCount > 0u)
+            {
+                AGXW_G17R_INFLIGHT_SLOT *headSlot = &vm->InflightSlots[vm->InflightHead];
+                if (headSlot->PrimaryWrites != NULL)
+                    (VOID)AgxwPrimaryWritesCompleteLocked(St->Adapter, &headSlot->PrimaryWrites);
+                AgxwG17rVmPopInflight(vm);
+            }
+            if (vm->InflightCount == 0u)
+            {
+                (VOID)InterlockedIncrement(&St->G15Recoveries);
+                (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+                AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
+                if (St->ActiveSlot != 0u)
+                    (VOID)AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET,
+                                                      AGXW_G17R_WHERE(slot, vm->Context, 0));
+                if (St->SharedJobOwner != 0u)
+                    AgxwG17rParkSharedJobLocked(St, St->SharedJobOwner);
+                AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_OK, STATUS_SUCCESS,
+                               AGXW_G17R_WHERE(slot, vm->Context, 0), ms);
+                (VOID)InterlockedExchange(&St->JournalDirty, 1);
+                AgxwG17rSchedulePersist(St, St->SharedJob, STATUS_SUCCESS);
+                return TRUE;
+            }
+            continue;
+        }
+        if (r == AGXW_G17_JOB_SERVICE_IDLE)
+        {
+            (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+            AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
+            if (St->ActiveSlot != 0u)
+                (VOID)AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET,
+                                                  AGXW_G17R_WHERE(slot, vm->Context, 0));
+            if (St->SharedJobOwner != 0u)
+                AgxwG17rParkSharedJobLocked(St, St->SharedJobOwner);
+            AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_OK, STATUS_SUCCESS,
+                           AGXW_G17R_WHERE(slot, vm->Context, 0), ms);
+            (VOID)InterlockedExchange(&St->JournalDirty, 1);
+            AgxwG17rSchedulePersist(St, St->SharedJob, STATUS_SUCCESS);
+            return TRUE;
+        }
+        if (r < 0)
+        {
+            UINT headFence = (vm->InflightCount > 0u) ? vm->InflightSlots[vm->InflightHead].Fence : 0u;
+            if (!AgxwG17rRecoverG15FaultLocked(St, slot, vm, headFence, r))
+                return FALSE;
+            (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+            AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
+            return TRUE;
+        }
+        {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000ll; /* 1 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
+        }
+    }
+    return FALSE;
+}
+
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
@@ -7188,8 +8142,11 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
         }
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-        (VOID)InterlockedExchange(&st->TimeoutPending, 1);
-        (VOID)AgxwG17rTakeTimeoutLocked(st);
+        if (!AgxwG17rTryRecoverTimeoutLocked(st))
+        {
+            (VOID)InterlockedExchange(&st->TimeoutPending, 1);
+            (VOID)AgxwG17rTakeTimeoutLocked(st);
+        }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
     }

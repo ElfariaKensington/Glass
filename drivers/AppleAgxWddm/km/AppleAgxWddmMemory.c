@@ -575,6 +575,7 @@ typedef struct _AGXW_LEAF_TRANSACTION_PAGE {
     BOOLEAN WasBound;
     BOOLEAN OldDirty;
     BOOLEAN SharedAliasExisting;
+    BOOLEAN ReadOnly;
     PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord;
     PAGXW_ALLOCATION_FALLBACK_RECORD PreparedRecord;
 } AGXW_LEAF_TRANSACTION_PAGE, *PAGXW_LEAF_TRANSACTION_PAGE;
@@ -789,7 +790,11 @@ NTSTATUS AgxwAcquireBackingPool(
         Range->start > (uint64_t)MAXLONGLONG ||
         Range->length > (uint64_t)MAXSIZE_T)
         return STATUS_INVALID_PARAMETER;
-    if (Range->length != AGXW_BACKING_POOL_V1_RESERVATION_SIZE ||
+    if (Range->length < AGXW_BACKING_POOL_V1_RESERVATION_SIZE ||
+        Range->length > AGXW_BACKING_POOL_V1_HEADER_SIZE +
+            AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
+        ((Range->length - AGXW_BACKING_POOL_V1_HEADER_SIZE) &
+         (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u ||
         (Range->start & (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u ||
         Range->start >
             (uint64_t)MAXLONGLONG - (Range->length - 1u))
@@ -808,17 +813,24 @@ NTSTATUS AgxwAcquireBackingPool(
             Adapter->BackingPoolNonCachedDataLength != noncached_bytes ||
             Adapter->BackingPoolHeader.reservation_base != Range->start ||
             Adapter->BackingPoolHeader.reservation_size != Range->length ||
-            Adapter->BackingPoolPartition.vidmm_local_size !=
+            Adapter->BackingPoolPartition.vidmm_local_size <
                 AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
+            Adapter->BackingPoolPartition.vidmm_local_size >
+                AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
             Adapter->AllocationFallbackRecords == NULL)
             return STATUS_INVALID_DEVICE_STATE;
-        result = agxw_backing_pool_v1_validate(
+        result = agxw_backing_pool_v1_validate_supported(
             Adapter->BackingPoolMapping,
             (size_t)AGXW_BACKING_POOL_V1_HEADER_SIZE,
             Range->start, Range->length, &header);
         if (result != AGXW_BACKING_POOL_OK ||
             agxw_backing_pool_v1_partition_local(
-                &header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+                &header,
+                header.chip_id == AGXW_T6000_CHIP_ID
+                    ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
+                           ? header.data_size - UINT64_C(0x20000000)
+                           : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
+                    : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
                 AGXW_BACKING_POOL_DONOR_RESERVE_PAGES,
                 &partition) != AGXW_BACKING_POOL_OK ||
             RtlCompareMemory(
@@ -835,7 +847,7 @@ NTSTATUS AgxwAcquireBackingPool(
         PAGE_READWRITE);
     if (header_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    result = agxw_backing_pool_v1_validate(
+    result = agxw_backing_pool_v1_validate_supported(
         header_mapping, (size_t)AGXW_BACKING_POOL_V1_HEADER_SIZE,
         Range->start, Range->length, &header);
     if (result != AGXW_BACKING_POOL_OK) {
@@ -843,7 +855,12 @@ NTSTATUS AgxwAcquireBackingPool(
         goto fail;
     }
     result = agxw_backing_pool_v1_partition_local(
-        &header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+        &header,
+        header.chip_id == AGXW_T6000_CHIP_ID
+            ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
+                   ? header.data_size - UINT64_C(0x20000000)
+                   : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
+            : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
         AGXW_BACKING_POOL_DONOR_RESERVE_PAGES, &partition);
     if (result != AGXW_BACKING_POOL_OK ||
         partition.kmd_cached_size > (uint64_t)MAXSIZE_T ||
@@ -905,7 +922,7 @@ NTSTATUS AgxwAcquireBackingPool(
     }
 
     bitmap_bytes =
-        ((SIZE_T)AGXW_BACKING_POOL_V1_PAGE_COUNT + 31u) / 32u *
+        ((SIZE_T)header.page_count + 31u) / 32u *
         sizeof(ULONG);
     bitmap = (PULONG)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, bitmap_bytes,
@@ -1515,6 +1532,7 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
         plan->PageIndex =
             (SIZE_T)(AllocationOffset / NTASI_AGX_BO_UAT_PAGE_SIZE) + index;
         plan->DriverProtection = DriverProtection;
+        plan->ReadOnly = (source[0].read_only != 0u) ? TRUE : FALSE;
         status = AgxwValidateOneAllocationShadowPageLocked(
             Adapter, allocation, plan->PageIndex, source,
             DriverProtection, &plan->Valid, &direct,
@@ -1647,7 +1665,8 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             status = STATUS_DATATYPE_MISALIGNMENT;
             goto fail;
         }
-        if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+             source[0].read_only != 0u) &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(
                 &plan->PreparedRecord->Page) !=
                 NTASI_AGX_BO_BACKING_OK) {
@@ -1824,6 +1843,63 @@ VOID AgxwAllocationLeafTransactionRangeDisposition(
     *MixedNativePages = mixed;
 }
 
+static BOOLEAN AgxwCpuAuthShadowEligible(const AGXW_ALLOCATION *Allocation)
+{
+    return Allocation != NULL && !Allocation->Plan.primary &&
+           !Allocation->DirectScanout && Allocation->Plan.cpu_visible != 0u;
+}
+
+static VOID AgxwCpuAuthShadowAddLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex)
+{
+    if (Adapter == NULL || !AgxwCpuAuthShadowEligible(Allocation))
+        return;
+    if (Allocation->CpuAuthShadowCount == 0u) {
+        Allocation->CpuAuthShadowPrev = NULL;
+        Allocation->CpuAuthShadowNext = Adapter->CpuAuthShadowHead;
+        if (Adapter->CpuAuthShadowHead != NULL)
+            Adapter->CpuAuthShadowHead->CpuAuthShadowPrev = Allocation;
+        Adapter->CpuAuthShadowHead = Allocation;
+        Adapter->CpuAuthShadowAllocCount++;
+        Allocation->CpuAuthShadowMinPage = PageIndex;
+        Allocation->CpuAuthShadowMaxPage = PageIndex;
+    } else {
+        if (PageIndex < Allocation->CpuAuthShadowMinPage)
+            Allocation->CpuAuthShadowMinPage = PageIndex;
+        if (PageIndex > Allocation->CpuAuthShadowMaxPage)
+            Allocation->CpuAuthShadowMaxPage = PageIndex;
+    }
+    Allocation->CpuAuthShadowCount++;
+    Adapter->CpuAuthShadowPageCount++;
+}
+
+static VOID AgxwCpuAuthShadowRemoveLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation)
+{
+    if (Adapter == NULL || !AgxwCpuAuthShadowEligible(Allocation) ||
+        Allocation->CpuAuthShadowCount == 0u)
+        return;
+    Allocation->CpuAuthShadowCount--;
+    if (Adapter->CpuAuthShadowPageCount > 0u)
+        Adapter->CpuAuthShadowPageCount--;
+    if (Allocation->CpuAuthShadowCount == 0u) {
+        if (Allocation->CpuAuthShadowPrev != NULL)
+            Allocation->CpuAuthShadowPrev->CpuAuthShadowNext =
+                Allocation->CpuAuthShadowNext;
+        else if (Adapter->CpuAuthShadowHead == Allocation)
+            Adapter->CpuAuthShadowHead = Allocation->CpuAuthShadowNext;
+        if (Allocation->CpuAuthShadowNext != NULL)
+            Allocation->CpuAuthShadowNext->CpuAuthShadowPrev =
+                Allocation->CpuAuthShadowPrev;
+        Allocation->CpuAuthShadowPrev = NULL;
+        Allocation->CpuAuthShadowNext = NULL;
+        Allocation->CpuAuthShadowMinPage = 0u;
+        Allocation->CpuAuthShadowMaxPage = 0u;
+        if (Adapter->CpuAuthShadowAllocCount > 0u)
+            Adapter->CpuAuthShadowAllocCount--;
+    }
+}
+
 static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
 {
@@ -1842,6 +1918,14 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     }
     *link = Record->Lookup.Next;
     Adapter->AllocationShadowLookupCount--;
+    if (Record->Allocation != NULL &&
+        !Record->Allocation->Plan.primary &&
+        !Record->Allocation->DirectScanout &&
+        Record->Allocation->Plan.cpu_visible != 0u &&
+        Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
+        Adapter->NonPrimaryCpuVisibleShadowCount--;
+    if (Record->Page.cpu_authoritative != 0u)
+        AgxwCpuAuthShadowRemoveLocked(Adapter, Record->Allocation);
     RtlZeroMemory(&Record->Lookup, sizeof(Record->Lookup));
 }
 
@@ -1864,6 +1948,13 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
     entry->Next = Adapter->AllocationShadowLookupBuckets[bucket];
     Adapter->AllocationShadowLookupBuckets[bucket] = entry;
     Adapter->AllocationShadowLookupCount++;
+    if (Record->Allocation != NULL &&
+        !Record->Allocation->Plan.primary &&
+        !Record->Allocation->DirectScanout &&
+        Record->Allocation->Plan.cpu_visible != 0u)
+        Adapter->NonPrimaryCpuVisibleShadowCount++;
+    if (Record->Page.cpu_authoritative != 0u)
+        AgxwCpuAuthShadowAddLocked(Adapter, Record->Allocation, Record->PageIndex);
 }
 
 static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
@@ -1934,8 +2025,16 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
             old_record != NULL ? &old_record->Page : NULL;
 
         if (plan->Action == AGXW_LEAF_TRANSACTION_REPLAY) {
-            page->cpu_authoritative =
-                (plan->DriverProtection & AGXW_VAPROT_USC) != 0u ? 1u : 0u;
+            uint8_t old_auth = page->cpu_authoritative;
+            uint8_t new_auth =
+                ((plan->DriverProtection & AGXW_VAPROT_USC) != 0u ||
+                 plan->ReadOnly) ? 1u : 0u;
+            page->cpu_authoritative = new_auth;
+            if (old_auth == 0u && new_auth != 0u)
+                AgxwCpuAuthShadowAddLocked(
+                    adapter, old_record->Allocation, old_record->PageIndex);
+            else if (old_auth != 0u && new_auth == 0u)
+                AgxwCpuAuthShadowRemoveLocked(adapter, old_record->Allocation);
             continue;
         }
         if (plan->WasBound) {
@@ -1956,10 +2055,19 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
         }
         if (plan->Action == AGXW_LEAF_TRANSACTION_DIRECT) {
             if (plan->WasBound) {
+                BOOLEAN non_primary = !AgxwAllocationOwnsCanonicalBacking(old_record->Allocation);
+                uint32_t shadow_bucket = old_record->Allocation->ShadowBucketVmId;
                 AgxwMemoryFallbackReleaseCommittedLocked(
                     adapter, old_record);
                 (VOID)InterlockedDecrement(
                     &adapter->AllocationShadowBoundPages);
+                if (non_primary) {
+                    (VOID)InterlockedDecrement(
+                        &adapter->AllocationNonPrimaryShadowBoundPages);
+                    (VOID)InterlockedDecrement(
+                        &adapter->AllocationNonPrimaryShadowPagesByVm[
+                            shadow_bucket < AGXW_VM_CONTEXT_COUNT ? shadow_bucket : 0u]);
+                }
             }
             continue;
         }
@@ -2039,6 +2147,21 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
         if (!plan->WasBound) {
             (VOID)InterlockedIncrement(
                 &adapter->AllocationShadowBoundPages);
+            if (!AgxwAllocationOwnsCanonicalBacking(publish_record->Allocation)) {
+                PAGXW_ALLOCATION sa = publish_record->Allocation;
+                if (!sa->ShadowBucketLatched) {
+                    sa->ShadowBucketVmId =
+                        (sa->Plan.shareable == 0u && sa->OwnerVmId > 0u &&
+                         sa->OwnerVmId < AGXW_VM_CONTEXT_COUNT)
+                            ? sa->OwnerVmId
+                            : 0u;
+                    sa->ShadowBucketLatched = TRUE;
+                }
+                (VOID)InterlockedIncrement(
+                    &adapter->AllocationNonPrimaryShadowBoundPages);
+                (VOID)InterlockedIncrement(
+                    &adapter->AllocationNonPrimaryShadowPagesByVm[sa->ShadowBucketVmId]);
+            }
         }
         (VOID)InterlockedExchangeAdd64(
             &adapter->AllocationShadowCopyInBytes,
@@ -2442,6 +2565,56 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_ALLOCATION alloc;
+
+    if (Adapter == NULL || Adapter->CpuAuthShadowPageCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    for (alloc = Adapter->CpuAuthShadowHead; alloc != NULL;
+         alloc = alloc->CpuAuthShadowNext) {
+        SIZE_T limit;
+        SIZE_T idx;
+
+        if (!AgxwAllocationValid(alloc, Adapter) ||
+            alloc->CpuAuthShadowCount == 0u ||
+            alloc->FallbackRecords == NULL ||
+            alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
+            alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
+            continue;
+        limit = alloc->CpuAuthShadowMaxPage + 1u;
+        idx = alloc->CpuAuthShadowMinPage;
+        while (idx < limit) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD r = &alloc->FallbackRecords[idx];
+            SIZE_T run_end;
+            NTSTATUS status;
+
+            if (r->State != 2u || r->Page.bound == 0u ||
+                r->Page.cpu_authoritative == 0u) {
+                idx++;
+                continue;
+            }
+            run_end = idx + 1u;
+            while (run_end < limit) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD rn =
+                    &alloc->FallbackRecords[run_end];
+                if (rn->State != 2u || rn->Page.bound == 0u ||
+                    rn->Page.cpu_authoritative == 0u)
+                    break;
+                run_end++;
+            }
+            status = AgxwSyncAllocationShadowRunForGpuLocked(
+                Adapter, alloc, idx, run_end - idx);
+            if (!NT_SUCCESS(status))
+                return status;
+            idx = run_end;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress)
 {
@@ -2677,6 +2850,7 @@ VOID AgxwDirectFlushRunBeginAccounted(
     Run->CensusPublished = FALSE;
     Run->HostWritesReleased = FALSE;
     Run->WcCertificateDevice = NULL;
+    Run->ReadRangeCertDevice = NULL;
     Run->WcCertificatePublished = FALSE;
     Run->WcCertificatePublishFailed = FALSE;
     Run->Accounting = (UCHAR)Accounting;
@@ -4012,6 +4186,102 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    uint64_t PhysicalAddress,
+    PAGXW_ALLOCATION *AllocationOut)
+{
+    AGXW_ALLOCATION *allocation = NULL;
+    SIZE_T page_index = 0u;
+    uint64_t physical;
+    NTSTATUS status;
+
+    if (AllocationOut != NULL)
+        *AllocationOut = NULL;
+    if (Adapter == NULL || AllocationOut == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, physical, &allocation, &page_index);
+    if (!NT_SUCCESS(status) || allocation == NULL)
+        return STATUS_NOT_FOUND;
+    if (!allocation->DirectScanout)
+        return STATUS_NOT_FOUND;
+    if (InterlockedIncrement(&allocation->SubmissionReferenceCount) <= 0) {
+        (VOID)InterlockedDecrement(&allocation->SubmissionReferenceCount);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    if (InterlockedIncrement(&allocation->PrimaryWriteReferenceCount) <= 0) {
+        (VOID)InterlockedDecrement(&allocation->PrimaryWriteReferenceCount);
+        (VOID)InterlockedDecrement(&allocation->SubmissionReferenceCount);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    *AllocationOut = allocation;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwReleasePrimaryWriteAllocationLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION Allocation,
+    BOOLEAN Succeeded)
+{
+    if (Adapter == NULL || Allocation == NULL ||
+        !AgxwAllocationValid(Allocation, Adapter))
+        return;
+    if (Succeeded)
+        (VOID)InterlockedIncrement(&Allocation->GpuWriteCompletedCount);
+    if (InterlockedDecrement(&Allocation->PrimaryWriteReferenceCount) < 0)
+        (VOID)InterlockedExchange(&Allocation->PrimaryWriteReferenceCount, 0);
+    if (InterlockedDecrement(&Allocation->SubmissionReferenceCount) < 0)
+        (VOID)InterlockedExchange(&Allocation->SubmissionReferenceCount, 0);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwRetainPrimaryReadAllocationByPhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    uint64_t PhysicalAddress,
+    PAGXW_ALLOCATION *AllocationOut)
+{
+    AGXW_ALLOCATION *allocation = NULL;
+    SIZE_T page_index = 0u;
+    uint64_t physical;
+    NTSTATUS status;
+
+    if (AllocationOut != NULL)
+        *AllocationOut = NULL;
+    if (Adapter == NULL || AllocationOut == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, physical, &allocation, &page_index);
+    if (!NT_SUCCESS(status) || allocation == NULL)
+        return STATUS_NOT_FOUND;
+    if (InterlockedIncrement(&allocation->SubmissionReferenceCount) <= 0) {
+        (VOID)InterlockedDecrement(&allocation->SubmissionReferenceCount);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    *AllocationOut = allocation;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwReleasePrimaryReadAllocationLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION Allocation)
+{
+    if (Adapter == NULL || Allocation == NULL ||
+        !AgxwAllocationValid(Allocation, Adapter))
+        return;
+    if (InterlockedDecrement(&Allocation->SubmissionReferenceCount) < 0)
+        (VOID)InterlockedExchange(&Allocation->SubmissionReferenceCount, 0);
+}
+
+_Use_decl_annotations_
 VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
     PAGXW_ADAPTER Adapter,
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
@@ -5217,6 +5487,9 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
      * PBE writes are visible. The display worker uses that ownership as the
      * cross-runtime ordering primitive instead of making Triton CPU-wait on
      * a second device's monitored fence. */
+    if (InterlockedCompareExchange(
+            &allocation->PrimaryWriteReferenceCount, 0, 0) > 0)
+        return TRUE;
     if (Adapter->G17PrimaryWriteContract &&
         (allocation->PrimaryCpuWriteActive ||
          AgxwStandardWriteSetsLive(allocation)))
@@ -5244,7 +5517,8 @@ BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
     if (Adapter == NULL || AllocationHandle == NULL)
         return FALSE;
     allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
-    if (allocation == NULL || !allocation->DirectScanout)
+    if (allocation == NULL || !allocation->DirectScanout ||
+        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13)
         return FALSE;
     /* An adopter reads the donor's pages, so the donor's history is the one
      * that matters. */
@@ -5405,6 +5679,13 @@ static NTSTATUS AgxwOpenAllocationImpl(
         return STATUS_INVALID_PARAMETER;
     }
     allocation->OpenCount++;
+    if (allocation->Plan.shareable == 0u && !allocation->ShadowBucketLatched &&
+        pOpenAllocation->Flags.Create && device->VmId > 0u &&
+        device->VmId < AGXW_VM_CONTEXT_COUNT) {
+        allocation->OwnerVmId = device->VmId;
+    } else if (allocation->OpenCount > 1u && !allocation->ShadowBucketLatched) {
+        allocation->OwnerVmId = 0u;
+    }
     device->OpenAllocationCount++;
     open->Magic = AGXW_OPEN_ALLOCATION_MAGIC;
     open->Adapter = adapter;
@@ -5963,6 +6244,16 @@ static NTSTATUS AgxwCreateAllocationImpl(
                 0u, (ULONGLONG)plan.flags | (plan.allocation_size << 32));
             return STATUS_GRAPHICS_DRIVER_MISMATCH;
         }
+    }
+    if (AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13 &&
+        (plan.shareable != 0u || plan.cached == 0u) && plan.primary == 0u &&
+        plan.direct_scanout == 0u && plan.scanout_donor == 0u &&
+        plan.adopt_content == 0u &&
+        !(plan.shareable != 0u &&
+          private_data->align_log2 == AGXW_PAGE_BITS &&
+          private_data->reserved != 0u)) {
+        if (agxw_allocation_plan_g17_local(&plan) == AGXW_MEMORY_OK)
+            plan.require_direct_aperture = 0u;
     }
     if (adapter->G17PrimaryWriteContract && AgxwG17StandardPrimaryPlanValid(&plan)) {
         uint32_t width, height, format;
@@ -6785,6 +7076,14 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
             if (record->Page.bound != 0u) {
                 (VOID)InterlockedDecrement(
                     &adapter->AllocationShadowBoundPages);
+                if (!AgxwAllocationOwnsCanonicalBacking(allocation)) {
+                    uint32_t sb = allocation->ShadowBucketVmId < AGXW_VM_CONTEXT_COUNT
+                        ? allocation->ShadowBucketVmId : 0u;
+                    (VOID)InterlockedDecrement(
+                        &adapter->AllocationNonPrimaryShadowBoundPages);
+                    (VOID)InterlockedDecrement(
+                        &adapter->AllocationNonPrimaryShadowPagesByVm[sb]);
+                }
             }
             if (record->Page.gpu_dirty != 0u) {
                 (VOID)InterlockedDecrement(
@@ -7133,7 +7432,8 @@ VOID AgxwFillMemoryDiagnostics(
             &Adapter->BackingPoolLeaseFailures, 0, 0);
     if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0 &&
         Adapter->BackingPoolBitmapBuffer != NULL &&
-        Adapter->BackingPoolPageCount == AGXW_BACKING_POOL_V1_PAGE_COUNT &&
+        Adapter->BackingPoolPageCount >= AGXW_BACKING_POOL_V1_PAGE_COUNT &&
+        Adapter->BackingPoolPageCount <= AGXW_BACKING_POOL_V1_MAX_PAGE_COUNT &&
         agxw_backing_pool_zone_stats(
             (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
             Adapter->BackingPoolPageCount,

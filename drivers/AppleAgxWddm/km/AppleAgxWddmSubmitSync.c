@@ -514,6 +514,46 @@ int AgxwSubmitReadPhysical(
             AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress) {
         return -1;
     }
+    /* Invariant S8 (FAILURE-MODES-J813-GPU-POOL.md): Local Segment 2
+     * (BackingPoolPartition) is a non-PFN reserved carveout mapped strictly
+     * write-combined (MmWriteCombined) in EL0 and CDD. Never let MmCopyMemory
+     * fail through to an MmCached alias on ARM64, which would leave clean
+     * cacheable lines in L1/L2 that subsequent EL0 WC writes bypass and
+     * corrupt future DMA command reads on slot reuse. */
+    {
+        PAGXW_ADAPTER adapter =
+            ((PAGXW_SUBMIT_READ_CONTEXT)Context)->Adapter;
+        if (adapter != NULL && AgxwG17LocalPoolReady(adapter) &&
+            adapter->BackingPoolPartition.vidmm_local_size != 0u &&
+            PhysicalAddress >= adapter->BackingPoolPartition.vidmm_local_base &&
+            PhysicalAddress - adapter->BackingPoolPartition.vidmm_local_base <
+                adapter->BackingPoolPartition.vidmm_local_size &&
+            (uint64_t)Size <=
+                adapter->BackingPoolPartition.vidmm_local_size -
+                (PhysicalAddress - adapter->BackingPoolPartition.vidmm_local_base)) {
+            PHYSICAL_ADDRESS mapping_physical;
+            SIZE_T local_offset = (SIZE_T)(PhysicalAddress & page_mask);
+            SIZE_T local_bytes;
+            PVOID io_mapped;
+
+            if (Size > SIZE_MAX - local_offset)
+                return -1;
+            local_bytes = (local_offset + Size + PAGE_SIZE - 1u) & ~(SIZE_T)page_mask;
+            if (local_bytes == 0u || local_bytes > NTASI_AGX_UAT_PAGE_SIZE)
+                return -1;
+            mapping_physical.QuadPart = (LONGLONG)(PhysicalAddress & ~page_mask);
+            io_mapped = MmMapIoSpaceEx(
+                mapping_physical, local_bytes,
+                PAGE_READONLY | PAGE_WRITECOMBINE);
+            if (io_mapped == NULL)
+                return -1;
+            KeMemoryBarrier();
+            RtlCopyMemory(Destination, (const uint8_t *)io_mapped + local_offset, Size);
+            KeMemoryBarrier();
+            MmUnmapIoSpace(io_mapped, local_bytes);
+            return 0;
+        }
+    }
     /* Fast path when the caller has already proven the DMA range coherent in
      * RAM (WC writes released via dsb sy, or WB lines cleaned via
      * KeFlushIoBuffers): MmCopyMemory uses a private per-CPU mapping without
@@ -553,13 +593,14 @@ int AgxwSubmitReadPhysical(
         NormalPagePriority | MdlMappingNoExecute);
     if (mapped_address == NULL)
         return -1;
-    KeFlushIoBuffers(mdl, FALSE, TRUE);
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     KeMemoryBarrier();
     RtlCopyMemory(
         Destination,
         (const uint8_t *)mapped_address + page_offset,
         Size);
     KeMemoryBarrier();
+    KeFlushIoBuffers(mdl, TRUE, TRUE);
     MmUnmapLockedPages(mapped_address, mdl);
     return 0;
 }
@@ -778,6 +819,7 @@ NTSTATUS AgxwSubmitArgumentsValidate(
     {
         const struct agxw_submit_private *p = Submit->pDmaBufferPrivateData;
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+            Adapter->Identity.gpu_generation != 13u &&
             (!Adapter->G17PrimaryWriteContract ||
              !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter))))
             return STATUS_NOT_SUPPORTED;
@@ -1803,8 +1845,48 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
      * across the whole read-set sync, which is what makes the tables stable
      * for its lifetime. */
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    {
+    PAGXW_DEVICE rrc_dev =
+        (FlushRun != NULL &&
+         Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU &&
+         SyncMode == AGXW_SUBMIT_INPUT_SYNC_PUBLISH)
+            ? (PAGXW_DEVICE)FlushRun->ReadRangeCertDevice
+            : NULL;
+    uint64_t wc_run_start = 0u;
+    uint64_t wc_run_pages = 0u;
+    uint64_t aligned_end = (end + page_mask) & ~page_mask;
+
     for (current = first; current < end;) {
         struct agxw_submit_va_resolution resolution;
+        if (rrc_dev != NULL && run_pages == 0u && wc_run_pages == 0u &&
+            aligned_end > current) {
+            uint64_t skip_bytes = 0u;
+            uint64_t skip_pages = 0u;
+            NTSTATUS skip_status =
+                AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+                    rrc_dev, current, aligned_end - current, FlushRun,
+                    &skip_bytes, &skip_pages);
+            if (NT_SUCCESS(skip_status) && skip_bytes != 0u) {
+                if (Perf != NULL) {
+                    Perf->pages += skip_pages;
+                    Perf->direct_pages += skip_pages;
+                    Perf->write_combined_pages += skip_pages;
+                }
+                if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->ReadRangeCertificateHits);
+                    (VOID)InterlockedExchangeAdd64(
+                        &Adapter->ReadRangeCertificateHitPages,
+                        (LONG64)skip_pages);
+                }
+                if (current > UINT64_MAX - skip_bytes)
+                    return STATUS_INTEGER_OVERFLOW;
+                current += skip_bytes;
+                continue;
+            }
+            if (skip_status != STATUS_NOT_FOUND)
+                rrc_dev = NULL;
+        }
         struct agxw_submit_resolution_token token;
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
@@ -1818,6 +1900,15 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             return status;
 
         if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped) {
+            if (rrc_dev != NULL && wc_run_pages >= 4u) {
+                struct agxw_submit_read_range sub = {
+                    wc_run_start, wc_run_pages * NTASI_AGX_UAT_PAGE_SIZE
+                };
+                BOOLEAN ins = FALSE;
+                (VOID)AgxwUserUatReadRangeCertificatePublishRangeLocked(
+                    rrc_dev, &sub, wc_run_pages, &ins);
+            }
+            wc_run_pages = 0u;
             if (UnmappedPages != NULL && *UnmappedPages != UINT64_MAX)
                 (*UnmappedPages)++;
             if (Perf != NULL) {
@@ -1911,6 +2002,36 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                 Adapter, physical, Adapter->SubmitActiveResolutionCache,
                 &resolution, &token, &owner, &owner_page);
             if (NT_SUCCESS(status)) {
+                if (rrc_dev != NULL &&
+                    Adapter->Identity.gpu_generation == 13u &&
+                    AgxwAllocationOwnsCanonicalBacking(owner)) {
+                    if (run_pages != 0u) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, run_owner, run_first, run_pages);
+                        run_owner = NULL;
+                        run_pages = 0u;
+                        if (!NT_SUCCESS(status))
+                            return status;
+                    }
+                    if (wc_run_pages == 0u)
+                        wc_run_start = current;
+                    wc_run_pages++;
+                    if (Perf != NULL)
+                        Perf->shadow_pages++;
+                    if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                        return STATUS_INTEGER_OVERFLOW;
+                    current += NTASI_AGX_UAT_PAGE_SIZE;
+                    continue;
+                }
+                if (rrc_dev != NULL && wc_run_pages >= 4u) {
+                    struct agxw_submit_read_range sub = {
+                        wc_run_start, wc_run_pages * NTASI_AGX_UAT_PAGE_SIZE
+                    };
+                    BOOLEAN ins = FALSE;
+                    (VOID)AgxwUserUatReadRangeCertificatePublishRangeLocked(
+                        rrc_dev, &sub, wc_run_pages, &ins);
+                }
+                wc_run_pages = 0u;
                 if (run_owner == owner &&
                     run_pages != 0u &&
                     owner_page == run_first + run_pages) {
@@ -1995,6 +2116,11 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                              : STATUS_INVALID_DEVICE_STATE;
             } else if (cache_class ==
                        AGXW_DIRECT_CACHE_WRITECOMBINED) {
+                if (rrc_dev != NULL) {
+                    if (wc_run_pages == 0u)
+                        wc_run_start = current;
+                    wc_run_pages++;
+                }
                 status = AgxwDirectFlushRunAddWriteCombined(
                     Adapter, FlushRun, physical & ~page_mask);
                 if (NT_SUCCESS(status) &&
@@ -2021,11 +2147,34 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             } else {
                 if (InterlockedCompareExchange(
                         &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
-                    /* Experiment only, off by default. The page is still
-                     * walked, classified and counted; only the clean is
-                     * skipped, and only for the whole-device advisory set. */
+                    if (rrc_dev != NULL &&
+                        Adapter->Identity.gpu_generation == 13u) {
+                        if (wc_run_pages == 0u)
+                            wc_run_start = current;
+                        wc_run_pages++;
+                    } else {
+                        if (rrc_dev != NULL && wc_run_pages >= 4u) {
+                            struct agxw_submit_read_range sub = {
+                                wc_run_start,
+                                wc_run_pages * NTASI_AGX_UAT_PAGE_SIZE
+                            };
+                            BOOLEAN ins = FALSE;
+                            (VOID)AgxwUserUatReadRangeCertificatePublishRangeLocked(
+                                rrc_dev, &sub, wc_run_pages, &ins);
+                        }
+                        wc_run_pages = 0u;
+                    }
                     status = STATUS_SUCCESS;
                 } else {
+                    if (rrc_dev != NULL && wc_run_pages >= 4u) {
+                        struct agxw_submit_read_range sub = {
+                            wc_run_start, wc_run_pages * NTASI_AGX_UAT_PAGE_SIZE
+                        };
+                        BOOLEAN ins = FALSE;
+                        (VOID)AgxwUserUatReadRangeCertificatePublishRangeLocked(
+                            rrc_dev, &sub, wc_run_pages, &ins);
+                    }
+                    wc_run_pages = 0u;
                     status = AgxwDirectFlushRunAdd(
                         Adapter, FlushRun, physical & ~page_mask);
                 }
@@ -2038,6 +2187,15 @@ NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
             return STATUS_INTEGER_OVERFLOW;
         current += NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    if (rrc_dev != NULL && wc_run_pages >= 4u) {
+        struct agxw_submit_read_range sub = {
+            wc_run_start, wc_run_pages * NTASI_AGX_UAT_PAGE_SIZE
+        };
+        BOOLEAN ins = FALSE;
+        (VOID)AgxwUserUatReadRangeCertificatePublishRangeLocked(
+            rrc_dev, &sub, wc_run_pages, &ins);
+    }
     }
     /* Flush the run the range ended on. Error paths above return without
      * flushing on purpose: they fail the whole submit, so pages they did not
@@ -3694,6 +3852,59 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwSubmitRetainPrimaryWritesV6Locked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_DEVICE Device,
+    const struct agxw_dma_copy_source *Source,
+    const struct agxw_submit_private *Private,
+    PAGXW_SUBMIT_BACKING Backing,
+    struct ntasi_agx_uat_walk_cache *WalkCache)
+{
+    const struct agxw_submit_read_range *ranges;
+    uint32_t count = 0u;
+    uint32_t index;
+
+    if (Adapter == NULL || Device == NULL || Source == NULL ||
+        Private == NULL || Backing == NULL || WalkCache == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
+        return STATUS_SUCCESS;
+    ranges = agxw_submit_private_primary_writes(Private, &count);
+    if (count == 0u || ranges == NULL)
+        return STATUS_SUCCESS;
+    for (index = 0u; index < count; index++) {
+        uint64_t endpoints[2];
+        uint32_t ep_count = 1u;
+        uint32_t ep;
+        endpoints[0] = ranges[index].gpu_va &
+            ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+        endpoints[1] = (ranges[index].gpu_va + ranges[index].length - 1u) &
+            ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+        if (endpoints[1] != endpoints[0])
+            ep_count = 2u;
+        for (ep = 0u; ep < ep_count; ep++) {
+            struct agxw_submit_va_resolution resolution;
+            struct agxw_submit_resolution_token token;
+            uint64_t physical = 0u;
+            uint64_t leaf = 0u;
+            int walk_status = NTASI_AGX_UAT_OK;
+            NTSTATUS status = AgxwSubmitResolvePageLocked(
+                Adapter, Source, WalkCache, endpoints[ep],
+                &resolution, &token, &walk_status, &physical, &leaf);
+            if (!NT_SUCCESS(status))
+                return status;
+            if (walk_status != NTASI_AGX_UAT_OK)
+                continue;
+            status = AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+                Adapter, Backing, physical);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ PAGXW_DEVICE Device,
@@ -3902,7 +4113,8 @@ NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
-        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5)
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
         return STATUS_SUCCESS;
     if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
         read_range_count = agxw_submit_private_clean_range_count(Private);
@@ -3959,8 +4171,11 @@ NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     if (Source->vm_id != 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT)
         device = Adapter->UserDevices[Source->vm_id];
     certificate_enabled =
-        Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
-        agxw_submit_private_host_writes_released(Private) &&
+        ((Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+          agxw_submit_private_host_writes_released(Private)) ||
+         (Adapter->Identity.gpu_generation == 13u &&
+          (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
+           Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6))) &&
         read_range_count != 0u && device != NULL &&
         device->Magic == AGXW_DEVICE_MAGIC && device->Adapter == Adapter &&
         device->VmId == Source->vm_id && device->KmdProcess != NULL &&
@@ -4166,11 +4381,14 @@ NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
             }
         }
         if (!publication_hit) {
+            flush_run->ReadRangeCertDevice =
+                range_certificate_ready ? device : NULL;
             NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
                 Adapter, Source, ranges[index].gpu_va,
                 ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
                 &unmapped_pages, &perf, flush_run);
 
+            flush_run->ReadRangeCertDevice = NULL;
             flush_run->WcCertificateDevice = NULL;
             if (!NT_SUCCESS(status)) {
                 result = status;
@@ -4503,7 +4721,8 @@ NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
-        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5)
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
         return STATUS_SUCCESS;
     if (ResolutionCache != NULL &&
         !AgxwUserUatSubmitEpochCurrentLocked(
@@ -4518,6 +4737,33 @@ NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    if (Adapter->Identity.gpu_generation == 13u &&
+        Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        InterlockedCompareExchange(&Adapter->TunableDirectFlushPolicy, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[0], 0, 0) == 0 &&
+        Source->vm_id > 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT &&
+        InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[Source->vm_id], 0, 0) == 0) {
+        for (index = 0u; index < read_range_count; index++) {
+            struct agxw_submit_va_resolution res;
+            struct agxw_submit_resolution_token tok;
+            uint64_t phys = 0u;
+            uint64_t leaf = 0u;
+            int wstat = NTASI_AGX_UAT_OK;
+            uint64_t va = ranges[index].gpu_va &
+                ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+            NTSTATUS st = AgxwSubmitResolvePageLocked(
+                Adapter, Source, WalkCache, va, &res, &tok, &wstat, &phys, &leaf);
+            if (!NT_SUCCESS(st))
+                return st;
+            if (wstat != NTASI_AGX_UAT_OK)
+                continue;
+            st = AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
+                Adapter, Backing, phys);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+        return STATUS_SUCCESS;
+    }
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     if (measure)
         (VOID)InterlockedIncrement64(

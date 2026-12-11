@@ -913,7 +913,8 @@ static BOOLEAN AgxwSubmitIsOrderedPacket(
         Submit->pDmaBufferPrivateData;
     return private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
            private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4 ||
-           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V5;
+           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V6;
 }
 
 static NTSTATUS AgxwSubmitFenceDependencyResolveContext(
@@ -1741,6 +1742,17 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (Adapter->Identity.gpu_generation == 13u &&
+        Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        InterlockedCompareExchange(&Adapter->TunableDirectFlushPolicy, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[0], 0, 0) == 0 &&
+        Source->vm_id > 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT &&
+        InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[Source->vm_id], 0, 0) == 0) {
+        KeMemoryBarrier();
+        AgxwSubmitDiagCapturePlanLocked(Adapter, Source, View, Plan);
+        return STATUS_SUCCESS;
+    }
+
     *FailureStage = 1000;
     status = AgxwBeginAllocationShadowCopyEpochLocked(
         Adapter, &shadow_epoch);
@@ -1795,6 +1807,13 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         status = flush_status;
     }
     if (NT_SUCCESS(status)) {
+        AGXW_DIRECT_FLUSH_RUN exec_flush_run;
+        NTSTATUS exec_flush_status;
+
+        AgxwDirectFlushRunBegin(Adapter, &exec_flush_run, FALSE);
+        exec_flush_run.HostWritesReleased = flush_run.HostWritesReleased;
+        Adapter->SubmitDirectFlushRun = &exec_flush_run;
+
         *FailureStage = 1003;
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncComputeExecutablesLocked(
@@ -1803,16 +1822,22 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES,
             source_start);
-    }
-    if (NT_SUCCESS(status)) {
-        *FailureStage = 1004;
-        source_start = AgxwPerfCounterStart(Adapter);
-        status = AgxwSubmitSyncRenderMetaExecutablesLocked(
-            Adapter, Source, View, Plan, derived_sync_mode,
-            &clean_set_proof, FailureStage, FailureVa);
-        AgxwFinalSyncPerfStop(
-            Adapter, AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES,
-            source_start);
+        if (NT_SUCCESS(status)) {
+            *FailureStage = 1004;
+            source_start = AgxwPerfCounterStart(Adapter);
+            status = AgxwSubmitSyncRenderMetaExecutablesLocked(
+                Adapter, Source, View, Plan, derived_sync_mode,
+                &clean_set_proof, FailureStage, FailureVa);
+            AgxwFinalSyncPerfStop(
+                Adapter, AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES,
+                source_start);
+        }
+        exec_flush_status = AgxwDirectFlushRunFinish(Adapter, &exec_flush_run);
+        Adapter->SubmitDirectFlushRun = NULL;
+        if (NT_SUCCESS(status) && !NT_SUCCESS(exec_flush_status)) {
+            *FailureStage = 1007;
+            status = exec_flush_status;
+        }
     }
 
     epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
@@ -2258,12 +2283,14 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
               AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u ||
              (submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
               submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
-              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5) ||
+              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) ||
              (submit_private->flags &
               AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
              (submit_private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
               (submit_private->flags &
                AGXW_SUBMIT_CLEAN_SET_COMPLETE) == 0u)) &&
+            adapter->Identity.gpu_generation != 13u &&
             InterlockedCompareExchange(
                 &adapter->AllocationFallbackInUse, 0, 0) != 0) {
             if (AgxwDiagnosticsCountersEnabled(adapter)) {
@@ -2282,6 +2309,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
     has_render = AgxwSubmitPlanContainsRender(&preflight->plan);
+    memory_options.gpu_generation = adapter->Identity.gpu_generation;
     memory_options.measured_clusters = AGXW_T6020_CLUSTER_COUNT;
     /* Both clustered and non-clustered diagnostic builds consumed the full
      * fragment ring without a terminal.  Restore the ordinary measured T6020
@@ -2476,6 +2504,11 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         &resolution_epoch.WalkCache, &resolution_epoch.Cache);
     if (!NT_SUCCESS(status))
         goto unlock;
+    status = AgxwSubmitRetainPrimaryWritesV6Locked(
+        adapter, device, &source, submit_private, backing,
+        &resolution_epoch.WalkCache);
+    if (!NT_SUCCESS(status))
+        goto unlock;
     AgxwSubmitCountAttachmentWriteSet(adapter, &preflight->plan);
     if (!AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
         /* The expected 64-KiB/direct-coalesce path does not touch the
@@ -2578,6 +2611,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                         adapter, device, &source, &preflight->plan, backing,
                         &resolution_epoch.WalkCache,
                         &resolution_epoch.Cache);
+                if (NT_SUCCESS(status))
+                    status = AgxwSubmitRetainPrimaryWritesV6Locked(
+                        adapter, device, &source, submit_private, backing,
+                        &resolution_epoch.WalkCache);
             }
         }
         if (!NT_SUCCESS(status)) {
@@ -3365,6 +3402,12 @@ NTSTATUS AgxwSubmitCommandVirtual(
 
     status = AgxwSubmitCommandVirtualAdmitted(
         adapter, submit, admission_epoch);
+    if (status == STATUS_INVALID_PARAMETER &&
+        adapter->Identity.gpu_generation == 13u &&
+        !submit->Flags.Paging && !submit->Flags.ContextSwitch &&
+        AgxwCompletionEnqueueImmediateFence(
+            adapter, submit->SubmissionFenceId, FALSE))
+        status = STATUS_SUCCESS;
     AgxwSubmitPreemptAdmissionRelease(adapter);
     AgxwSubmitDrainGateRelease(adapter);
     return AgxwSubmitVirtualAnswer(

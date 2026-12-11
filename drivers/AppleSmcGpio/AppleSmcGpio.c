@@ -116,14 +116,6 @@ NTSYSAPI NTSTATUS NTAPI NtShutdownSystem(_In_ APPLE_SMC_SHUTDOWN_ACTION Action);
 #define APPLE_SMC_FAN_MODE_MANUAL 1u
 #define APPLE_SMC_FAN_MODE_SYSTEM 3u
 
-#define APPLE_SMC_THERMAL_START_DECIC     650   /* 65.0 C: start active fan ramp (20%) */
-#define APPLE_SMC_THERMAL_FULL_DECIC      920   /* 92.0 C: 100% fan speed */
-#define APPLE_SMC_THERMAL_OVERRIDE_DECIC  950   /* 95.0 C: override user manual cap */
-#define APPLE_SMC_THERMAL_RELEASE_DECIC   580   /* 58.0 C: release to SMC auto after hold */
-#define APPLE_SMC_THERMAL_SHUTDOWN_DECIC 1100   /* 110.0 C x3: emergency overheat shutdown */
-#define APPLE_SMC_THERMAL_HOLD_100NS     (15ULL * 10000000ULL)
-#define APPLE_SMC_FAN_DEADBAND_RPM        200u
-
 static VOID AppleSmcGpioStartThermalWatchdog(PAPPLE_SMCGPIO_CONTEXT Context);
 static VOID AppleSmcGpioStopThermalWatchdog(PAPPLE_SMCGPIO_CONTEXT Context);
 static VOID AppleSmcGpioFansReleaseAllLocked(PAPPLE_SMCGPIO_CONTEXT Context);
@@ -1413,6 +1405,11 @@ AppleSmcGpioFanEnterManualLocked(
          * to exit SYSTEM mode (3) and become ready to accept MANUAL (1). */
         delay.QuadPart = -1000000LL; /* 100 ms */
         for (attempt = 0u; attempt < 100u; attempt++) {
+            if (Context->ThermalThreadStarted &&
+                KeReadStateEvent(&Context->ThermalStopEvent) != 0) {
+                status = STATUS_CANCELLED;
+                break;
+            }
             status = AppleSmcHwRead(&Context->Hw, MdKey, 1u, &mode);
             if (!NT_SUCCESS(status))
                 break;
@@ -1483,7 +1480,7 @@ AppleSmcGpioFanSetTargetBitsLocked(
     LONG appliedRpm = 0;
     NTSTATUS status;
 
-    if ((TargetRpmBits & 0x80000000u) != 0u)
+    if (!ntasi_smc_fan_target_bits_valid(TargetRpmBits))
         return STATUS_INVALID_PARAMETER;
 
     status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
@@ -1561,6 +1558,8 @@ AppleSmcGpioFansReleaseAllLocked(
     Context->FanUserManualMask = 0u;
     Context->FanKernelManualMask = 0u;
     Context->ThermalCurveActive = FALSE;
+    Context->FanCurvePermille = 0u;
+    ntasi_smc_fan_curve_init(&Context->FanCurve);
     AppleSmcGpioMaybeRelockFtstLocked(Context);
 }
 
@@ -1596,6 +1595,7 @@ AppleSmcGpioPublishThermalRegistryLocked(
     } while (0)
 
     WRITE_REG_DWORD(L"ThermalHotspotDeciC", Context->ThermalHotspotDeciC);
+    WRITE_REG_DWORD(L"ThermalSmoothedDeciC", Context->ThermalSmoothedDeciC);
     WRITE_REG_DWORD(L"ThermalPressure", Context->ThermalPressure);
     WRITE_REG_DWORD(L"FanCount", Context->FanCount);
     WRITE_REG_DWORD(L"Fan0Rpm", Context->FanLastActualRpm[0]);
@@ -1603,8 +1603,9 @@ AppleSmcGpioPublishThermalRegistryLocked(
     WRITE_REG_DWORD(L"Fan0TargetRpm", Context->FanLastTargetRpm[0]);
     WRITE_REG_DWORD(L"Fan1TargetRpm", Context->FanLastTargetRpm[1]);
     WRITE_REG_DWORD(L"FanCurveActive", Context->ThermalCurveActive ? 1u : 0u);
+    WRITE_REG_DWORD(L"FanCurvePermille", Context->FanCurvePermille);
     WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
-    WRITE_REG_DWORD(L"OverheatThresholdDeciC", APPLE_SMC_THERMAL_SHUTDOWN_DECIC);
+    WRITE_REG_DWORD(L"OverheatThresholdDeciC", NTASI_SMC_FAN_SHUTDOWN_DECIC);
     WRITE_REG_DWORD(L"OverheatTrips", Context->ThermalOverheatTrips);
 #undef WRITE_REG_DWORD
     WdfRegistryClose(key);
@@ -1635,16 +1636,31 @@ AppleSmcGpioThermalPollOnce(
     BOOLEAN *EmergencyShutdownOut
     )
 {
-    static const char *const kSensorKeys[] = {
-        "TVD0", "Tp3P", "Tp06", "Tp0c",
-        "Tf06", "Tf16", "Tf26", "Tf36", "Tf46",
-        "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33"
+    /*
+     * Live SoC/CPU/GPU thermal sensors across Apple Silicon generations.
+     * Deliberately excludes boot-latched peak-hold keys (Tf06..Tf46 on M3 Max
+     * T6031 never decay after a peak) and single-core transient spike keys
+     * (Tp3P/Tp0c/TCMz), which are checked separately only for the 110 C
+     * emergency shutdown guard.
+     */
+    static const char *const kCurveSensorKeys[] = {
+        "TVD0", "TCMb",
+        "Tp0b", "Tp2A", "Tp05", "Tp00", "Tp01",
+        "Te05",
+        "Tf04", "Tf14", "Tf24", "Tf34", "Tf44",
+        "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33", "Tg0f"
+    };
+    static const char *const kEmergencyPeakKeys[] = {
+        "Tp3P", "TCMz"
     };
     LONG hotspot = 0;
+    LONG peakDeciC = 0;
     BOOLEAN gotTemp = FALSE;
     BOOLEAN stateChanged = FALSE;
     UCHAR fanCount = 0;
     UCHAR pressureBytes[4];
+    ULONGLONG now;
+    UINT32 dtMs = 2000u;
     ULONG i;
 
     *HotOut = FALSE;
@@ -1656,20 +1672,41 @@ AppleSmcGpioThermalPollOnce(
         return;
     }
 
+    now = KeQueryInterruptTime();
+    if (Context->LastThermalPoll100ns != 0u && now > Context->LastThermalPoll100ns) {
+        ULONGLONG elapsedMs = (now - Context->LastThermalPoll100ns) / 10000ULL;
+        if (elapsedMs < 500ULL)
+            dtMs = 500u;
+        else if (elapsedMs > 10000ULL)
+            dtMs = 10000u;
+        else
+            dtMs = (UINT32)elapsedMs;
+    }
+    Context->LastThermalPoll100ns = now;
+
     if (Context->FanCount == 0u &&
         NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount))) {
         Context->FanCount = fanCount > 4u ? 4u : fanCount;
         stateChanged = TRUE;
     }
 
-    for (i = 0u; i < RTL_NUMBER_OF(kSensorKeys); i++) {
+    for (i = 0u; i < RTL_NUMBER_OF(kCurveSensorKeys); i++) {
         LONG dc = 0;
-        if (AppleSmcGpioReadFloatKeyLocked(Context, kSensorKeys[i], 10u, &dc) &&
+        if (AppleSmcGpioReadFloatKeyLocked(Context, kCurveSensorKeys[i], 10u, &dc) &&
             dc >= 150 && dc <= 1450) {
             if (!gotTemp || dc > hotspot) {
                 hotspot = dc;
                 gotTemp = TRUE;
             }
+        }
+    }
+
+    peakDeciC = hotspot;
+    for (i = 0u; i < RTL_NUMBER_OF(kEmergencyPeakKeys); i++) {
+        LONG dc = 0;
+        if (AppleSmcGpioReadFloatKeyLocked(Context, kEmergencyPeakKeys[i], 10u, &dc) &&
+            dc >= 150 && dc <= 1450 && dc > peakDeciC) {
+            peakDeciC = dc;
         }
     }
 
@@ -1688,16 +1725,15 @@ AppleSmcGpioThermalPollOnce(
     }
 
     if (gotTemp) {
-        ULONGLONG now = KeQueryInterruptTime();
-        Context->ThermalHotspotDeciC = hotspot;
-        if (hotspot >= 800)
-            *HotOut = TRUE;
+        struct ntasi_smc_fan_curve_output curveOut;
 
-        if (hotspot >= APPLE_SMC_THERMAL_SHUTDOWN_DECIC) {
+        Context->ThermalHotspotDeciC = hotspot;
+
+        if (peakDeciC >= NTASI_SMC_FAN_SHUTDOWN_DECIC) {
             Context->ThermalCriticalStreak++;
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                         "CRITICAL overheat reading %ld.%ld C (streak %u/3)\n",
-                        hotspot / 10, hotspot % 10, Context->ThermalCriticalStreak);
+                        peakDeciC / 10, peakDeciC % 10, Context->ThermalCriticalStreak);
             if (Context->ThermalCriticalStreak >= 3u) {
                 Context->ThermalOverheatTrips++;
                 *EmergencyShutdownOut = TRUE;
@@ -1707,49 +1743,69 @@ AppleSmcGpioThermalPollOnce(
             Context->ThermalCriticalStreak = 0u;
         }
 
+        ntasi_smc_fan_curve_update(&Context->FanCurve, (int32_t)hotspot, dtMs, &curveOut);
+        Context->ThermalSmoothedDeciC = (LONG)curveOut.smoothed_decic;
+        Context->FanCurvePermille = curveOut.permille;
+
+        if (hotspot >= 850 || curveOut.smoothed_decic >= 820 || curveOut.emergency)
+            *HotOut = TRUE;
+
         if (Context->FanCount > 0u) {
-            UINT32 permille = 0u;
-            BOOLEAN overrideUser = (hotspot >= APPLE_SMC_THERMAL_OVERRIDE_DECIC);
-
-            if (hotspot >= APPLE_SMC_THERMAL_FULL_DECIC) {
-                permille = 1000u;
-                Context->ThermalCoolSince100ns = 0u;
-            } else if (hotspot >= APPLE_SMC_THERMAL_START_DECIC) {
-                permille = 200u + (UINT32)(((hotspot - APPLE_SMC_THERMAL_START_DECIC) * 800) /
-                                           (APPLE_SMC_THERMAL_FULL_DECIC - APPLE_SMC_THERMAL_START_DECIC));
-                Context->ThermalCoolSince100ns = 0u;
-            } else if (Context->ThermalCurveActive && hotspot > APPLE_SMC_THERMAL_RELEASE_DECIC) {
-                permille = 200u;
-                Context->ThermalCoolSince100ns = 0u;
-            } else if (Context->ThermalCurveActive) {
-                if (Context->ThermalCoolSince100ns == 0u)
-                    Context->ThermalCoolSince100ns = now;
-                if (now - Context->ThermalCoolSince100ns < APPLE_SMC_THERMAL_HOLD_100NS)
-                    permille = 200u;
-            }
-
-            if (permille > 0u) {
+            if (curveOut.active) {
                 for (i = 0u; i < Context->FanCount && i < 4u; i++) {
-                    char mnName[5] = { 'F', (char)('0' + i), 'M', 'n', '\0' };
-                    char mxName[5] = { 'F', (char)('0' + i), 'M', 'x', '\0' };
-                    LONG mnRpm = 0, mxRpm = 0;
-                    UINT32 wantRpm, prevRpm, diff;
+                    UINT32 mnRpm = Context->FanMinRpm[i];
+                    UINT32 mxRpm = Context->FanMaxRpm[i];
+                    UINT32 targetRpm, anchorRpm, slewedRpm, prevRpm, diff;
+                    BOOLEAN inKernelManual;
 
-                    if (!overrideUser && (Context->FanUserManualMask & (1u << i)) != 0u)
+                    if (!curveOut.override_user && (Context->FanUserManualMask & (1u << i)) != 0u)
                         continue;
-                    if (!AppleSmcGpioReadFloatKeyLocked(Context, mnName, 1u, &mnRpm) ||
-                        !AppleSmcGpioReadFloatKeyLocked(Context, mxName, 1u, &mxRpm) ||
-                        mnRpm <= 0 || mxRpm < mnRpm)
-                        continue;
-                    wantRpm = (UINT32)mnRpm +
-                              (UINT32)(((ULONGLONG)(mxRpm - mnRpm) * permille) / 1000ULL);
+
+                    if (mxRpm == 0u) {
+                        char mnName[5] = { 'F', (char)('0' + i), 'M', 'n', '\0' };
+                        char mxName[5] = { 'F', (char)('0' + i), 'M', 'x', '\0' };
+                        LONG mn = 0, mx = 0;
+
+                        if (!AppleSmcGpioReadFloatKeyLocked(Context, mnName, 1u, &mn) ||
+                            !AppleSmcGpioReadFloatKeyLocked(Context, mxName, 1u, &mx) ||
+                            mn < 0 || mx <= 0 || mx < mn)
+                            continue;
+                        mnRpm = (UINT32)mn;
+                        mxRpm = (UINT32)mx;
+                        Context->FanMinRpm[i] = mnRpm;
+                        Context->FanMaxRpm[i] = mxRpm;
+                    }
+
+                    targetRpm = mnRpm +
+                                (UINT32)(((ULONGLONG)(mxRpm - mnRpm) *
+                                              (ULONGLONG)curveOut.permille +
+                                          500ULL) /
+                                         1000ULL);
+                    inKernelManual = ((Context->FanKernelManualMask & (1u << i)) != 0u);
                     prevRpm = Context->FanLastTargetRpm[i];
-                    diff = wantRpm > prevRpm ? (wantRpm - prevRpm) : (prevRpm - wantRpm);
-                    if ((Context->FanKernelManualMask & (1u << i)) == 0u ||
-                        diff >= APPLE_SMC_FAN_DEADBAND_RPM || permille == 1000u) {
-                        UINT32 targetBits = AppleSmcGpioUintToFloatBits(wantRpm);
+                    if (inKernelManual && prevRpm > 0u) {
+                        anchorRpm = prevRpm;
+                    } else {
+                        anchorRpm = Context->FanLastActualRpm[i];
+                        if (anchorRpm < mnRpm)
+                            anchorRpm = mnRpm;
+                        if (anchorRpm > mxRpm)
+                            anchorRpm = mxRpm;
+                    }
+
+                    slewedRpm = ntasi_smc_fan_slew_rpm(
+                        anchorRpm, targetRpm, mnRpm, mxRpm, dtMs, curveOut.emergency);
+                    diff = slewedRpm > prevRpm ? (slewedRpm - prevRpm) : (prevRpm - slewedRpm);
+
+                    if (!inKernelManual ||
+                        diff >= NTASI_SMC_FAN_DEADBAND_RPM ||
+                        (slewedRpm != prevRpm &&
+                         (slewedRpm == mnRpm || slewedRpm == mxRpm))) {
+                        UINT32 targetBits = AppleSmcGpioUintToFloatBits(slewedRpm);
                         if (NT_SUCCESS(AppleSmcGpioFanSetTargetBitsLocked(
                                 Context, i, targetBits, FALSE, NULL))) {
+                            if (curveOut.override_user)
+                                Context->FanUserManualMask &= ~(1u << i);
                             Context->ThermalCurveActive = TRUE;
                             stateChanged = TRUE;
                         }
@@ -1763,7 +1819,6 @@ AppleSmcGpioThermalPollOnce(
                     }
                 }
                 Context->ThermalCurveActive = FALSE;
-                Context->ThermalCoolSince100ns = 0u;
                 stateChanged = TRUE;
             }
         }

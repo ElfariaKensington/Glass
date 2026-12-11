@@ -9,16 +9,24 @@
 #include "AppleUsb4Ioctl.h"
 #include "AppleUsb4RouterCore.h"
 #include "AppleUsb4TunnelCore.h"
+#include "AppleUsb4PcieCore.h"
 
 #define APPLE_USB4_TAG '4BsU'
 
-/* Apple DART page size & NHI control ring sizes */
+/* Apple DART page size & NHI control/data ring sizes */
 #define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
 #define USB4_DMA_IOVA_BASE       0x10000004000ULL /* Inside dart-acio vm-base 0x100_0000_0000 */
 #define USB4_TX_RING_ENTRIES     16u
 #define USB4_RX_RING_ENTRIES     17u
 #define USB4_FRAME_STRIDE        256u
-#define USB4_DMA_POOL_PAGES      4u       /* 64 KiB DMA pool for rings + TX/RX frame buffers */
+#define USB4_DATA_RING_ENTRIES   256u
+#define USB4_DATA_FRAME_SIZE     4096u
+#define USB4_DATA_MAX_PAYLOAD    (USB4_DATA_FRAME_SIZE - 12u) /* 4084 bytes */
+#define USB4_DATA_RING_OFF       0x10000u /* Ring 1 TX/RX descriptors (16 KiB) */
+#define USB4_DATA_TX_BUFS_OFF    0x14000u /* Ring 1 TX 256 * 4096 = 1 MiB */
+#define USB4_DATA_RX_BUFS_OFF    0x114000u /* Ring 1 RX 256 * 4096 = 1 MiB */
+#define USB4_DMA_POOL_PAGES      134u     /* 2144 KiB DMA pool (fits in single 32 MiB L3 table) */
+#define USB4_TBIP_MAX_ETH_FRAME  65536u
 
 #pragma pack(push, 1)
 typedef struct _USB4_NHI_DESC {
@@ -43,8 +51,25 @@ typedef struct _APPLE_USB4_DART_TABLES {
     BOOLEAN          FourLevel;
 } APPLE_USB4_DART_TABLES;
 
+#define APPLE_USB4_DART_MAX_SLABS   128u
+#define APPLE_USB4_DART_SLAB_TABLES 64u   /* 64 * 16 KiB = 1 MiB per contiguous slab */
+
+typedef struct _APPLE_USB4_DART_SLAB {
+    void     *RawAlloc;
+    uint8_t  *AlignedVa;
+    uint64_t  AlignedPa;
+    uint32_t  TotalTables;
+    uint32_t  UsedTables;
+} APPLE_USB4_DART_SLAB;
+
+typedef struct _APPLE_USB4_DART_SLAB_POOL {
+    APPLE_USB4_DART_SLAB Slabs[APPLE_USB4_DART_MAX_SLABS];
+    uint32_t             SlabCount;
+} APPLE_USB4_DART_SLAB_POOL;
+
 typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         Present;
+    BOOLEAN         ProxyUsb4Only; /* Aura owns USB2/DWC3; skip USB3 tunnel & PIPEHANDLER */
     uint32_t        PortIndex;
 
     /* Per-guest-port MMIO windows from ACPI\AURA8159 (14/port) or ACPI\AURA6039 (16/port) */
@@ -66,7 +91,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     volatile uint8_t *DartApciec;      ULONG DartApciecLen;
     volatile uint8_t *ApciecEcam;      ULONG ApciecEcamLen;
 
-    /* DART & NHI ring 0 DMA */
+    /* DART & NHI ring 0 + ring 1 DMA */
     APPLE_USB4_DART_TABLES Dart;
     BOOLEAN         DartIsV24;
     USB4_NHI_DESC  *TxRing;
@@ -80,6 +105,31 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        TxProd;
     uint32_t        RxCons;
     uint32_t        RxProd;
+
+    /* NHI Data Ring 1 (ThunderboltIP / USB4NET) */
+    USB4_NHI_DESC  *DataTxRing;
+    uint64_t        DataTxRingIova;
+    USB4_NHI_DESC  *DataRxRing;
+    uint64_t        DataRxRingIova;
+    uint8_t        *DataTxBufs;
+    uint64_t        DataTxBufsIova;
+    uint8_t        *DataRxBufs;
+    uint64_t        DataRxBufsIova;
+    uint32_t        DataTxProd;
+    uint32_t        DataTxCons;
+    uint32_t        DataRxProd;
+    uint32_t        DataRxCons;
+    KSPIN_LOCK      DataTxLock;
+    KSPIN_LOCK      DataRxLock;
+    volatile LONG   Ring1Active;
+    uint16_t        TxFrameId;
+    uint8_t        *RxAsmBuf;         /* 64 KiB reassembly buffer */
+    uint32_t        RxAsmLen;
+    uint32_t        RxAsmExpectedCount;
+    uint16_t        RxAsmNextIndex;
+    uint16_t        RxAsmFrameId;
+    BOOLEAN         RxAsmActive;
+
     uint8_t         CfgSeq;
     BOOLEAN         NhiActive;
     BOOLEAN         DartActive;
@@ -108,6 +158,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         HostLaneSecPort;
     uint8_t         HostUsb3Port;
     uint8_t         HostPciePort;
+    uint8_t         HostNhiPort;
     uint32_t        HostUuid[4];
     uint16_t        HostVseAppleCap;
     uint16_t        HostLaneCap;
@@ -137,6 +188,12 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        PcieRootId;
     uint32_t        PcieDownstreamId;
 
+    /* Thunderbolt PCIe IOMMU (dart-apciec) & eGPU Resizable BAR state */
+    APPLE_USB4_DART_DOMAIN       DartApciecStrictDomain;
+    BOOLEAN                      DartApciecStrictReady;
+    APPLE_USB4_DART_APCIEC_STATE DartApciecState;
+    APPLE_USB4_PCIE_ENUM_RESULT  PcieEnum;
+
     uint32_t        TxPackets;
     uint32_t        RxPackets;
     volatile LONG   IrqCount;
@@ -145,6 +202,43 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         PendingXDomainTlw;
     uint8_t         PendingXDomainTls;
     BOOLEAN         XDomainProbeSent;
+    BOOLEAN         XDomainPropsChangedSent;
+    BOOLEAN         XDomainPeerPropsQueried;
+    uint32_t        XDomainPeerPropsOffset;
+    uint32_t        XDomainPeerPropsLen;
+    uint32_t        XDomainPeerProps[512];
+    uint32_t        XDomainPropsRetries;
+    BOOLEAN         PeerHasNetwork;
+    uint32_t        PeerPrtcstns;
+
+    /* ThunderboltIP (USB4NET) session state */
+    uint32_t        TbIpState;
+    uint32_t        TbIpCmdId;
+    uint8_t         TbIpSeq;
+    uint8_t         LocalTxHop;
+    uint8_t         RemoteTxHop;
+    BOOLEAN         UseE2e;
+    BOOLEAN         TbIpLoginSent;
+    BOOLEAN         TbIpLoginReceived;
+    uint64_t        LastTbIpLoginUs;
+    uint64_t        LastXdpPropsReqUs;
+    uint32_t        TbIpLoginRxCount;
+    uint32_t        TbIpLoginRespRxCount;
+    uint32_t        TbIpLogoutRxCount;
+    uint32_t        TbIpStatusRxCount;
+    uint32_t        DiagLoginRx[4];
+    uint32_t        DiagLoginRespRx[4];
+    uint32_t        DiagLoginRespMacLen;
+    uint8_t         LocalMac[6];
+    uint8_t         PeerMac[6];
+    uint64_t        DataTxFrames;
+    uint64_t        DataRxFrames;
+    uint64_t        EthTxPackets;
+    uint64_t        EthRxPackets;
+    uint64_t        EthTxBytes;
+    uint64_t        EthRxBytes;
+    uint64_t        RxDrops;
+
     BOOLEAN         ManualOverride;
 } APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
 
@@ -192,8 +286,16 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     uint32_t          ChipId;
     uint32_t          BoardId;
     uint32_t          GuestPortMask;
+    uint32_t          ProxyUsb4PortMask;
     uint32_t          HandoffSections;
     uint32_t          PollTicks;
+
+    /* UEFI-configured Thunderbolt PCIe IOMMU & Resizable BAR policy + shared DART tables */
+    AURA_USB4_PCIE_POLICY      PciePolicy;
+    uint8_t                    PciePolicyFromHandoff;
+    APPLE_USB4_DART_SLAB_POOL  DartPool;
+    APPLE_USB4_DART_DOMAIN     SharedIdentityDomain;
+    BOOLEAN                    SharedIdentityReady;
 
     WDFINTERRUPT      Interrupts[APPLE_USB4_MAX_PORTS * 7u];
     ULONG             InterruptCount;

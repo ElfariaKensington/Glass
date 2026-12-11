@@ -1305,8 +1305,12 @@ static int iomfb_cb_prop_end(struct asi_dcp_iomfb_client *client,
         int status;
 
         memset(&parsed, 0, sizeof(parsed));
-        status = asi_dcp_iomfb_parse_timing_elements(
-            client->chunk_data, client->chunk_length, &parsed);
+        status = client->panel_16 != 0u
+                     ? asi_dcp_iomfb_parse_timing_elements_for_size(
+                           client->chunk_data, client->chunk_length,
+                           3456u, 2234u, &parsed)
+                     : asi_dcp_iomfb_parse_timing_elements(
+                           client->chunk_data, client->chunk_length, &parsed);
         if (result != NULL) {
             memset(result, 0, sizeof(*result));
             result->has_timing_catalog = 1u;

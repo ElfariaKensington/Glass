@@ -11,17 +11,35 @@
 
 #include "AppleSpi3Diag.h"
 
-#define APPLE_SPI3_PA       0x000000039b10c000ULL
-#define APPLE_AP_GPIO_PA    0x000000039b028000ULL
-#define APPLE_NUB_GPIO_PA   0x00000002921f0000ULL
 #define APPLE_MMIO_LENGTH   0x4000U
 
-#define APPLE_SPI_CLKREF_HZ 1068000000U
 #define APPLE_SPI_BUS_HZ    8000000U
-#define APPLE_SPI_ENABLE_PIN 194U
-#define APPLE_SPI_READY_PIN 6U
-#define APPLE_SPI_READY_INTERRUPT_GROUP 0U
 #define APPLE_SPI_INPUT_TIMEOUT_US 20000ULL
+
+static const APPLE_SPI3_BOARD_PROFILE AppleSpi3BoardProfiles[] = {
+    {
+        /* J316s / T6000 */
+        0x000000039b10c000ULL,
+        0x000000039b028000ULL,
+        0x00000002921f0000ULL,
+        APPLE_MMIO_LENGTH,
+        1068000000U,
+        194U,
+        6U,
+        0U,
+    },
+    {
+        /* J313 / T8103 (MacBook Air M1) */
+        0x000000023510c000ULL,
+        0x000000023c100000ULL,
+        0x000000023d1f0000ULL,
+        0x1000U,
+        120000000U,
+        195U,
+        13U,
+        6U,
+    },
+};
 /*
  * Bound each deferred interrupt service pass to one complete HID report.
  * AppleSpiHidReadInputReport can consume multiple physical packets when a
@@ -160,9 +178,10 @@ AppleSpi3IsReady(
 {
     PAPPLE_SPI3_DIAG_CONTEXT device = Context;
 
-    return !AppleGpioGetValue(&device->NubGpioIo, APPLE_SPI_READY_PIN);
+    return !AppleGpioGetValue(&device->NubGpioIo, device->Board->ReadyPin);
 }
 
+#if APPLE_SPI3_ENABLE_DIAGNOSTICS
 static const char *
 AppleSpi3DiscoveryStageName(
     APPLE_SPI_HID_DISCOVERY_STAGE Stage
@@ -191,6 +210,7 @@ AppleSpi3DiscoveryStageName(
         return "not-started";
     }
 }
+#endif
 
 static int
 AppleSpi3TransportTransfer(
@@ -230,10 +250,11 @@ AppleSpi3TransportGetTimeUs(
 static NTSTATUS
 AppleSpi3MapResource(
     PAPPLE_SPI3_MMIO_CONTEXT Mmio,
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor,
+    ULONG MinimumLength
     )
 {
-    if (Descriptor->u.Memory.Length < APPLE_MMIO_LENGTH)
+    if (Descriptor->u.Memory.Length < MinimumLength)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     Mmio->Length = Descriptor->u.Memory.Length;
@@ -825,15 +846,15 @@ AppleSpi3EvtInterruptIsr(
 
     UNREFERENCED_PARAMETER(MessageId);
     if (!AppleGpioInterruptIsPending(&context->NubGpioIo,
-                                     APPLE_SPI_READY_PIN)) {
+                                     context->Board->ReadyPin)) {
         context->SpuriousInterrupts++;
         return FALSE;
     }
 
     (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+                                 context->Board->ReadyPin);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     context->InterruptsHandled++;
 
     if (context->InputEnabled) {
@@ -897,10 +918,10 @@ AppleSpi3EvtInterruptWorkItem(
     WdfInterruptAcquireLock(Interrupt);
     if (context->InputEnabled) {
         (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                            APPLE_SPI_READY_PIN);
+                                            context->Board->ReadyPin);
         (void)AppleGpioConfigureInterruptLevelLow(
-            &context->NubGpioIo, APPLE_SPI_READY_PIN,
-            APPLE_SPI_READY_INTERRUPT_GROUP);
+            &context->NubGpioIo, context->Board->ReadyPin,
+            context->Board->ReadyInterruptGroup);
     }
     WdfInterruptReleaseLock(Interrupt);
 }
@@ -916,10 +937,14 @@ AppleSpi3EvtInterruptEnable(
 
     UNREFERENCED_PARAMETER(Interrupt);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     gpioStatus = AppleGpioConfigureInterruptLevelLow(
-        &context->NubGpioIo, APPLE_SPI_READY_PIN,
-        APPLE_SPI_READY_INTERRUPT_GROUP);
+        &context->NubGpioIo, context->Board->ReadyPin,
+        context->Board->ReadyInterruptGroup);
+    if (gpioStatus == AppleGpioSuccess) {
+        (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
+                                            context->Board->ReadyPin);
+    }
     SPI3_LOG(gpioStatus == AppleGpioSuccess ? DPFLTR_INFO_LEVEL :
              DPFLTR_ERROR_LEVEL,
              "stage=interrupt enabled gpio-status=%u\n",
@@ -939,9 +964,9 @@ AppleSpi3EvtInterruptDisable(
     UNREFERENCED_PARAMETER(Interrupt);
     context->InputEnabled = FALSE;
     (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+                                 context->Board->ReadyPin);
     (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                        APPLE_SPI_READY_PIN);
+                                        context->Board->ReadyPin);
     return STATUS_SUCCESS;
 }
 
@@ -1005,7 +1030,7 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=nub-input begin\n");
     gpioStatus = AppleGpioConfigureInput(&Context->NubGpioIo,
-                                         APPLE_SPI_READY_PIN);
+                                         Context->Board->ReadyPin);
     if (gpioStatus != AppleGpioSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=nub-input failed status=%u\n",
                  (unsigned int)gpioStatus);
@@ -1014,7 +1039,7 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=reset begin\n");
     gpioStatus = AppleSpiHidReset(&Context->ApGpioIo,
-                                  APPLE_SPI_ENABLE_PIN);
+                                  Context->Board->EnablePin);
     if (gpioStatus != AppleGpioSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=reset failed status=%u\n",
                  (unsigned int)gpioStatus);
@@ -1024,14 +1049,16 @@ AppleSpi3RunProbe(
 
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=spi-init begin\n");
     controllerStatus = AppleSpiControllerInitialize(&Context->SpiIo,
-                                                     APPLE_SPI_CLKREF_HZ,
+                                                     Context->Board->ClkRefHz,
                                                      APPLE_SPI_BUS_HZ);
     if (controllerStatus != AppleSpiControllerSuccess) {
         SPI3_LOG(DPFLTR_ERROR_LEVEL, "stage=spi-init failed status=%u\n",
                  (unsigned int)controllerStatus);
         return STATUS_IO_DEVICE_ERROR;
     }
-    SPI3_LOG(DPFLTR_INFO_LEVEL, "%s", "stage=spi-init success divider=134\n");
+    SPI3_LOG(DPFLTR_INFO_LEVEL, "stage=spi-init success divider=%lu\n",
+             (ULONG)((Context->Board->ClkRefHz + APPLE_SPI_BUS_HZ - 1U) /
+                     APPLE_SPI_BUS_HZ));
 
     RtlZeroMemory(&transportIo, sizeof(transportIo));
     transportIo.Context = Context;
@@ -1230,6 +1257,7 @@ AppleSpi3EvtPrepareHardware(
     context->InterruptWorkItemsQueued = 0;
     context->InterruptWorkItemsCoalesced = 0;
     context->InterruptWorkItemsRun = 0;
+    context->Board = NULL;
     RtlZeroMemory(&context->Spi, sizeof(context->Spi));
     RtlZeroMemory(&context->ApGpio, sizeof(context->ApGpio));
     RtlZeroMemory(&context->NubGpio, sizeof(context->NubGpio));
@@ -1238,10 +1266,37 @@ AppleSpi3EvtPrepareHardware(
     RtlZeroMemory(&context->NubGpioIo, sizeof(context->NubGpioIo));
     RtlZeroMemory(&context->Hid, sizeof(context->Hid));
 
+    for (index = 0; index < count && context->Board == NULL; index++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
+        ULONGLONG address;
+        ULONG profileIndex;
+
+        descriptor = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+        if (descriptor == NULL || descriptor->Type != CmResourceTypeMemory)
+            continue;
+
+        address = (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
+        for (profileIndex = 0;
+             profileIndex < RTL_NUMBER_OF(AppleSpi3BoardProfiles);
+             profileIndex++) {
+            if (address == AppleSpi3BoardProfiles[profileIndex].SpiPa) {
+                context->Board = &AppleSpi3BoardProfiles[profileIndex];
+                break;
+            }
+        }
+    }
+
+    if (context->Board == NULL) {
+        SPI3_LOG(DPFLTR_ERROR_LEVEL, "%s", "unsupported SPI3 board resources\n");
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto Exit;
+    }
+
     for (index = 0; index < count; index++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
         ULONGLONG address;
         PAPPLE_SPI3_MMIO_CONTEXT target = NULL;
+        ULONG minimumLength = APPLE_MMIO_LENGTH;
 
         descriptor = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
         if (descriptor == NULL)
@@ -1254,16 +1309,18 @@ AppleSpi3EvtPrepareHardware(
             continue;
 
         address = (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
-        if (address == APPLE_SPI3_PA)
+        if (address == context->Board->SpiPa) {
             target = &context->Spi;
-        else if (address == APPLE_AP_GPIO_PA)
+        } else if (address == context->Board->ApGpioPa) {
             target = &context->ApGpio;
-        else if (address == APPLE_NUB_GPIO_PA)
+            minimumLength = context->Board->ApGpioMinLength;
+        } else if (address == context->Board->NubGpioPa) {
             target = &context->NubGpio;
-        else
+        } else {
             continue;
+        }
 
-        status = AppleSpi3MapResource(target, descriptor);
+        status = AppleSpi3MapResource(target, descriptor, minimumLength);
         SPI3_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                  "resource PA=%08lx:%08lx length=0x%lx status=%08lx\n",
                  descriptor->u.Memory.Start.HighPart,
@@ -1335,8 +1392,10 @@ AppleSpi3EvtD0Exit(
 
     UNREFERENCED_PARAMETER(TargetState);
     context->InputEnabled = FALSE;
-    (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+    if (context->Board != NULL) {
+        (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
+                                     context->Board->ReadyPin);
+    }
     AppleSpi3SetVhfOperationsAccepted(context, FALSE);
     WdfWorkItemFlush(context->VhfWorkItem);
     AppleSpi3DeleteVhfDevices(context);
@@ -1386,8 +1445,10 @@ AppleSpi3EvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->InputEnabled = FALSE;
-    (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
-                                 APPLE_SPI_READY_PIN);
+    if (context->Board != NULL) {
+        (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
+                                     context->Board->ReadyPin);
+    }
     AppleSpi3SetVhfOperationsAccepted(context, FALSE);
     WdfWorkItemFlush(context->VhfWorkItem);
     AppleSpi3DeleteVhfDevices(context);

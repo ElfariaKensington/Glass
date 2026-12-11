@@ -270,4 +270,66 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
                                 bool chls_present, uint8_t chls_size,
                                 struct ntasi_smc_charge_plan *out);
 
+/* -- autonomous kernel thermal fan curve (pure integer, host-testable) ---- *
+ *
+ * Calibrated for active-cooled Apple Silicon MacBook Pros (especially dual-fan
+ * M3 Max J516c where SMC firmware keeps fc0T at Mn=1350 RPM without macOS
+ * thermalmonitord, and Tf*6 keys are boot-latched peak holds).
+ *
+ * Every temperature is in tenths of a degree Celsius (deci-C: 720 = 72.0 C)
+ * and every fan command is normalized to permille [0..1000] of each fan's live
+ * [F<n>Mn, F<n>Mx] envelope so single-fan (J804) and dual-fan (J414s, J516c)
+ * boards scale identically with zero floating-point arithmetic in kernel mode.
+ */
+#define NTASI_SMC_FAN_START_DECIC           680
+#define NTASI_SMC_FAN_RELEASE_DECIC         620
+#define NTASI_SMC_FAN_EMERGENCY_DECIC       950
+#define NTASI_SMC_FAN_FULL_DECIC            980
+#define NTASI_SMC_FAN_OVERRIDE_DECIC        980
+#define NTASI_SMC_FAN_OVERRIDE_SMOOTH_DECIC 960
+#define NTASI_SMC_FAN_SHUTDOWN_DECIC       1100
+#define NTASI_SMC_FAN_RELEASE_HOLD_MS    20000u
+#define NTASI_SMC_FAN_SLEW_UP_RPM_PER_SEC       200u
+#define NTASI_SMC_FAN_SLEW_UP_EMERG_RPM_PER_SEC 1000u
+#define NTASI_SMC_FAN_SLEW_DOWN_RPM_PER_SEC     100u
+#define NTASI_SMC_FAN_DEADBAND_RPM              75u
+
+struct ntasi_smc_fan_curve_state {
+    bool initialized;
+    bool active;
+    int32_t smoothed_decic;
+    uint32_t cool_hold_ms;
+};
+
+struct ntasi_smc_fan_curve_output {
+    bool active;
+    bool emergency;
+    bool override_user;
+    int32_t smoothed_decic;
+    uint32_t permille; /* 0..1000 of [Mn, Mx] when active; 0 when inactive */
+};
+
+/* Reject negative, +Inf, and NaN IEEE-754 binary32 bit patterns. */
+bool ntasi_smc_fan_target_bits_valid(uint32_t bits);
+
+/* Reset the fan curve filter and hysteresis state. */
+void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state);
+
+/* Evaluate the piecewise temperature-to-permille curve (0..1000). */
+uint32_t ntasi_smc_fan_curve_permille(int32_t temp_decic);
+
+/* Advance the asymmetric EMA filter, hysteresis, and release-hold timer. */
+void ntasi_smc_fan_curve_update(struct ntasi_smc_fan_curve_state *state,
+                                int32_t raw_decic,
+                                uint32_t dt_ms,
+                                struct ntasi_smc_fan_curve_output *out);
+
+/* Slew-rate limit a fan RPM transition within [min_rpm, max_rpm]. */
+uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
+                                uint32_t target_rpm,
+                                uint32_t min_rpm,
+                                uint32_t max_rpm,
+                                uint32_t dt_ms,
+                                bool emergency);
+
 #endif

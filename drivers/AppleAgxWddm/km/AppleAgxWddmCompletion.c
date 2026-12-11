@@ -2994,25 +2994,23 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                     KeQueryPerformanceCounter(NULL).QuadPart);
             }
 
-            /* The scheduler accepted this exact terminal.  Persist that
-             * one-way boundary before any fallible backing cleanup so a
-             * retry can resume without reporting the fence twice. */
-            KeEnterCriticalRegion();
-            AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
-            result =
-                agxw_completion_notification_mark_scheduler_notified(
-                    &Adapter->CompletionStore, &notification);
-            AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
-            KeLeaveCriticalRegion();
-            if (result != AGXW_COMPLETION_OK)
-                return STATUS_DEVICE_HARDWARE_ERROR;
-            notification.scheduler_notified = true;
-            (void)InterlockedIncrement(
-                &Adapter->CompletionPostNotifyMarked);
         }
 
         KeEnterCriticalRegion();
         AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
+        if (!notification.scheduler_notified) {
+            result =
+                agxw_completion_notification_mark_scheduler_notified(
+                    &Adapter->CompletionStore, &notification);
+            if (result != AGXW_COMPLETION_OK) {
+                AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
+                KeLeaveCriticalRegion();
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            notification.scheduler_notified = true;
+            (void)InterlockedIncrement(
+                &Adapter->CompletionPostNotifyMarked);
+        }
         status = AgxwQueueSubmitBackingRetireTokenLocked(
             Adapter, notification.token);
         (void)InterlockedExchange(

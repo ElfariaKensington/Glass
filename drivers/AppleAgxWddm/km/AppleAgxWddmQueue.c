@@ -177,6 +177,10 @@ struct _AGXW_SUBMIT_BACKING {
     uint64_t *WritebackOrderPhysical;
     uint32_t WritebackCount;
     uint32_t WritebackCapacity;
+    PAGXW_ALLOCATION PrimaryWriteAllocations[8];
+    uint32_t PrimaryWriteCount;
+    PAGXW_ALLOCATION PrimaryReadAllocations[8];
+    uint32_t PrimaryReadCount;
     uint32_t DiagFullscreenRenderSerial;
     uint64_t DiagFullscreenTargetPhysical;
     PAGXW_SUBMISSION_SHADOW_REFERENCE ReadReferences;
@@ -1791,6 +1795,10 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
     buffers.info.size = info.size;
     buffers.block_control.data = control.cpu;
     buffers.block_control.size = control.size;
+    buffers.info_shift =
+        Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION
+            ? NTASI_AGX_G13_BUFFER_INFO_SHIFT
+            : 0u;
 
     status = AgxwQueueVmHeapFlushTransactionLocked(
         Runtime->BufferVmRuntime, transaction);
@@ -1955,6 +1963,10 @@ static NTSTATUS AgxwQueueReplayRetainedGrowthLocked(
     buffers.info.size = info.size;
     buffers.block_control.data = control.cpu;
     buffers.block_control.size = control.size;
+    buffers.info_shift =
+        Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION
+            ? NTASI_AGX_G13_BUFFER_INFO_SHIFT
+            : 0u;
 
     for (index = 0u; index < Runtime->GrowthAllocationCount; index++) {
         const struct ntasi_agx_vm_heap_transaction_allocation *allocation =
@@ -2300,7 +2312,9 @@ static int32_t AgxwQueueCreate(
     /* Publish ownership before provisioning. A failed UAT rollback remains
      * reachable and blocks logical-id reuse instead of becoming an orphan. */
     state->Queues[ContextId - 1u] = runtime;
-    agxw_queue_plan_build(workspace->Specs);
+    agxw_queue_plan_build(
+        workspace->Specs,
+        adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION);
     agxw_queue_buffer_plan_build(
         &workspace->Specs[AGXW_QUEUE_OBJECT_COUNT]);
     status = AgxwQueueReserveLocked(
@@ -2358,6 +2372,7 @@ static int32_t AgxwQueueCreate(
     }
     if (agxw_queue_materialize(
             firmware_queue_id, Description->priority, workspace->Views,
+            adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION,
             &runtime->Materialized) != AGXW_QUEUE_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         failure_step = 14u;
@@ -2365,6 +2380,7 @@ static int32_t AgxwQueueCreate(
     }
     if (agxw_queue_buffer_materialize(
             workspace->BufferViews, workspace->BufferVmViews,
+            adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION,
             &runtime->BufferMaterialized) != AGXW_QUEUE_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         failure_step = 15u;
@@ -3368,7 +3384,9 @@ NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
         events->FirmwareObserved = FALSE;
     }
 
-    agxw_queue_plan_build(workspace->Specs);
+    agxw_queue_plan_build(
+        workspace->Specs,
+        Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION);
     agxw_queue_buffer_plan_build(
         &workspace->Specs[AGXW_QUEUE_OBJECT_COUNT]);
     agxw_queue_buffer_vm_plan_build(workspace->BufferVmSpecs);
@@ -3438,10 +3456,12 @@ NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
         if (agxw_queue_materialize(
                 runtime->FirmwareQueueId,
                 runtime->Materialized.config.priority,
-                workspace->Views, &runtime->Materialized) !=
-                AGXW_QUEUE_OK ||
+                workspace->Views,
+                Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION,
+                &runtime->Materialized) != AGXW_QUEUE_OK ||
             agxw_queue_buffer_materialize(
                 workspace->BufferViews, workspace->BufferVmViews,
+                Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION,
                 &runtime->BufferMaterialized) != AGXW_QUEUE_OK) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out;
@@ -6279,6 +6299,22 @@ static VOID AgxwQueueSubmitWritebackReleaseLocked(
 
     if (Adapter == NULL || Backing == NULL)
         return;
+    for (index = 0u; index < Backing->PrimaryWriteCount; index++) {
+        if (Backing->PrimaryWriteAllocations[index] != NULL) {
+            AgxwReleasePrimaryWriteAllocationLocked(
+                Adapter, Backing->PrimaryWriteAllocations[index], FALSE);
+            Backing->PrimaryWriteAllocations[index] = NULL;
+        }
+    }
+    Backing->PrimaryWriteCount = 0u;
+    for (index = 0u; index < Backing->PrimaryReadCount; index++) {
+        if (Backing->PrimaryReadAllocations[index] != NULL) {
+            AgxwReleasePrimaryReadAllocationLocked(
+                Adapter, Backing->PrimaryReadAllocations[index]);
+            Backing->PrimaryReadAllocations[index] = NULL;
+        }
+    }
+    Backing->PrimaryReadCount = 0u;
     if (Backing->WritebackGateOwned) {
         Backing->WritebackGateOwned = FALSE;
         AgxwReleaseAllocationShadowSubmission(Adapter);
@@ -6320,6 +6356,70 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
 {
     return AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
         Adapter, Backing, PhysicalAddress, NULL, NULL, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_SUBMIT_BACKING Backing,
+    uint64_t PhysicalAddress)
+{
+    PAGXW_ALLOCATION allocation = NULL;
+    NTSTATUS status;
+    uint32_t index;
+
+    if (Adapter == NULL || Backing == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+        Adapter, PhysicalAddress, &allocation);
+    if (status == STATUS_NOT_FOUND || allocation == NULL)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status))
+        return status;
+    for (index = 0u; index < Backing->PrimaryWriteCount; index++) {
+        if (Backing->PrimaryWriteAllocations[index] == allocation) {
+            AgxwReleasePrimaryWriteAllocationLocked(Adapter, allocation, FALSE);
+            return STATUS_SUCCESS;
+        }
+    }
+    if (Backing->PrimaryWriteCount >= ARRAYSIZE(Backing->PrimaryWriteAllocations)) {
+        AgxwReleasePrimaryWriteAllocationLocked(Adapter, allocation, FALSE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Backing->PrimaryWriteAllocations[Backing->PrimaryWriteCount++] = allocation;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_SUBMIT_BACKING Backing,
+    uint64_t PhysicalAddress)
+{
+    PAGXW_ALLOCATION allocation = NULL;
+    NTSTATUS status;
+    uint32_t index;
+
+    if (Adapter == NULL || Backing == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwRetainPrimaryReadAllocationByPhysicalLocked(
+        Adapter, PhysicalAddress, &allocation);
+    if (status == STATUS_NOT_FOUND || allocation == NULL)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status))
+        return status;
+    for (index = 0u; index < Backing->PrimaryReadCount; index++) {
+        if (Backing->PrimaryReadAllocations[index] == allocation) {
+            AgxwReleasePrimaryReadAllocationLocked(Adapter, allocation);
+            return STATUS_SUCCESS;
+        }
+    }
+    if (Backing->PrimaryReadCount >= ARRAYSIZE(Backing->PrimaryReadAllocations)) {
+        AgxwReleasePrimaryReadAllocationLocked(Adapter, allocation);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Backing->PrimaryReadAllocations[Backing->PrimaryReadCount++] = allocation;
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -6935,6 +7035,22 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
         if (!NT_SUCCESS(status))
             return status;
     }
+    for (index = 0u; index < backing->PrimaryWriteCount; index++) {
+        if (backing->PrimaryWriteAllocations[index] != NULL) {
+            AgxwReleasePrimaryWriteAllocationLocked(
+                Adapter, backing->PrimaryWriteAllocations[index], Succeeded);
+            backing->PrimaryWriteAllocations[index] = NULL;
+        }
+    }
+    backing->PrimaryWriteCount = 0u;
+    for (index = 0u; index < backing->PrimaryReadCount; index++) {
+        if (backing->PrimaryReadAllocations[index] != NULL) {
+            AgxwReleasePrimaryReadAllocationLocked(
+                Adapter, backing->PrimaryReadAllocations[index]);
+            backing->PrimaryReadAllocations[index] = NULL;
+        }
+    }
+    backing->PrimaryReadCount = 0u;
     if (perf_measure) {
         LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
 
@@ -7286,6 +7402,9 @@ static NTSTATUS AgxwQueueSubmissionPendingCounterLocked(
 {
     PAGXW_INITDATA_ALLOCATION globals;
     uint32_t *field = NULL;
+    BOOLEAN g13;
+    size_t globals_size;
+    size_t globals_map_size;
     int result;
 
     if (Counter != NULL)
@@ -7295,17 +7414,25 @@ static NTSTATUS AgxwQueueSubmissionPendingCounterLocked(
         Adapter->InitdataAllocationCount <=
             NTASI_AGX_INITDATA_ALLOC_GLOBALS)
         return STATUS_INVALID_DEVICE_STATE;
+    g13 = Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION;
+    globals_size = g13 ? NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE
+                       : NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE;
+    globals_map_size = g13 ? NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_MAP_SIZE
+                           : NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE;
     globals = &Adapter->InitdataAllocations[
         NTASI_AGX_INITDATA_ALLOC_GLOBALS];
     if (!globals->PrimaryMapped || globals->Backing.CpuAddress == NULL ||
         globals->Backing.Mdl == NULL ||
-        globals->Backing.Size !=
-            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE)
+        globals->Backing.Size != globals_map_size)
         return STATUS_INVALID_DEVICE_STATE;
-    result = ntasi_agx_initdata_g14x_v13_5_pending_submissions(
-        globals->Backing.CpuAddress,
-        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE, &field);
-    if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK || field == NULL)
+    result = g13
+        ? ntasi_agx_initdata_g13_v13_5_pending_submissions(
+              globals->Backing.CpuAddress, globals_size, &field)
+        : ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+              globals->Backing.CpuAddress, globals_size, &field);
+    if (result != (g13 ? NTASI_AGX_INITDATA_G13_V13_5_OK
+                       : NTASI_AGX_INITDATA_G14X_V13_5_OK) ||
+        field == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     *Counter = (volatile LONG *)field;
     return STATUS_SUCCESS;
@@ -7882,6 +8009,19 @@ NTSTATUS AgxwQueueSubmitTransactionMaterializeLocked(
         NTASI_AGX_INITDATA_G14X_V13_5_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     resources.queue_id = View->ContextId;
+    resources.gpu_generation = Adapter->Identity.gpu_generation;
+    if (resources.gpu_generation == AGXW_T6000_GPU_GENERATION &&
+        Adapter->MeasuredParamsValid &&
+        Adapter->MeasuredParams.num_cores_per_cluster != 0u &&
+        Adapter->MeasuredParams.num_cores_per_cluster < 32u) {
+        uint32_t shift = Adapter->MeasuredParams.num_cores_per_cluster;
+
+        /* JobParameters1.core_mask is the packed SGX register pair, while
+         * MeasuredParams stores the split per-cluster masks. */
+        resources.core_mask[0] =
+            (uint32_t)Adapter->MeasuredParams.core_masks[0] |
+            ((uint32_t)Adapter->MeasuredParams.core_masks[1] << shift);
+    }
     resources.firmware_queue_id = View->FirmwareQueueId;
     resources.vm_slot = View->VmId;
     resources.counter_base = runtime->SubmissionCounter;

@@ -16,7 +16,10 @@
 
 #include "AppleAgxWddm.h"
 
+#include <acpiioct.h>
+
 #include "agx_carveout.h"
+#include "agx_dsd.h"
 
 #define AGXW_OS_RANGE_POOL_TAG 'CWGA'
 #define AGXW_MAX_OS_PHYSICAL_RANGES 4096u
@@ -27,7 +30,15 @@
 #define AGXW_SGX_ID_VERSION UINT64_C(0xd04000)
 #define AGXW_SGX_ID_COUNTS_1 UINT64_C(0xd04010)
 #define AGXW_SGX_ID_COUNTS_2 UINT64_C(0xd04014)
+#define AGXW_SGX_ID_CLUSTERS UINT64_C(0xd0401c)
 #define AGXW_SGX_CORE_MASKS_G14X UINT64_C(0xe01500)
+#define AGXW_SGX_CORE_MASKS_G13 UINT64_C(0xd01500)
+#define AGXW_SGX_CORE_MASKS_G13_1 UINT64_C(0xd01514)
+/* ID_VERSION[31:24], drm/asahi regs.rs get_gpu_id(): 4 selects the G13
+ * core-mask words at 0xd01500, 6 selects the packed G14X array at 0xe01500.
+ * These are register encodings, not the UAPI gpu_generation field. */
+#define AGXW_SGX_ID_GEN_G13 4u
+#define AGXW_SGX_ID_GEN_G14X 6u
 
 static const enum ntasi_agx_resource_role AgxwDramRoles[] = {
     NTASI_AGX_RESOURCE_TTBS,
@@ -180,8 +191,11 @@ static int32_t AgxwAcquireResourceContract(void *Context)
             display_interrupt_count, &probe_display));
     if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL ||
         !backing_pool_present ||
-        backing_pool.length !=
-            AGXW_BACKING_POOL_V1_RESERVATION_SIZE) {
+        backing_pool.length < AGXW_BACKING_POOL_V1_RESERVATION_SIZE ||
+        backing_pool.length > AGXW_BACKING_POOL_V1_HEADER_SIZE +
+            AGXW_BACKING_POOL_V1_MAX_DATA_SIZE ||
+        ((backing_pool.length - AGXW_BACKING_POOL_V1_HEADER_SIZE) &
+         (AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u)) != 0u) {
         /* Name the failing site rather than collapsing a dozen refusals into
          * one status a stopped devnode cannot explain. */
         (VOID)InterlockedExchange(
@@ -425,6 +439,16 @@ static VOID AgxwUnmapApertures(PAGXW_ADAPTER Adapter)
     Adapter->UatHandoffLength = 0;
     Adapter->KernelTtbr1Physical = 0;
     Adapter->HandoffValidated = FALSE;
+    if (Adapter->T6000PmgrGfxPage != NULL) {
+        MmUnmapIoSpace(Adapter->T6000PmgrGfxPage,
+                       (SIZE_T)NTASI_AGX_T6000_PMGR_PAGE_SIZE);
+        Adapter->T6000PmgrGfxPage = NULL;
+    }
+    if (Adapter->T6000PmgrAfrPage != NULL) {
+        MmUnmapIoSpace(Adapter->T6000PmgrAfrPage,
+                       (SIZE_T)NTASI_AGX_T6000_PMGR_PAGE_SIZE);
+        Adapter->T6000PmgrAfrPage = NULL;
+    }
     while (role != 0u) {
         uint32_t current = role - 1u;
 
@@ -508,6 +532,11 @@ static int32_t AgxwAcquireApertures(void *Context)
     /* Validate the m1n1/Mu handoff while the apertures are mapped but before
      * PMGR can touch hardware. Placeholder, wrong-variant, incoherent, and
      * CRC-corrupt graphs consequently fail as inert starts before ASC release. */
+    /* The stamp identifies its own graph, so the pre-PMGR check does not
+     * need the powered ID registers. G14X apertures use a 0x18000 Globals
+     * map and G13 uses 0x14000, which makes the G14X validator reject a G13
+     * graph as ERR_ARGUMENT before it ever reads a stamp; try G13 on any
+     * G14X failure and accept only a graph whose own stamp says G13. */
     result = ntasi_agx_initdata_g14x_v13_5_handoff_validate(
         adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
         adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
@@ -516,15 +545,50 @@ static int32_t AgxwAcquireApertures(void *Context)
         adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
         adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL);
     if (result != NTASI_AGX_INITDATA_HANDOFF_OK) {
+        int g13_result = ntasi_agx_initdata_g13_v13_5_handoff_validate(
+            adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
+            adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
+            adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
+            adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B],
+            adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
+            adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL);
+        if (g13_result == NTASI_AGX_INITDATA_HANDOFF_OK) {
+            adapter->Identity.gpu_generation = AGXW_T6000_GPU_GENERATION;
+            adapter->Identity.chip_id = AGXW_T6000_CHIP_ID;
+            adapter->Identity.gpu_variant = AGXW_T6000_GPU_VARIANT;
+            result = NTASI_AGX_INITDATA_HANDOFF_OK;
+        } else {
+            result = g13_result;
+        }
+    }
+    if (result != NTASI_AGX_INITDATA_HANDOFF_OK) {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
-            "AppleAgxWddm: preboot G14X/13.5 handoff rejected before "
+            "AppleAgxWddm: preboot 13.5 handoff rejected before "
             "PMGR (rc=%d; -2 placeholder, -4 wrong variant)\n",
             result);
         AgxwUnmapApertures(adapter);
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     adapter->HandoffValidated = TRUE;
+
+    if (adapter->Identity.chip_id == AGXW_T6000_CHIP_ID) {
+        PHYSICAL_ADDRESS physical;
+
+        physical.QuadPart = (LONGLONG)NTASI_AGX_T6000_PMGR_AFR_PAGE;
+        adapter->T6000PmgrAfrPage = (PUCHAR)MmMapIoSpaceEx(
+            physical, (SIZE_T)NTASI_AGX_T6000_PMGR_PAGE_SIZE,
+            PAGE_READWRITE | PAGE_NOCACHE);
+        physical.QuadPart = (LONGLONG)NTASI_AGX_T6000_PMGR_GFX_PAGE;
+        adapter->T6000PmgrGfxPage = (PUCHAR)MmMapIoSpaceEx(
+            physical, (SIZE_T)NTASI_AGX_T6000_PMGR_PAGE_SIZE,
+            PAGE_READWRITE | PAGE_NOCACHE);
+        if (adapter->T6000PmgrAfrPage == NULL ||
+            adapter->T6000PmgrGfxPage == NULL) {
+            AgxwUnmapApertures(adapter);
+            return (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
 
     adapter->UatTtbat =
         (volatile struct ntasi_agx_uat_slot_ttbs *)
@@ -601,6 +665,27 @@ static volatile ULONG *AgxwPmgrRegister(
     uint64_t domain_offset;
     uint64_t register_offset;
 
+    if (Adapter != NULL && Adapter->Identity.chip_id == AGXW_T6000_CHIP_ID) {
+        if (!Adapter->AperturesMapped)
+            return NULL;
+        switch (Domain) {
+        case APPLE_PMGR_GPU_AFR:
+            return Adapter->T6000PmgrAfrPage == NULL
+                       ? NULL
+                       : (volatile ULONG *)(
+                             Adapter->T6000PmgrAfrPage +
+                             NTASI_AGX_T6000_PMGR_AFR_PS_OFFSET);
+        case APPLE_PMGR_GPU_GFX:
+            return Adapter->T6000PmgrGfxPage == NULL
+                       ? NULL
+                       : (volatile ULONG *)(
+                             Adapter->T6000PmgrGfxPage +
+                             NTASI_AGX_T6000_PMGR_GFX_PS_OFFSET);
+        default:
+            return NULL;
+        }
+    }
+
     switch (Domain) {
     case APPLE_PMGR_GPU_GPX:
         domain_offset = NTASI_AGX_T6020_PMGR_GPX_PS_OFFSET;
@@ -672,6 +757,8 @@ static void AgxwPmgrInitializeIo(PAGXW_ADAPTER Adapter,
 {
     RtlZeroMemory(Io, sizeof(*Io));
     Io->opaque = Adapter;
+    if (Adapter->Identity.chip_id == AGXW_T6000_CHIP_ID)
+        Io->flags = APPLE_PMGR_GPU_IO_NO_GPX | APPLE_PMGR_GPU_IO_AFR_SHARED;
     Io->read = AgxwPmgrRead;
     Io->write = AgxwPmgrWrite;
     Io->stall_us = AgxwPmgrStall;
@@ -712,13 +799,88 @@ static volatile ULONG *AgxwSgxRegister(PAGXW_ADAPTER Adapter,
         (SIZE_T)Offset);
 }
 
-/* Read the same powered T6020 identity registers and run the same portable
- * decoder as AppleAgxGpu.  The board maximum is the exact J414s _DSD value
- * emitted by Mu; this miniport binds only that board/HID today. */
+#define AGXW_DSD_POOL_TAG 'DSDA'
+#define AGXW_DSD_OUTPUT_BYTES (16u * 1024u)
+
+/* Mu publishes ntasp,gpu-max-frequency-khz from the board's ADT perf table.
+ * The portable parser validates the whole ACPI package before the value is
+ * used; an absent or malformed property leaves zero, and the generation's
+ * ioreg-derived fallback applies. */
+static uint32_t AgxwReadDsdMaxFrequency(PAGXW_ADAPTER Adapter)
+{
+    ACPI_EVAL_INPUT_BUFFER input;
+    PACPI_EVAL_OUTPUT_BUFFER output;
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    PDEVICE_OBJECT target;
+    PVOID buffer;
+    uint32_t value = 0;
+    size_t argument_offset;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0;
+    buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, AGXW_DSD_OUTPUT_BYTES,
+                             AGXW_DSD_POOL_TAG);
+    if (buffer == NULL)
+        return 0;
+    RtlZeroMemory(buffer, AGXW_DSD_OUTPUT_BYTES);
+    RtlZeroMemory(&input, sizeof(input));
+    input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    input.MethodName[0] = '_';
+    input.MethodName[1] = 'D';
+    input.MethodName[2] = 'S';
+    input.MethodName[3] = 'D';
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    irp = IoBuildDeviceIoControlRequest(
+        IOCTL_ACPI_EVAL_METHOD, Adapter->PhysicalDeviceObject, &input,
+        sizeof(input), buffer, AGXW_DSD_OUTPUT_BYTES, FALSE, &event, &iosb);
+    if (irp == NULL) {
+        ExFreePoolWithTag(buffer, AGXW_DSD_POOL_TAG);
+        return 0;
+    }
+    target = IoGetAttachedDeviceReference(Adapter->PhysicalDeviceObject);
+    if (target == NULL) {
+        IoFreeIrp(irp);
+        ExFreePoolWithTag(buffer, AGXW_DSD_POOL_TAG);
+        return 0;
+    }
+    status = IoCallDriver(target, irp);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    ObDereferenceObject(target);
+    output = (PACPI_EVAL_OUTPUT_BUFFER)buffer;
+    argument_offset = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+    if (!NT_SUCCESS(status) ||
+        output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+        output->Length < argument_offset ||
+        output->Length > AGXW_DSD_OUTPUT_BYTES || output->Count == 0u ||
+        ntasi_agx_dsd_parse_named_u32(
+            (const UCHAR *)buffer + argument_offset,
+            output->Length - argument_offset, output->Count,
+            "ntasp,gpu-max-frequency-khz", &value) != NTASI_AGX_DSD_OK ||
+        value == 0u || value > NTASI_AGX_DSD_MAX_FREQUENCY_KHZ)
+        value = 0;
+    ExFreePoolWithTag(buffer, AGXW_DSD_POOL_TAG);
+    return value;
+}
+
+/* Read the powered SGX identity registers. ID_VERSION[31:24] names the
+ * command-stream generation (4 = G13, 6 = G14X), which also selects the
+ * core-mask register layout; the portable decoders own the topology checks.
+ * The T6000 fallback maximum is this J316s's last /arm-io/sgx perf state. */
 static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
 {
     struct agxkmd_t6020_id_registers registers;
+    struct agxkmd_t6000_id_registers g13_registers;
     volatile ULONG *reg;
+    uint32_t generation;
+    uint32_t max_frequency_khz;
     uint32_t index;
     int result;
 
@@ -726,6 +888,7 @@ static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
         return (int32_t)STATUS_DEVICE_NOT_READY;
     }
     RtlZeroMemory(&registers, sizeof(registers));
+    RtlZeroMemory(&g13_registers, sizeof(g13_registers));
     RtlZeroMemory(&Adapter->MeasuredParams,
                   sizeof(Adapter->MeasuredParams));
     Adapter->MeasuredParamsValid = FALSE;
@@ -735,34 +898,97 @@ static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     registers.id_version = READ_REGISTER_ULONG(reg);
+    g13_registers.id_version = registers.id_version;
+    generation = (registers.id_version >> 24) & 0xffu;
+
+    max_frequency_khz = AgxwReadDsdMaxFrequency(Adapter);
+    if (max_frequency_khz == 0u) {
+        max_frequency_khz = generation == AGXW_SGX_ID_GEN_G13
+                                ? AGXW_T6000_MAX_FREQUENCY_KHZ
+                                : AGXW_J414S_MAX_FREQUENCY_KHZ;
+    }
     reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_COUNTS_1);
     if (reg == NULL) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     registers.id_counts_1 = READ_REGISTER_ULONG(reg);
+    g13_registers.id_counts_1 = registers.id_counts_1;
     reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_COUNTS_2);
     if (reg == NULL) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     registers.id_counts_2 = READ_REGISTER_ULONG(reg);
-    for (index = 0; index < ARRAYSIZE(registers.core_masks_g14x); index++) {
-        reg = AgxwSgxRegister(
-            Adapter,
-            AGXW_SGX_CORE_MASKS_G14X +
-                (uint64_t)index * sizeof(uint32_t));
+    g13_registers.id_counts_2 = registers.id_counts_2;
+
+    if (generation == AGXW_SGX_ID_GEN_G13) {
+        reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_CLUSTERS);
         if (reg == NULL) {
             return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        registers.core_masks_g14x[index] = READ_REGISTER_ULONG(reg);
+        g13_registers.id_clusters = READ_REGISTER_ULONG(reg);
+        reg = AgxwSgxRegister(Adapter, AGXW_SGX_CORE_MASKS_G13);
+        if (reg == NULL) {
+            return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        g13_registers.core_masks[0] = READ_REGISTER_ULONG(reg);
+        reg = AgxwSgxRegister(Adapter, AGXW_SGX_CORE_MASKS_G13_1);
+        if (reg == NULL) {
+            return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        g13_registers.core_masks[1] = READ_REGISTER_ULONG(reg);
+        result = agxkmd_t6000_params_measured(
+            &g13_registers, max_frequency_khz, false,
+            &Adapter->MeasuredParams);
+    } else if (generation == AGXW_SGX_ID_GEN_G14X) {
+        for (index = 0; index < ARRAYSIZE(registers.core_masks_g14x);
+             index++) {
+            reg = AgxwSgxRegister(
+                Adapter,
+                AGXW_SGX_CORE_MASKS_G14X +
+                    (uint64_t)index * sizeof(uint32_t));
+            if (reg == NULL) {
+                return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            registers.core_masks_g14x[index] = READ_REGISTER_ULONG(reg);
+        }
+        result = agxkmd_t6020_params_measured(
+            &registers, max_frequency_khz, false,
+            &Adapter->MeasuredParams);
+    } else {
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
     }
-
-    result = agxkmd_t6020_params_measured(
-        &registers, AGXW_J414S_MAX_FREQUENCY_KHZ, false,
-        &Adapter->MeasuredParams);
-    if (result != AGXKMD_T6020_ID_OK) {
+    if (result != AGXKMD_T6020_ID_OK ||
+        !NT_SUCCESS(AgxwAdoptMeasuredGpuProfile(
+            Adapter, Adapter->MeasuredParams.gpu_generation))) {
         RtlZeroMemory(&Adapter->MeasuredParams,
                       sizeof(Adapter->MeasuredParams));
         return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Adapter->Identity.chip_id = Adapter->MeasuredParams.chip_id;
+    Adapter->Identity.gpu_generation = Adapter->MeasuredParams.gpu_generation;
+    Adapter->Identity.gpu_variant = Adapter->MeasuredParams.gpu_variant;
+    Adapter->Identity.gpu_revision = Adapter->MeasuredParams.gpu_revision;
+    /* The unified-windows UMD rejects a 592-byte GET_PARAMS reply. G13
+     * answers the same record with the 616-byte tail; G14 keeps 592. */
+    Adapter->Identity.params_blob_size =
+        Adapter->MeasuredParams.gpu_generation == AGXW_T6000_GPU_GENERATION
+            ? AGXW_PARAMS_GLOBAL_G17_SIZE
+            : AGXW_PARAMS_GLOBAL_SIZE;
+    if (Adapter->MeasuredParams.gpu_generation == AGXW_T6000_GPU_GENERATION) {
+        Adapter->Identity.submit_private_max_version =
+            AGXW_SUBMIT_PRIVATE_VERSION_V6;
+    }
+    /* AcquireBackingPool runs before PMGR power, so it admits either boot
+     * identity. Once the fuses are readable, close that gap. */
+    if (Adapter->BackingPoolReady &&
+        (Adapter->BackingPoolHeader.chip_id != Adapter->Identity.chip_id ||
+         Adapter->BackingPoolHeader.gpu_generation !=
+             (uint16_t)Adapter->Identity.gpu_generation ||
+         Adapter->BackingPoolHeader.gpu_variant !=
+             (uint8_t)Adapter->Identity.gpu_variant)) {
+        RtlZeroMemory(&Adapter->MeasuredParams,
+                      sizeof(Adapter->MeasuredParams));
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     KeMemoryBarrier();
     Adapter->MeasuredParamsValid = TRUE;
@@ -857,7 +1083,8 @@ static int32_t AgxwAcquirePowerDomains(void *Context)
             if (adapter->Context0State.root_allocated != 0u)      mask |= 1u << 10;
             if (adapter->UserUat.live_count != 0u)                mask |= 1u << 11;
             if (adapter->UserUat.kernel_root_configured != 0u)    mask |= 1u << 12;
-            if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GPX) == NULL) mask |= 1u << 13;
+            if (adapter->Identity.chip_id != AGXW_T6000_CHIP_ID &&
+                AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GPX) == NULL) mask |= 1u << 13;
             if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_AFR) == NULL) mask |= 1u << 14;
             if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GFX) == NULL) mask |= 1u << 15;
         }

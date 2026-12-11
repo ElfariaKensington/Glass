@@ -51,13 +51,24 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
 int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, size_t bytes,
                                 uint64_t tag);
 
+void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
+                               uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
+                                   uint32_t context_id,
+                                   uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode);
+
 int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag);
+int agxw_g15_job_recover(struct agxw_g17_job *job);
+void agxw_g15_job_fail_stop(struct agxw_g17_job *job, int status, uint64_t detail);
 
 int agxw_g15_job_retirement_proven(struct agxw_g17_job *job);
 int agxw_g15_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 int agxw_g15_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
 int agxw_g15_job_can_pipeline_compute(const struct agxw_g17_job *job);
+int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
+                                          size_t bytes);
 int agxw_g15_job_needs_settle(const struct agxw_g17_job *job);
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
@@ -80,6 +91,9 @@ int agxw_g15_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expe
 
 void agxw_g15_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
                                  struct agxw_g17_stall_progress *out);
+
+uint32_t agxw_g15_job_copy_fault_work_regs(const struct agxw_g17_job *job, uint8_t *dst,
+                                           size_t dst_cap, uint32_t *out_cdm_len);
 
 #if defined(__cplusplus)
 }

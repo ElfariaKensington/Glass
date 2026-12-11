@@ -214,12 +214,39 @@ AppleUsb4SelectProfile(uint32_t ChipId)
 
 #define NHI_OPT_VALID               (1u << 31)
 #define NHI_OPT_RAW                 (1u << 30)
+#define NHI_OPT_E2E_FLOW_CONTROL    (1u << 28)
+#define NHI_RX_OPT_E2E_HOP_SHIFT    12u
 
+#define NHI_DESC_OVERRUN            (1u << 24)
 #define NHI_DESC_IRQ_EN             (1u << 23) /* RING_DESC_INTERRUPT (0x8 << 20) */
 #define NHI_DESC_REQ_STS            (1u << 22) /* RING_DESC_POSTED    (0x4 << 20) */
 #define NHI_DESC_COMPLETED          (1u << 21) /* RING_DESC_COMPLETED (0x2 << 20) */
+#define NHI_DESC_CRC_ERR            (1u << 20) /* RING_DESC_CRC_ERROR (0x1 << 20) */
 #define NHI_DESC_SOF_SHIFT          16u        /* [19:16] SOF PDF */
 #define NHI_DESC_EOF_SHIFT          12u        /* [15:12] EOF PDF */
+
+#define TB_TYPE_NHI                 0x000002u
+
+#define TBIP_DATA_RING_HOP          1u
+#define TBIP_LOCAL_TX_HOP           8u
+#define TBIP_PDF_FRAME_START        1u
+#define TBIP_PDF_FRAME_END          2u
+#define TBIP_TYPE_LOGIN             0u
+#define TBIP_TYPE_LOGIN_RESPONSE    1u
+#define TBIP_TYPE_LOGOUT            2u
+#define TBIP_TYPE_STATUS            3u
+#define TBNET_E2E                   (1u << 0)
+#define TBNET_MATCH_FRAGS_ID        (1u << 1)
+#define TBNET_64K_FRAMES            (1u << 2)
+
+#pragma pack(push, 1)
+typedef struct _TBIP_FRAME_HEADER {
+    uint32_t FrameSize;
+    uint16_t FrameIndex;
+    uint16_t FrameId;
+    uint32_t FrameCount;
+} TBIP_FRAME_HEADER;
+#pragma pack(pop)
 
 #define USB4_PDF_READ               1u
 #define USB4_PDF_WRITE              2u
@@ -386,8 +413,22 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;
     Ctx->GuestPortMask = hdr->GuestPortMask;
+    Ctx->ProxyUsb4PortMask = hdr->ProxyUsb4PortMask & hdr->GuestPortMask;
     Ctx->HandoffSections = hdr->SectionCount;
     Ctx->HandoffValid = TRUE;
+
+    (void)apple_usb4_extract_pcie_policy(Ctx->HandoffBase, (uint32_t)Ctx->HandoffLen,
+                                         Ctx->ChipId, &Ctx->PciePolicy,
+                                         &Ctx->PciePolicyFromHandoff);
+    USB4_LOG(DPFLTR_INFO_LEVEL,
+             "PCIe/eGPU policy (%s): iommu=%u rebar=%u dram=0x%llx+0x%llx p0_mmio64=0x%llx+0x%llx\n",
+             Ctx->PciePolicyFromHandoff ? "AUCT" : "default",
+             (unsigned)Ctx->PciePolicy.IommuMode,
+             (unsigned)Ctx->PciePolicy.ResizableBarEnable,
+             (unsigned long long)Ctx->PciePolicy.DramBase,
+             (unsigned long long)Ctx->PciePolicy.DramSize,
+             (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Base,
+             (unsigned long long)Ctx->PciePolicy.Ports[0].Mmio64Size);
     return TRUE;
 }
 
@@ -857,20 +898,42 @@ static NTSTATUS AcioDartAllocate(PAPPLE_USB4_PORT_STATE Port)
     Port->Dart.DmaPoolVirt = baseVa + 3u * USB4_DART_PAGE_SIZE;
     Port->Dart.DmaPoolPhys.QuadPart = (LONGLONG)(alignedPa + 3ULL * USB4_DART_PAGE_SIZE);
 
-    /* Partition 64 KiB DMA pool:
-     *   +0x0000: TX ring descriptors (16 * 16B = 256B)
-     *   +0x1000: RX ring descriptors (17 * 16B = 272B)
-     *   +0x4000: TX frame buffers (16 * 256B = 4 KiB)
-     *   +0x8000: RX frame buffers (17 * 256B = 4.25 KiB)
+    /* Partition 2144 KiB DMA pool (134 * 16 KiB pages, all in single L3 table):
+     *   +0x00000: Ring 0 TX descriptors (16 * 16B)
+     *   +0x01000: Ring 0 RX descriptors (17 * 16B)
+     *   +0x04000: Ring 0 TX frame buffers (16 * 256B)
+     *   +0x08000: Ring 0 RX frame buffers (17 * 256B)
+     *   +0x10000: Ring 1 TX descriptors (256 * 16B = 4 KiB)
+     *   +0x12000: Ring 1 RX descriptors (256 * 16B = 4 KiB)
+     *   +0x14000: Ring 1 TX data buffers (256 * 4096B = 1 MiB)
+     *   +0x114000: Ring 1 RX data buffers (256 * 4096B = 1 MiB)
      */
-    Port->TxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x0000u);
-    Port->TxRingIova = USB4_DMA_IOVA_BASE + 0x0000ULL;
-    Port->RxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x1000u);
-    Port->RxRingIova = USB4_DMA_IOVA_BASE + 0x1000ULL;
-    Port->TxBufs     = Port->Dart.DmaPoolVirt + 0x4000u;
-    Port->TxBufsIova = USB4_DMA_IOVA_BASE + 0x4000ULL;
-    Port->RxBufs     = Port->Dart.DmaPoolVirt + 0x8000u;
-    Port->RxBufsIova = USB4_DMA_IOVA_BASE + 0x8000ULL;
+    Port->TxRing         = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x0000u);
+    Port->TxRingIova     = USB4_DMA_IOVA_BASE + 0x0000ULL;
+    Port->RxRing         = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x1000u);
+    Port->RxRingIova     = USB4_DMA_IOVA_BASE + 0x1000ULL;
+    Port->TxBufs         = Port->Dart.DmaPoolVirt + 0x4000u;
+    Port->TxBufsIova     = USB4_DMA_IOVA_BASE + 0x4000ULL;
+    Port->RxBufs         = Port->Dart.DmaPoolVirt + 0x8000u;
+    Port->RxBufsIova     = USB4_DMA_IOVA_BASE + 0x8000ULL;
+
+    Port->DataTxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + USB4_DATA_RING_OFF);
+    Port->DataTxRingIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_RING_OFF;
+    Port->DataRxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + USB4_DATA_RING_OFF + 0x2000u);
+    Port->DataRxRingIova = USB4_DMA_IOVA_BASE + (uint64_t)(USB4_DATA_RING_OFF + 0x2000u);
+    Port->DataTxBufs     = Port->Dart.DmaPoolVirt + USB4_DATA_TX_BUFS_OFF;
+    Port->DataTxBufsIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_TX_BUFS_OFF;
+    Port->DataRxBufs     = Port->Dart.DmaPoolVirt + USB4_DATA_RX_BUFS_OFF;
+    Port->DataRxBufsIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_RX_BUFS_OFF;
+
+    if (!Port->RxAsmBuf) {
+        Port->RxAsmBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, USB4_TBIP_MAX_ETH_FRAME, APPLE_USB4_TAG);
+        if (!Port->RxAsmBuf) {
+            MmFreeContiguousMemory(Port->Dart.RawAlloc);
+            Port->Dart.RawAlloc = NULL;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
 
     Port->Dart.Allocated = TRUE;
     return STATUS_SUCCESS;
@@ -878,6 +941,10 @@ static NTSTATUS AcioDartAllocate(PAPPLE_USB4_PORT_STATE Port)
 
 static void AcioDartFree(PAPPLE_USB4_PORT_STATE Port)
 {
+    if (Port->RxAsmBuf) {
+        ExFreePoolWithTag(Port->RxAsmBuf, APPLE_USB4_TAG);
+        Port->RxAsmBuf = NULL;
+    }
     if (!Port->Dart.Allocated) {
         return;
     }
@@ -890,6 +957,259 @@ static void AcioDartFree(PAPPLE_USB4_PORT_STATE Port)
     Port->Dart.L3Virt = NULL;
     Port->Dart.DmaPoolVirt = NULL;
     Port->Dart.Allocated = FALSE;
+}
+
+/* -------------------------------------------------------------------------
+ * Thunderbolt PCIe IOMMU (dart-apciec) Slab Pool & eGPU ReBAR Bring-Up
+ * ------------------------------------------------------------------------- */
+
+typedef struct _USB4_MMIO_WINDOW_CTX {
+    volatile uint8_t *Base;
+    ULONG             Len;
+} USB4_MMIO_WINDOW_CTX;
+
+static uint32_t KernelMmioRead32(void *Ctx, uint32_t Offset)
+{
+    const USB4_MMIO_WINDOW_CTX *w = (const USB4_MMIO_WINDOW_CTX *)Ctx;
+    if (!w || !w->Base || Offset + 4u > w->Len) {
+        return 0xFFFFFFFFu;
+    }
+    return RegRead32(w->Base, Offset);
+}
+
+static void KernelMmioWrite32(void *Ctx, uint32_t Offset, uint32_t Value)
+{
+    const USB4_MMIO_WINDOW_CTX *w = (const USB4_MMIO_WINDOW_CTX *)Ctx;
+    if (!w || !w->Base || Offset + 4u > w->Len) {
+        return;
+    }
+    RegWrite32(w->Base, Offset, Value);
+}
+
+static int DartPoolAllocTable(void *Ctx, uint64_t **OutVa, uint64_t *OutPa)
+{
+    APPLE_USB4_DART_SLAB_POOL *pool = (APPLE_USB4_DART_SLAB_POOL *)Ctx;
+    if (!pool || !OutVa || !OutPa) {
+        return -1;
+    }
+
+    APPLE_USB4_DART_SLAB *slab = NULL;
+    if (pool->SlabCount > 0u) {
+        APPLE_USB4_DART_SLAB *tail = &pool->Slabs[pool->SlabCount - 1u];
+        if (tail->UsedTables < tail->TotalTables) {
+            slab = tail;
+        }
+    }
+
+    if (!slab) {
+        if (pool->SlabCount >= APPLE_USB4_DART_MAX_SLABS) {
+            return -1;
+        }
+        static const uint32_t kTryCounts[] = { APPLE_USB4_DART_SLAB_TABLES, 16u, 1u };
+        PHYSICAL_ADDRESS low, high, boundary;
+        low.QuadPart = 0;
+        high.QuadPart = 0x3FFFFFFFFFFLL; /* 42-bit Apple DART2 PA limit */
+        boundary.QuadPart = 0;
+
+        void    *raw = NULL;
+        uint32_t numTables = 0u;
+        for (ULONG k = 0; k < ARRAYSIZE(kTryCounts); k++) {
+            SIZE_T bytes = ((SIZE_T)kTryCounts[k] + 1u) * (SIZE_T)USB4_DART_APCIEC_PAGE_SIZE;
+            /* Normal Non-Cacheable (MmWriteCombined) guarantees hardware DART table
+             * walks immediately observe every PTE without CPU cache-clean races. */
+            raw = MmAllocateContiguousMemorySpecifyCache(bytes, low, high, boundary, MmWriteCombined);
+            if (raw) {
+                numTables = kTryCounts[k];
+                RtlZeroMemory(raw, bytes);
+                break;
+            }
+        }
+        if (!raw || numTables == 0u) {
+            return -1;
+        }
+
+        PHYSICAL_ADDRESS rawPa = MmGetPhysicalAddress(raw);
+        uint64_t alignedPa = ((uint64_t)rawPa.QuadPart + USB4_DART_APCIEC_PAGE_MASK) &
+                             ~USB4_DART_APCIEC_PAGE_MASK;
+        SIZE_T delta = (SIZE_T)(alignedPa - (uint64_t)rawPa.QuadPart);
+
+        slab = &pool->Slabs[pool->SlabCount++];
+        slab->RawAlloc    = raw;
+        slab->AlignedVa   = (uint8_t *)raw + delta;
+        slab->AlignedPa   = alignedPa;
+        slab->TotalTables = numTables;
+        slab->UsedTables  = 0u;
+    }
+
+    uint32_t idx = slab->UsedTables++;
+    *OutVa = (uint64_t *)(slab->AlignedVa + (SIZE_T)idx * (SIZE_T)USB4_DART_APCIEC_PAGE_SIZE);
+    *OutPa = slab->AlignedPa + (uint64_t)idx * USB4_DART_APCIEC_PAGE_SIZE;
+    return 0;
+}
+
+static uint64_t *DartPoolPaToVa(void *Ctx, uint64_t Pa)
+{
+    APPLE_USB4_DART_SLAB_POOL *pool = (APPLE_USB4_DART_SLAB_POOL *)Ctx;
+    if (!pool) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < pool->SlabCount; i++) {
+        APPLE_USB4_DART_SLAB *s = &pool->Slabs[i];
+        uint64_t span = (uint64_t)s->TotalTables * USB4_DART_APCIEC_PAGE_SIZE;
+        if (Pa >= s->AlignedPa && Pa < s->AlignedPa + span) {
+            return (uint64_t *)(s->AlignedVa + (SIZE_T)(Pa - s->AlignedPa));
+        }
+    }
+    return NULL;
+}
+
+static void DartPoolFlushCache(void *Ctx, void *Va, size_t Size)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    UNREFERENCED_PARAMETER(Va);
+    UNREFERENCED_PARAMETER(Size);
+    KeMemoryBarrier();
+}
+
+static void DartSlabPoolFreeAll(APPLE_USB4_DART_SLAB_POOL *Pool)
+{
+    if (!Pool) {
+        return;
+    }
+    for (uint32_t i = 0; i < Pool->SlabCount; i++) {
+        if (Pool->Slabs[i].RawAlloc) {
+            MmFreeContiguousMemory(Pool->Slabs[i].RawAlloc);
+            Pool->Slabs[i].RawAlloc = NULL;
+        }
+    }
+    RtlZeroMemory(Pool, sizeof(*Pool));
+}
+
+static void AcioPcieBringUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
+{
+    if (Port->ApciecIntr2Axi != NULL) {
+        /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
+        RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
+        KeMemoryBarrier();
+    }
+
+    /* Apply live iBoot ADT tunables for APCIEC fabric & dart-apciec */
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_RC, (uint16_t)Port->PortIndex,
+                              Port->ApciecRc, Port->ApciecRcLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_FABRIC, (uint16_t)Port->PortIndex,
+                              Port->ApciecFabric, Port->ApciecFabricLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_DEBUG, (uint16_t)Port->PortIndex,
+                              Port->ApciecDebug, Port->ApciecDebugLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_APCIEC_PORT0_CFG, (uint16_t)Port->PortIndex,
+                              Port->ApciecPort0, Port->ApciecPort0Len);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_DART_APCIEC, (uint16_t)Port->PortIndex,
+                              Port->DartApciec, Port->DartApciecLen);
+
+    /* Configure dart-apciec Thunderbolt PCIe IOMMU per UEFI TbtIommuMode policy */
+    if (Port->DartApciec != NULL && Port->DartApciecLen >= 0x1800u) {
+        static const APPLE_USB4_DART_TABLE_OPS kTableOps = {
+            DartPoolAllocTable,
+            DartPoolPaToVa,
+            DartPoolFlushCache,
+        };
+        static const APPLE_USB4_MMIO_OPS kMmioOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+
+        uint8_t reqMode = Ctx->PciePolicy.IommuMode;
+        uint32_t p3 = RegRead32(Port->DartApciec, USB4_DART_REG_PARAMS3);
+        uint8_t vaWidth = (uint8_t)((p3 >> 16) & 0x3Fu);
+        uint8_t paWidth = (uint8_t)((p3 >> 24) & 0x3Fu);
+        if (vaWidth == 0u) vaWidth = 42u;
+        if (paWidth == 0u) paWidth = 42u;
+
+        if ((reqMode == AURA_USB4_IOMMU_IDENTITY || reqMode == AURA_USB4_IOMMU_BYPASS) &&
+            !Ctx->SharedIdentityReady) {
+            uint64_t dramBase = Ctx->PciePolicy.DramBase;
+            uint64_t dramSize = Ctx->PciePolicy.DramSize;
+            if (dramBase == 0ULL) dramBase = 0x0000010000000000ULL;
+            if (dramSize == 0ULL) dramSize = 0x0000000400000000ULL; /* 16 GiB safe fallback */
+            if (apple_usb4_dart_build_identity_domain(&kTableOps, &Ctx->DartPool,
+                                                      dramBase, dramSize, paWidth, vaWidth,
+                                                      &Ctx->SharedIdentityDomain) == USB4_PCIE_OK) {
+                Ctx->SharedIdentityReady = TRUE;
+                USB4_LOG(DPFLTR_INFO_LEVEL,
+                         "dart-apciec shared %u-level identity map built (root=0x%llx tables=%u pages=%llu)\n",
+                         Ctx->SharedIdentityDomain.FourLevel ? 4u : 3u,
+                         (unsigned long long)Ctx->SharedIdentityDomain.RootPa,
+                         Ctx->SharedIdentityDomain.TablesAllocated,
+                         (unsigned long long)Ctx->SharedIdentityDomain.MappedPages);
+            } else {
+                USB4_LOG(DPFLTR_ERROR_LEVEL, "dart-apciec identity map allocation failed!\n");
+            }
+        }
+
+        if (reqMode == AURA_USB4_IOMMU_STRICT && !Port->DartApciecStrictReady) {
+            uint8_t fourLevel = (vaWidth > 36u) ? 1u : 0u;
+            if (apple_usb4_dart_init_strict_domain(&kTableOps, &Ctx->DartPool,
+                                                   fourLevel, paWidth, vaWidth,
+                                                   &Port->DartApciecStrictDomain) == USB4_PCIE_OK) {
+                Port->DartApciecStrictReady = TRUE;
+            }
+        }
+
+        USB4_MMIO_WINDOW_CTX dartCtx = { Port->DartApciec, Port->DartApciecLen };
+        int drc = apple_usb4_dart_apciec_configure(
+                      &kMmioOps, &dartCtx, (uint32_t)Port->DartApciecLen, reqMode,
+                      Ctx->SharedIdentityReady ? &Ctx->SharedIdentityDomain : NULL,
+                      Port->DartApciecStrictReady ? &Port->DartApciecStrictDomain : NULL,
+                      &Port->DartApciecState);
+        USB4_LOG(DPFLTR_INFO_LEVEL,
+                 "port%u: dart-apciec IOMMU rc=%d req=%u active=%u on=%u fb=%u %uL sids=%u mapped=%lluMiB\n",
+                 Port->PortIndex, drc,
+                 (unsigned)Port->DartApciecState.RequestedMode,
+                 (unsigned)Port->DartApciecState.ActiveMode,
+                 (unsigned)Port->DartApciecState.Active,
+                 (unsigned)Port->DartApciecState.BypassFallback,
+                 Port->DartApciecState.FourLevel ? 4u : 3u,
+                 Port->DartApciecState.NumSids,
+                 (unsigned long long)Port->DartApciecState.MappedMiB);
+    }
+
+    /* Enumerate PCIe ECAM, identify Thunderbolt eGPUs (Class 0x03), and negotiate ReBAR (Cap 0x0015) */
+    if (Port->ApciecEcam != NULL && Port->ApciecEcamLen >= 0x100000u) {
+        static const APPLE_USB4_MMIO_OPS kEcamOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+        USB4_MMIO_WINDOW_CTX ecamCtx = { Port->ApciecEcam, Port->ApciecEcamLen };
+        const AURA_USB4_PORT_PCI_WINDOWS *pwin =
+            (Port->PortIndex < AURA_USB4_MAX_POLICY_PORTS)
+                ? &Ctx->PciePolicy.Ports[Port->PortIndex]
+                : NULL;
+
+        (void)apple_usb4_pcie_enumerate_and_configure(
+                  &kEcamOps, &ecamCtx, (uint32_t)Port->ApciecEcamLen,
+                  pwin, Ctx->PciePolicy.ResizableBarEnable, &Port->PcieEnum);
+        Port->PcieRootId       = Port->PcieEnum.RootId;
+        Port->PcieDownstreamId = Port->PcieEnum.DownstreamId;
+        Port->PcieLinkUp       = Port->PcieEnum.LinkUp;
+
+        if (Port->PcieEnum.EgpuPresent) {
+            USB4_LOG(DPFLTR_INFO_LEVEL,
+                     "port%u: Thunderbolt eGPU %04x:%04x (bdf=%02x:%02x.%u class=0x%06x) ReBAR(pol=%u cap=%u active=%u BAR%u=%uMiB/max=%uMiB @0x%llx)\n",
+                     Port->PortIndex,
+                     (unsigned)Port->PcieEnum.EgpuVendorId,
+                     (unsigned)Port->PcieEnum.EgpuDeviceId,
+                     (unsigned)((Port->PcieEnum.EgpuBdf >> 8) & 0xFFu),
+                     (unsigned)((Port->PcieEnum.EgpuBdf >> 3) & 0x1Fu),
+                     (unsigned)(Port->PcieEnum.EgpuBdf & 0x7u),
+                     Port->PcieEnum.EgpuClassCode,
+                     (unsigned)Port->PcieEnum.RebarPolicyEnabled,
+                     (unsigned)Port->PcieEnum.EgpuRebarSupported,
+                     (unsigned)Port->PcieEnum.EgpuRebarActive,
+                     (unsigned)Port->PcieEnum.EgpuRebarBarIndex,
+                     Port->PcieEnum.EgpuRebarBarSizeMiB,
+                     Port->PcieEnum.EgpuRebarMaxSupportedMiB,
+                     (unsigned long long)Port->PcieEnum.EgpuVramBarBase);
+        }
+    }
 }
 
 static void AcioDartFlushAll(volatile uint8_t *DartBase, uint32_t VerMaj, uint32_t VerMin)
@@ -1064,11 +1384,14 @@ static NTSTATUS AcioNhiStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_ST
     return STATUS_SUCCESS;
 }
 
+static void AcioNhiDataStop(PAPPLE_USB4_PORT_STATE Port, BOOLEAN DisableHops);
+
 static void AcioNhiStop(PAPPLE_USB4_PORT_STATE Port)
 {
     if (!Port->NhiActive || !Port->Nhi) {
         return;
     }
+    AcioNhiDataStop(Port, FALSE);
     RegWrite32(Port->Nhi, NHI_IRQ_ENABLE, 0u);
     RegWrite32(Port->Nhi, NHI_TX_RING_BASE + NHI_RING_OPTIONS, 0u);
     RegWrite32(Port->Nhi, NHI_RX_RING_BASE + NHI_RING_OPTIONS, 0u);
@@ -1193,8 +1516,37 @@ static void Usb4SendWords(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, const uint32
 
 /* XDomain Discovery Protocol (XDP) UUID: b638d70e-42ff-40bb-97c2-90e2c0b2ff07 (LE u32 words) */
 static const uint32_t gXdpProtoUuid[4] = { 0x0ed738b6u, 0xbb40ff42u, 0xe290c297u, 0x07ffb2c0u };
+/* ThunderboltIP / USB4NET protocol UUID: 798f589e-3616-8a47-97c6-5664a920c8dd (LE u32 words) */
+static const uint32_t gTbIpSvcUuid[4]  = { 0x9e588f79u, 0x478a1636u, 0x6456c697u, 0xddc820a9u };
 /* Local Aurora Windows 11 Domain UUID (intentionally high in both byte/word orders so peer drives bonding) */
 static const uint32_t gLocalDomainUuid[4] = { 0xf8f8f8f8u, 0xf8134e55u, 0x90a1b2c3u, 0xd4e5f607u };
+
+/* XDomain root property block advertising ThunderboltIP / USB4NET ("network" directory).
+ * Exact packed layout verified against Linux drivers/thunderbolt/test.c:2646-2700. */
+static const uint32_t gLocalPropBlock[] = {
+    0x55584401u, /* "UXD" v1 */
+    0x0000001cu, /* Root dir len = 7 entries * 4 dwords = 28 */
+    0x76656e64u, 0x6f726964u, 0x76000001u, 0x00001d6bu, /* vendorid (imm) = 0x1d6b */
+    0x76656e64u, 0x6f726964u, 0x74000003u, 0x0000001eu, /* vendorid (text @ 30, len 3) */
+    0x64657669u, 0x63656964u, 0x76000001u, 0x00000004u, /* deviceid (imm) = 0x0004 */
+    0x64657669u, 0x63656964u, 0x74000003u, 0x00000021u, /* deviceid (text @ 33, len 3) */
+    0x64657669u, 0x63657276u, 0x76000001u, 0x80000100u, /* devicerv (imm) */
+    0x6d617868u, 0x6f706964u, 0x76000001u, 0x0000000fu, /* maxhopid (imm) = 15 */
+    0x6e657477u, 0x6f726b00u, 0x44000014u, 0x00000025u, /* network (dir @ 37, len 20) */
+    0x4175726fu, 0x72610000u, 0x00000000u,              /* "Aurora" */
+    0x57696e64u, 0x6f777331u, 0x31000000u,              /* "Windows11" */
+    0x00000000u,                                        /* dir padding */
+    0xca8961c6u, 0x9541ce1cu, 0x5949b8bdu, 0x4f5a5f2eu, /* tbnet_dir_uuid */
+    0x70727463u, 0x69640000u, 0x76000001u, 0x00000001u, /* prtcid   = 1 */
+    0x70727463u, 0x76657273u, 0x76000001u, 0x00000001u, /* prtcvers = 1 */
+    0x70727463u, 0x72657673u, 0x76000001u, 0x00000001u, /* prtcrevs = 1 */
+    0x70727463u, 0x73746e73u, 0x76000001u, (TBNET_E2E | TBNET_MATCH_FRAGS_ID), /* prtcstns = 0x3 */
+};
+
+static BOOLEAN UuidEq4(const uint32_t a[4], const uint32_t b[4])
+{
+    return (a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]) ? TRUE : FALSE;
+}
 
 static void Usb4SendXDomainUuidReq(PAPPLE_USB4_PORT_STATE Port)
 {
@@ -1210,6 +1562,253 @@ static void Usb4SendXDomainUuidReq(PAPPLE_USB4_PORT_STATE Port)
     Usb4SendWords(Port, USB4_PDF_XDOMAIN_REQ, w, 8u);
 }
 
+static void Usb4SendXDomainPropsChanged(PAPPLE_USB4_PORT_STATE Port)
+{
+    uint32_t w[12];
+    uint32_t seq = (uint32_t)(Port->TbIpSeq++ & 0x3u);
+    w[0] = 0u;
+    w[1] = (uint32_t)Port->HostLanePort;
+    w[2] = (seq << 27) | 9u;
+    w[3] = gXdpProtoUuid[0];
+    w[4] = gXdpProtoUuid[1];
+    w[5] = gXdpProtoUuid[2];
+    w[6] = gXdpProtoUuid[3];
+    w[7] = 5u; /* PROPERTIES_CHANGED_REQUEST */
+    w[8]  = gLocalDomainUuid[0];
+    w[9]  = gLocalDomainUuid[1];
+    w[10] = gLocalDomainUuid[2];
+    w[11] = gLocalDomainUuid[3];
+    Usb4SendWords(Port, USB4_PDF_XDOMAIN_REQ, w, 12u);
+}
+
+static void Usb4SendXDomainPropsReq(PAPPLE_USB4_PORT_STATE Port, uint16_t Offset)
+{
+    uint32_t w[17];
+    uint32_t seq = (uint32_t)(Port->TbIpSeq++ & 0x3u);
+    w[0] = 0u;
+    w[1] = (uint32_t)Port->HostLanePort;
+    w[2] = (seq << 27) | 14u;
+    w[3] = gXdpProtoUuid[0];
+    w[4] = gXdpProtoUuid[1];
+    w[5] = gXdpProtoUuid[2];
+    w[6] = gXdpProtoUuid[3];
+    w[7] = 3u; /* PROPERTIES_REQUEST */
+    w[8]  = gLocalDomainUuid[0];
+    w[9]  = gLocalDomainUuid[1];
+    w[10] = gLocalDomainUuid[2];
+    w[11] = gLocalDomainUuid[3];
+    w[12] = Port->PeerUuid[0];
+    w[13] = Port->PeerUuid[1];
+    w[14] = Port->PeerUuid[2];
+    w[15] = Port->PeerUuid[3];
+    w[16] = (uint32_t)Offset; /* low16 = offset, high16 = reserved(0) */
+    Port->LastXdpPropsReqUs = NowUs();
+    Usb4SendWords(Port, USB4_PDF_XDOMAIN_REQ, w, 17u);
+}
+
+static void Usb4SendTbIpLogin(PAPPLE_USB4_PORT_STATE Port)
+{
+    uint32_t w[23];
+    RtlZeroMemory(w, sizeof(w));
+    uint32_t seq = (uint32_t)(Port->TbIpSeq++ & 0x3u);
+    w[0] = 0u;
+    w[1] = (uint32_t)Port->HostLanePort;
+    w[2] = (seq << 27) | 20u; /* (92 - 12) / 4 = 20 */
+    w[3] = gTbIpSvcUuid[0];
+    w[4] = gTbIpSvcUuid[1];
+    w[5] = gTbIpSvcUuid[2];
+    w[6] = gTbIpSvcUuid[3];
+    w[7]  = gLocalDomainUuid[0];
+    w[8]  = gLocalDomainUuid[1];
+    w[9]  = gLocalDomainUuid[2];
+    w[10] = gLocalDomainUuid[3];
+    w[11] = Port->PeerUuid[0];
+    w[12] = Port->PeerUuid[1];
+    w[13] = Port->PeerUuid[2];
+    w[14] = Port->PeerUuid[3];
+    w[15] = TBIP_TYPE_LOGIN;
+    w[16] = ++Port->TbIpCmdId;
+    w[17] = 1u; /* TBIP_LOGIN_PROTO_VERSION */
+    w[18] = (uint32_t)Port->LocalTxHop;
+    Port->LastTbIpLoginUs = NowUs();
+    /* ThunderboltIP uses PDF=7 (USB4_PDF_XDOMAIN_RESP) for both requests and responses */
+    Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, w, 23u);
+}
+
+static void Usb4SendTbIpLoginResp(PAPPLE_USB4_PORT_STATE Port, uint32_t RouteHi, uint32_t RouteLo,
+                                  uint32_t Seq, uint32_t CommandId)
+{
+    uint32_t w[25];
+    RtlZeroMemory(w, sizeof(w));
+    w[0] = RouteHi;
+    w[1] = RouteLo;
+    w[2] = ((Seq & 0x3u) << 27) | 22u; /* (100 - 12) / 4 = 22 */
+    w[3] = gTbIpSvcUuid[0];
+    w[4] = gTbIpSvcUuid[1];
+    w[5] = gTbIpSvcUuid[2];
+    w[6] = gTbIpSvcUuid[3];
+    w[7]  = gLocalDomainUuid[0];
+    w[8]  = gLocalDomainUuid[1];
+    w[9]  = gLocalDomainUuid[2];
+    w[10] = gLocalDomainUuid[3];
+    w[11] = Port->PeerUuid[0];
+    w[12] = Port->PeerUuid[1];
+    w[13] = Port->PeerUuid[2];
+    w[14] = Port->PeerUuid[3];
+    w[15] = TBIP_TYPE_LOGIN_RESPONSE;
+    w[16] = CommandId;
+    w[17] = 0u; /* status = OK */
+    /* Wire order matches macOS AppleThunderboltIP: network byte order (mac[0..3], mac[4..5]<<16) */
+    w[18] = ((uint32_t)Port->LocalMac[0] << 24) | ((uint32_t)Port->LocalMac[1] << 16) |
+            ((uint32_t)Port->LocalMac[2] << 8)  | (uint32_t)Port->LocalMac[3];
+    w[19] = ((uint32_t)Port->LocalMac[4] << 24) | ((uint32_t)Port->LocalMac[5] << 16);
+    w[20] = 6u; /* ETH_ALEN */
+    Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, w, 25u);
+}
+
+static void Usb4SendTbIpStatus(PAPPLE_USB4_PORT_STATE Port, uint32_t RouteHi, uint32_t RouteLo,
+                               uint32_t Seq, uint32_t CommandId, uint32_t StatusVal)
+{
+    uint32_t w[18];
+    RtlZeroMemory(w, sizeof(w));
+    w[0] = RouteHi;
+    w[1] = RouteLo;
+    w[2] = ((Seq & 0x3u) << 27) | 15u; /* (72 - 12) / 4 = 15 */
+    w[3] = gTbIpSvcUuid[0];
+    w[4] = gTbIpSvcUuid[1];
+    w[5] = gTbIpSvcUuid[2];
+    w[6] = gTbIpSvcUuid[3];
+    w[7]  = gLocalDomainUuid[0];
+    w[8]  = gLocalDomainUuid[1];
+    w[9]  = gLocalDomainUuid[2];
+    w[10] = gLocalDomainUuid[3];
+    w[11] = Port->PeerUuid[0];
+    w[12] = Port->PeerUuid[1];
+    w[13] = Port->PeerUuid[2];
+    w[14] = Port->PeerUuid[3];
+    w[15] = TBIP_TYPE_STATUS;
+    w[16] = CommandId;
+    w[17] = StatusVal;
+    Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, w, 18u);
+}
+
+static void Usb4ParsePeerPropsBlock(PAPPLE_USB4_PORT_STATE Port)
+{
+    const uint32_t *b = Port->XDomainPeerProps;
+    uint32_t n = Port->XDomainPeerPropsLen;
+    if (n < 6u || b[0] != 0x55584401u) {
+        return;
+    }
+    uint32_t rootLen = b[1];
+    if (2u + rootLen > n) {
+        rootLen = n - 2u;
+    }
+    for (uint32_t off = 2u; off + 4u <= 2u + rootLen; off += 4u) {
+        uint32_t kh = b[off + 0u];
+        uint32_t kl = b[off + 1u];
+        uint32_t tl = b[off + 2u];
+        uint32_t val = b[off + 3u];
+        uint8_t type = (uint8_t)(tl >> 24);
+        uint16_t len = (uint16_t)(tl & 0xFFFFu);
+        if (type == 0x44u /* DIRECTORY */ && kh == 0x6e657477u && kl == 0x6f726b00u /* "network" */ &&
+            val + len <= n && len >= 4u) {
+            /* Match by key="network" + prtcid==1 (macOS uses a per-boot directory UUID) */
+            uint32_t prtcId = 0u, prtcVers = 0u, prtcStns = 0u;
+            for (uint32_t d = val + 4u; d + 4u <= val + len; d += 4u) {
+                if ((b[d + 2u] >> 24) != 0x76u) continue;
+                if (b[d + 0u] == 0x70727463u && b[d + 1u] == 0x69640000u) prtcId = b[d + 3u];
+                else if (b[d + 0u] == 0x70727463u && b[d + 1u] == 0x76657273u) prtcVers = b[d + 3u];
+                else if (b[d + 0u] == 0x70727463u && b[d + 1u] == 0x73746e73u) prtcStns = b[d + 3u];
+            }
+            if (prtcId == 1u && (prtcVers == 1u || prtcVers == 0u)) {
+                Port->PeerHasNetwork = TRUE;
+                Port->PeerPrtcstns = prtcStns;
+                USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: peer XDomain advertises network service (prtcstns=0x%x)\n",
+                         Port->PortIndex, Port->PeerPrtcstns);
+                break;
+            }
+        }
+    }
+}
+
+static void Usb4HandleTbIpPacket(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wire, uint32_t Len)
+{
+    if (Len < 72u) { /* 17 header dwords + CRC */
+        return;
+    }
+    uint32_t routeHi = ReadBe32(Wire + 0u) & 0x7FFFFFFFu;
+    uint32_t routeLo = ReadBe32(Wire + 4u);
+    uint32_t lenSn   = ReadBe32(Wire + 8u);
+    uint32_t seq     = (lenSn >> 27) & 0x3u;
+    uint32_t initUuid[4];
+    initUuid[0] = ReadBe32(Wire + 28u);
+    initUuid[1] = ReadBe32(Wire + 32u);
+    initUuid[2] = ReadBe32(Wire + 36u);
+    initUuid[3] = ReadBe32(Wire + 40u);
+    uint32_t type  = ReadBe32(Wire + 60u);
+    uint32_t cmdId = ReadBe32(Wire + 64u);
+
+    if (Port->PeerUuid[0] == 0 && Port->PeerUuid[1] == 0) {
+        Port->PeerUuid[0] = initUuid[0];
+        Port->PeerUuid[1] = initUuid[1];
+        Port->PeerUuid[2] = initUuid[2];
+        Port->PeerUuid[3] = initUuid[3];
+    }
+
+    if (type == TBIP_TYPE_LOGIN && Len >= 80u) {
+        uint32_t remoteHop = ReadBe32(Wire + 72u);
+        Port->TbIpLoginRxCount++;
+        Port->DiagLoginRx[0] = Len;
+        Port->DiagLoginRx[1] = routeLo;
+        Port->DiagLoginRx[2] = (seq << 24) | (cmdId & 0xFFFFFFu);
+        Port->DiagLoginRx[3] = remoteHop;
+        if (remoteHop >= 8u && remoteHop <= 31u) {
+            Port->RemoteTxHop = (uint8_t)remoteHop;
+            Port->TbIpLoginReceived = TRUE;
+            Port->PeerHasNetwork = TRUE;
+            Usb4SendTbIpLoginResp(Port, routeHi, routeLo, seq, cmdId);
+            USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP_LOGIN received (remoteTxHop=%u), sent LOGIN_RESPONSE\n",
+                     Port->PortIndex, remoteHop);
+            if (!Port->TbIpLoginSent) {
+                Usb4SendTbIpLogin(Port);
+            }
+        }
+    } else if (type == TBIP_TYPE_LOGIN_RESPONSE && Len >= 88u) {
+        uint32_t st = ReadBe32(Wire + 68u);
+        uint32_t mac0 = ReadBe32(Wire + 72u);
+        uint32_t mac1 = ReadBe32(Wire + 76u);
+        uint32_t macLen = ReadBe32(Wire + 80u);
+        Port->TbIpLoginRespRxCount++;
+        Port->DiagLoginRespRx[0] = Len;
+        Port->DiagLoginRespRx[1] = st;
+        Port->DiagLoginRespRx[2] = mac0;
+        Port->DiagLoginRespRx[3] = mac1;
+        Port->DiagLoginRespMacLen = macLen;
+        if (st == 0u) {
+            Port->PeerMac[0] = (uint8_t)((mac0 >> 24) & 0xFFu);
+            Port->PeerMac[1] = (uint8_t)((mac0 >> 16) & 0xFFu);
+            Port->PeerMac[2] = (uint8_t)((mac0 >> 8) & 0xFFu);
+            Port->PeerMac[3] = (uint8_t)(mac0 & 0xFFu);
+            Port->PeerMac[4] = (uint8_t)((mac1 >> 24) & 0xFFu);
+            Port->PeerMac[5] = (uint8_t)((mac1 >> 16) & 0xFFu);
+            Port->TbIpLoginSent = TRUE;
+            USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP_LOGIN_RESPONSE OK (peerMac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
+                     Port->PortIndex, Port->PeerMac[0], Port->PeerMac[1], Port->PeerMac[2],
+                     Port->PeerMac[3], Port->PeerMac[4], Port->PeerMac[5]);
+        }
+    } else if (type == TBIP_TYPE_LOGOUT) {
+        Port->TbIpLogoutRxCount++;
+        Usb4SendTbIpStatus(Port, routeHi, routeLo, seq, cmdId, 0u);
+        AcioNhiDataStop(Port, TRUE);
+        Port->TbIpLoginSent = FALSE;
+        Port->TbIpLoginReceived = FALSE;
+        Port->TbIpState = APPLE_USB4_TBIP_DISCOVERING;
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: TBIP_LOGOUT received, torn down Ring 1\n", Port->PortIndex);
+    } else if (type == TBIP_TYPE_STATUS) {
+        Port->TbIpStatusRxCount++;
+    }
+}
+
 static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wire, uint32_t Len)
 {
     if (Len < 36u) { /* 8 header/type dwords + CRC */
@@ -1219,20 +1818,26 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
     uint32_t routeLo = ReadBe32(Wire + 4u);
     uint32_t lenSn   = ReadBe32(Wire + 8u);
     uint32_t seq     = (lenSn >> 27) & 0x3u;
-    uint32_t pUuid0  = ReadBe32(Wire + 12u);
-    uint32_t pUuid1  = ReadBe32(Wire + 16u);
-    uint32_t pUuid2  = ReadBe32(Wire + 20u);
-    uint32_t pUuid3  = ReadBe32(Wire + 24u);
+    uint32_t pUuid[4];
+    pUuid[0] = ReadBe32(Wire + 12u);
+    pUuid[1] = ReadBe32(Wire + 16u);
+    pUuid[2] = ReadBe32(Wire + 20u);
+    pUuid[3] = ReadBe32(Wire + 24u);
     uint32_t xdpType = ReadBe32(Wire + 28u);
 
-    uint32_t rsp[16];
+    if (UuidEq4(pUuid, gTbIpSvcUuid)) {
+        Usb4HandleTbIpPacket(Port, Wire, Len);
+        return;
+    }
+
+    uint32_t rsp[64];
     RtlZeroMemory(rsp, sizeof(rsp));
     rsp[0] = routeHi;
     rsp[1] = routeLo;
-    rsp[3] = pUuid0;
-    rsp[4] = pUuid1;
-    rsp[5] = pUuid2;
-    rsp[6] = pUuid3;
+    rsp[3] = pUuid[0];
+    rsp[4] = pUuid[1];
+    rsp[5] = pUuid[2];
+    rsp[6] = pUuid[3];
 
     if (xdpType == 1u || xdpType == 12u) { /* UUID_REQUEST_OLD / UUID_REQUEST */
         rsp[2] = (seq << 27) | 11u;
@@ -1244,6 +1849,60 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
         rsp[12] = routeHi;
         rsp[13] = routeLo;
         Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 14u);
+    } else if (xdpType == 3u && Len >= 72u) { /* PROPERTIES_REQUEST */
+        uint32_t srcUuid[4], dstUuid[4];
+        srcUuid[0] = ReadBe32(Wire + 32u);
+        srcUuid[1] = ReadBe32(Wire + 36u);
+        srcUuid[2] = ReadBe32(Wire + 40u);
+        srcUuid[3] = ReadBe32(Wire + 44u);
+        dstUuid[0] = ReadBe32(Wire + 48u);
+        dstUuid[1] = ReadBe32(Wire + 52u);
+        dstUuid[2] = ReadBe32(Wire + 56u);
+        dstUuid[3] = ReadBe32(Wire + 60u);
+        uint16_t reqOff = (uint16_t)(ReadBe32(Wire + 64u) & 0xFFFFu);
+        uint32_t totalDwords = ARRAYSIZE(gLocalPropBlock);
+
+        if (Port->PeerUuid[0] == 0 && Port->PeerUuid[1] == 0) {
+            Port->PeerUuid[0] = srcUuid[0];
+            Port->PeerUuid[1] = srcUuid[1];
+            Port->PeerUuid[2] = srcUuid[2];
+            Port->PeerUuid[3] = srcUuid[3];
+        }
+
+        if (!UuidEq4(dstUuid, gLocalDomainUuid)) {
+            rsp[2] = (seq << 27) | 6u;
+            rsp[7] = 7u; /* ERROR_RESPONSE */
+            rsp[8] = 2u; /* ERROR_UNKNOWN_DOMAIN */
+            Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 9u);
+            return;
+        }
+        if (reqOff >= totalDwords) {
+            rsp[2] = (seq << 27) | 6u;
+            rsp[7] = 7u; /* ERROR_RESPONSE */
+            rsp[8] = 1u; /* ERROR_UNKNOWN_PACKET */
+            Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 9u);
+            return;
+        }
+        uint32_t chunk = totalDwords - reqOff;
+        if (chunk > 44u) {
+            chunk = 44u; /* (18 + 44 + 1) * 4 = 252B <= 256B control frame */
+        }
+        rsp[2] = (seq << 27) | (15u + chunk);
+        rsp[7] = 4u; /* PROPERTIES_RESPONSE */
+        rsp[8]  = gLocalDomainUuid[0];
+        rsp[9]  = gLocalDomainUuid[1];
+        rsp[10] = gLocalDomainUuid[2];
+        rsp[11] = gLocalDomainUuid[3];
+        rsp[12] = srcUuid[0];
+        rsp[13] = srcUuid[1];
+        rsp[14] = srcUuid[2];
+        rsp[15] = srcUuid[3];
+        rsp[16] = ((uint32_t)totalDwords << 16) | (uint32_t)reqOff;
+        rsp[17] = 1u; /* generation */
+        for (uint32_t i = 0; i < chunk; i++) {
+            rsp[18u + i] = gLocalPropBlock[reqOff + i];
+        }
+        Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 18u + chunk);
     } else if (xdpType == 15u) { /* LINK_STATE_STATUS_REQUEST */
         uint8_t slw = (uint8_t)((Port->LaneCs0 >> 20) & 0x3Fu);
         uint8_t sls = (uint8_t)((Port->LaneCs0 >> 16) & 0xFu);
@@ -1271,9 +1930,17 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
         rsp[8] = 0u;  /* status = OK */
         Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 9u);
     } else if (xdpType == 5u) { /* PROPERTIES_CHANGED_REQUEST */
+        if (Len >= 52u && Port->PeerUuid[0] == 0 && Port->PeerUuid[1] == 0) {
+            Port->PeerUuid[0] = ReadBe32(Wire + 32u);
+            Port->PeerUuid[1] = ReadBe32(Wire + 36u);
+            Port->PeerUuid[2] = ReadBe32(Wire + 40u);
+            Port->PeerUuid[3] = ReadBe32(Wire + 44u);
+        }
         rsp[2] = (seq << 27) | 5u;
         rsp[7] = 6u; /* PROPERTIES_CHANGED_RESPONSE */
         Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 8u);
+        Port->XDomainPeerPropsQueried = FALSE;
+        Port->XDomainPeerPropsOffset = 0u;
     } else {
         rsp[2] = (seq << 27) | 6u;
         rsp[7] = 7u; /* ERROR_RESPONSE */
@@ -1290,15 +1957,46 @@ static void Usb4HandleUnsolicitedRx(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, co
         Port->PeerIsXDomain = 1u;
         Port->PeerPresent = 1u;
         Usb4HandleXDomainReq(Port, Wire, Len);
-    } else if (Pdf == USB4_PDF_XDOMAIN_RESP && Len >= 52u) {
-        uint32_t xdpType = ReadBe32(Wire + 28u);
-        if (xdpType == 2u) { /* UUID_RESPONSE: capture peer domain UUID */
+    } else if (Pdf == USB4_PDF_XDOMAIN_RESP && Len >= 36u) {
+        uint32_t pUuid[4];
+        pUuid[0] = ReadBe32(Wire + 12u);
+        pUuid[1] = ReadBe32(Wire + 16u);
+        pUuid[2] = ReadBe32(Wire + 20u);
+        pUuid[3] = ReadBe32(Wire + 24u);
+        if (UuidEq4(pUuid, gTbIpSvcUuid)) {
             Port->PeerIsXDomain = 1u;
             Port->PeerPresent = 1u;
-            Port->PeerUuid[0] = ReadBe32(Wire + 32u);
-            Port->PeerUuid[1] = ReadBe32(Wire + 36u);
-            Port->PeerUuid[2] = ReadBe32(Wire + 40u);
-            Port->PeerUuid[3] = ReadBe32(Wire + 44u);
+            Usb4HandleTbIpPacket(Port, Wire, Len);
+            return;
+        }
+        if (UuidEq4(pUuid, gXdpProtoUuid)) {
+            uint32_t xdpType = ReadBe32(Wire + 28u);
+            if (xdpType == 2u && Len >= 52u) { /* UUID_RESPONSE */
+                Port->PeerIsXDomain = 1u;
+                Port->PeerPresent = 1u;
+                Port->PeerUuid[0] = ReadBe32(Wire + 32u);
+                Port->PeerUuid[1] = ReadBe32(Wire + 36u);
+                Port->PeerUuid[2] = ReadBe32(Wire + 40u);
+                Port->PeerUuid[3] = ReadBe32(Wire + 44u);
+            } else if (xdpType == 4u && Len >= 76u) { /* PROPERTIES_RESPONSE */
+                uint32_t offLen = ReadBe32(Wire + 64u);
+                uint16_t off = (uint16_t)(offLen & 0xFFFFu);
+                uint16_t dataLen = (uint16_t)(offLen >> 16);
+                uint32_t payloadDwords = (Len >= 76u) ? ((Len - 76u) / 4u) : 0u; /* 18 hdr dwords + 1 crc = 76B */
+                if (dataLen > 0 && dataLen <= ARRAYSIZE(Port->XDomainPeerProps) && off == Port->XDomainPeerPropsOffset) {
+                    Port->XDomainPeerPropsLen = dataLen;
+                    for (uint32_t i = 0; i < payloadDwords && (off + i) < dataLen; i++) {
+                        Port->XDomainPeerProps[off + i] = ReadBe32(Wire + 72u + 4u * i);
+                    }
+                    Port->XDomainPeerPropsOffset = off + payloadDwords;
+                    if (Port->XDomainPeerPropsOffset < dataLen) {
+                        Usb4SendXDomainPropsReq(Port, (uint16_t)Port->XDomainPeerPropsOffset);
+                    } else {
+                        Port->XDomainPeerPropsQueried = TRUE;
+                        Usb4ParsePeerPropsBlock(Port);
+                    }
+                }
+            }
         }
     }
 }
@@ -1561,7 +2259,7 @@ static void DecodeLaneStatus(PAPPLE_USB4_PORT_STATE Port, uint32_t Cs1)
     Port->LinkSpeedGbps = perLaneGbps * lanes;
 }
 
-static NTSTATUS WriteHopEntry(
+static NTSTATUS WriteHopEntryEx(
     PAPPLE_USB4_PORT_STATE Port,
     uint64_t Route,
     uint8_t InPort,
@@ -1569,6 +2267,10 @@ static NTSTATUS WriteHopEntry(
     uint8_t OutPort,
     uint16_t OutHop,
     uint8_t Credits,
+    uint8_t Priority,
+    BOOLEAN IngressFc,
+    BOOLEAN EgressFc,
+    BOOLEAN SharedBuf,
     BOOLEAN Valid
 )
 {
@@ -1577,13 +2279,13 @@ static NTSTATUS WriteHopEntry(
     f.out_hop = OutHop;
     f.out_port = OutPort;
     f.initial_credits = Credits;
-    f.priority = 3u;
+    f.priority = Priority;
     f.weight = 1u;
     f.valid = Valid ? 1u : 0u;
-    f.ingress_flow_control = 1u;
-    f.egress_flow_control = 1u;
-    f.ingress_shared_buffering = 1u;
-    f.egress_shared_buffering = 1u;
+    f.ingress_flow_control = IngressFc ? 1u : 0u;
+    f.egress_flow_control = EgressFc ? 1u : 0u;
+    f.ingress_shared_buffering = SharedBuf ? 1u : 0u;
+    f.egress_shared_buffering = SharedBuf ? 1u : 0u;
 
     uint8_t wire[8];
     if (ntasi_usb4_hop_encode(wire, &f) != NTASI_USB4_TUNNEL_OK) {
@@ -1595,6 +2297,456 @@ static NTSTATUS WriteHopEntry(
     words[1] = ((uint32_t)wire[4] << 24) | ((uint32_t)wire[5] << 16) |
                ((uint32_t)wire[6] << 8) | (uint32_t)wire[7];
     return Usb4CfgWrite(Port, Route, NTASI_USB4_CFG_HOPS, InPort, (uint16_t)(InHop * 2u), 2u, words);
+}
+
+static NTSTATUS WriteHopEntry(
+    PAPPLE_USB4_PORT_STATE Port,
+    uint64_t Route,
+    uint8_t InPort,
+    uint16_t InHop,
+    uint8_t OutPort,
+    uint16_t OutHop,
+    uint8_t Credits,
+    BOOLEAN Valid
+)
+{
+    return WriteHopEntryEx(Port, Route, InPort, InHop, OutPort, OutHop,
+                           Credits, 3u, TRUE, TRUE, TRUE, Valid);
+}
+
+/* -------------------------------------------------------------------------
+ * NHI Data Ring 1 & ThunderboltIP (USB4NET) High-Speed Data Plane
+ * ------------------------------------------------------------------------- */
+
+static void AcioNhiDataStop(PAPPLE_USB4_PORT_STATE Port, BOOLEAN DisableHops)
+{
+    KIRQL oldIrql;
+
+    InterlockedExchange(&Port->Ring1Active, 0);
+
+    /* Fence any in-flight SendEthernet / RecvEthernet calls on AppleUsb4Net */
+    KeAcquireSpinLock(&Port->DataTxLock, &oldIrql);
+    KeReleaseSpinLock(&Port->DataTxLock, oldIrql);
+    KeAcquireSpinLock(&Port->DataRxLock, &oldIrql);
+    Port->RxAsmActive = FALSE;
+    Port->RxAsmLen = 0;
+    KeReleaseSpinLock(&Port->DataRxLock, oldIrql);
+
+    if (DisableHops && Port->NhiActive && Port->HostNhiPort != 0 && Port->HostLanePort != 0) {
+        (void)WriteHopEntryEx(Port, 0, Port->HostNhiPort, TBIP_DATA_RING_HOP,
+                              Port->HostLanePort, Port->LocalTxHop, 0, 5u, TRUE, TRUE, FALSE, FALSE);
+        if (Port->RemoteTxHop >= 8u) {
+            (void)WriteHopEntryEx(Port, 0, Port->HostLanePort, Port->RemoteTxHop,
+                                  Port->HostNhiPort, TBIP_DATA_RING_HOP, 0, 5u, TRUE, FALSE, FALSE, FALSE);
+        }
+    }
+
+    if (Port->Nhi != NULL) {
+        ULONG txOff = NHI_TX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+        ULONG rxOff = NHI_RX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+        RegWrite32(Port->Nhi, txOff + NHI_RING_OPTIONS, 0u);
+        RegWrite32(Port->Nhi, rxOff + NHI_RING_OPTIONS, 0u);
+    }
+}
+
+static NTSTATUS AcioNhiDataStart(PAPPLE_USB4_PORT_STATE Port)
+{
+    if (!Port->NhiActive || !Port->Nhi || !Port->DataTxRing || !Port->DataRxRing ||
+        Port->HostNhiPort == 0 || Port->HostLanePort == 0 || Port->RemoteTxHop < 8u) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (InterlockedCompareExchange(&Port->Ring1Active, 0, 0) != 0) {
+        return STATUS_SUCCESS;
+    }
+
+    ULONG txOff = NHI_TX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+    ULONG rxOff = NHI_RX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+
+    /* Reset Ring 1 before reprogramming */
+    RegWrite32(Port->Nhi, txOff + NHI_RING_OPTIONS, 0u);
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_OPTIONS, 0u);
+
+    RtlZeroMemory(Port->DataTxRing, USB4_DATA_RING_ENTRIES * sizeof(USB4_NHI_DESC));
+    RtlZeroMemory(Port->DataRxRing, USB4_DATA_RING_ENTRIES * sizeof(USB4_NHI_DESC));
+    Port->DataTxProd = 0;
+    Port->DataTxCons = 0;
+    Port->DataRxCons = 0;
+    Port->DataRxProd = USB4_DATA_RING_ENTRIES - 1u;
+    Port->RxAsmActive = FALSE;
+    Port->RxAsmLen = 0;
+
+    for (uint32_t i = 0; i < USB4_DATA_RING_ENTRIES; i++) {
+        Port->DataRxRing[i].Address  = Port->DataRxBufsIova + (uint64_t)i * USB4_DATA_FRAME_SIZE;
+        Port->DataRxRing[i].Metadata = NHI_DESC_REQ_STS;
+        Port->DataRxRing[i].Reserved = 0;
+    }
+    KeMemoryBarrier();
+
+    /* Enable E2E only if peer also advertised TBNET_E2E (bit 0) */
+    BOOLEAN useE2e = ((Port->PeerPrtcstns & TBNET_E2E) != 0) ? TRUE : FALSE;
+    Port->UseE2e = useE2e;
+
+    /* Configure TX Ring 1 (Frame mode, 40 credits per Linux apple.c:1763) */
+    RegWrite32(Port->Nhi, txOff + NHI_RING_DESC_LO, (uint32_t)(Port->DataTxRingIova & 0xFFFFFFFFULL));
+    RegWrite32(Port->Nhi, txOff + NHI_RING_DESC_HI, (uint32_t)(Port->DataTxRingIova >> 32));
+    RegWrite32(Port->Nhi, txOff + NHI_RING_SIZE_REG, USB4_DATA_RING_ENTRIES);
+    RegWrite32(Port->Nhi, txOff + NHI_RING_PROD_CONS, 0u);
+    RegWrite32(Port->Nhi, txOff + NHI_RING_PARAM, 40u);
+    RegWrite32(Port->Nhi, txOff + NHI_RING_OPTIONS,
+               NHI_OPT_VALID | (useE2e ? NHI_OPT_E2E_FLOW_CONTROL : 0u));
+
+    /* Configure RX Ring 1 (Frame mode, frame_size=0 => 4096B, SOF=PDF1, EOF=PDF2) */
+    uint32_t sofEofMask = ((1u << TBIP_PDF_FRAME_START) << 16) | (1u << TBIP_PDF_FRAME_END);
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_DESC_LO, (uint32_t)(Port->DataRxRingIova & 0xFFFFFFFFULL));
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_DESC_HI, (uint32_t)(Port->DataRxRingIova >> 32));
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_SIZE_REG, USB4_DATA_RING_ENTRIES); /* frame_size[27:16] = 0 => 4096 */
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_PARAM, sofEofMask);
+    if (Port->Pdf != NULL && Port->PdfLen >= (TBIP_DATA_RING_HOP * 0x4000u + 4u)) {
+        RegWrite32(Port->Pdf, TBIP_DATA_RING_HOP * 0x4000u, sofEofMask);
+    }
+    uint32_t rxOpts = NHI_OPT_VALID;
+    if (useE2e) {
+        rxOpts |= NHI_OPT_E2E_FLOW_CONTROL | (TBIP_DATA_RING_HOP << NHI_RX_OPT_E2E_HOP_SHIFT);
+    }
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_OPTIONS, rxOpts);
+    RegWrite32(Port->Nhi, rxOff + NHI_RING_PROD_CONS, Port->DataRxProd & 0xFFFFu);
+
+    /* Read lane adapter total_buffers (ADP_CS_4[19:10]) to cap DMA credits safely */
+    uint8_t dmaCredits = 14u;
+    uint32_t laneCs4 = 0;
+    if (NT_SUCCESS(Usb4CfgRead32(Port, 0, NTASI_USB4_CFG_PORT, Port->HostLanePort, ADP_CS_4, &laneCs4))) {
+        uint32_t totalBufs = (laneCs4 >> 10) & 0x3FFu;
+        if (totalBufs > 4u && (totalBufs - 4u) < dmaCredits) {
+            dmaCredits = (uint8_t)(totalBufs - 4u);
+        }
+    }
+
+    /* Program Host Router DMA paths (Linux tb_tunnel_alloc_dma):
+     *   RX: HostLanePort (InHop=RemoteTxHop) -> HostNhiPort (OutHop=1), ingress_fc=1, egress_fc=0
+     *   TX: HostNhiPort  (InHop=1)           -> HostLanePort (OutHop=LocalTxHop), ingress_fc=1, egress_fc=1 */
+    NTSTATUS sRx = WriteHopEntryEx(Port, 0, Port->HostLanePort, Port->RemoteTxHop,
+                                   Port->HostNhiPort, TBIP_DATA_RING_HOP,
+                                   dmaCredits, 5u, TRUE, FALSE, FALSE, TRUE);
+    NTSTATUS sTx = WriteHopEntryEx(Port, 0, Port->HostNhiPort, TBIP_DATA_RING_HOP,
+                                   Port->HostLanePort, Port->LocalTxHop,
+                                   dmaCredits, 5u, TRUE, TRUE, FALSE, TRUE);
+    if (!NT_SUCCESS(sRx) || !NT_SUCCESS(sTx)) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: DMA Hop setup failed (rx=0x%08x tx=0x%08x)\n",
+                 Port->PortIndex, sRx, sTx);
+        AcioNhiDataStop(Port, TRUE);
+        return !NT_SUCCESS(sRx) ? sRx : sTx;
+    }
+
+    InterlockedExchange(&Port->Ring1Active, 1);
+    Port->TbIpState = APPLE_USB4_TBIP_CONNECTED;
+    USB4_LOG(DPFLTR_INFO_LEVEL,
+             "port%u: ThunderboltIP CONNECTED! nhiAdp=%u laneAdp=%u txHop=%u rxHop=%u credits=%u e2e=%u (%u Gbps)\n",
+             Port->PortIndex, Port->HostNhiPort, Port->HostLanePort, Port->LocalTxHop,
+             Port->RemoteTxHop, dmaCredits, useE2e ? 1u : 0u, Port->LinkSpeedGbps);
+    return STATUS_SUCCESS;
+}
+
+static void Usb4ServiceTbIp(PAPPLE_USB4_PORT_STATE Port)
+{
+    if (!Port->NhiActive || !Port->LinkUp || !Port->PeerIsXDomain) {
+        return;
+    }
+
+    uint64_t now = NowUs();
+    if (Port->PeerUuid[0] == 0 && Port->PeerUuid[1] == 0) {
+        Port->TbIpState = APPLE_USB4_TBIP_DISCOVERING;
+        if (now - Port->LastXdpPropsReqUs > 1000000ULL) {
+            Port->LastXdpPropsReqUs = now;
+            Usb4SendXDomainUuidReq(Port);
+        }
+        return;
+    }
+
+    if (!Port->XDomainPropsChangedSent) {
+        Port->XDomainPropsChangedSent = TRUE;
+        Usb4SendXDomainPropsChanged(Port);
+    }
+
+    if (!Port->XDomainPeerPropsQueried && (now - Port->LastXdpPropsReqUs > 1000000ULL)) {
+        Port->XDomainPeerPropsOffset = 0u;
+        Port->XDomainPropsRetries++;
+        Usb4SendXDomainPropsReq(Port, 0u);
+    }
+
+    if (InterlockedCompareExchange(&Port->Ring1Active, 0, 0) != 0) {
+        Port->TbIpState = APPLE_USB4_TBIP_CONNECTED;
+        return;
+    }
+
+    Port->TbIpState = APPLE_USB4_TBIP_LOGGING_IN;
+
+    if (!Port->TbIpLoginSent && (now - Port->LastTbIpLoginUs > 1000000ULL)) {
+        Usb4SendTbIpLogin(Port);
+    }
+
+    if (Port->TbIpLoginSent && Port->TbIpLoginReceived &&
+        (Port->XDomainPeerPropsQueried || Port->XDomainPropsRetries >= 3u)) {
+        (void)AcioNhiDataStart(Port);
+    }
+}
+
+/* Kernel-mode direct-call interface for AppleUsb4Net.sys */
+static PAPPLE_USB4_PORT_STATE FindActiveTbIpPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
+{
+    for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+        PAPPLE_USB4_PORT_STATE port = &Ctx->Ports[p];
+        if (port->Present && InterlockedCompareExchange(&port->Ring1Active, 0, 0) != 0) {
+            return port;
+        }
+    }
+    return NULL;
+}
+
+static BOOLEAN Usb4NetQueryLink(void *Context, BOOLEAN *OutConnected, uint32_t *OutSpeedGbps, uint8_t OutLocalMac[6])
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    PAPPLE_USB4_PORT_STATE port = FindActiveTbIpPort(ctx);
+    if (!port) {
+        if (OutConnected) *OutConnected = FALSE;
+        if (OutSpeedGbps) *OutSpeedGbps = 0u;
+        if (OutLocalMac) {
+            /* Return first present port MAC as stable hardware MAC */
+            for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+                if (ctx->Ports[p].Present) {
+                    RtlCopyMemory(OutLocalMac, ctx->Ports[p].LocalMac, 6u);
+                    break;
+                }
+            }
+        }
+        return TRUE;
+    }
+    if (OutConnected) *OutConnected = TRUE;
+    if (OutSpeedGbps) *OutSpeedGbps = port->LinkSpeedGbps ? port->LinkSpeedGbps : 20u;
+    if (OutLocalMac) RtlCopyMemory(OutLocalMac, port->LocalMac, 6u);
+    return TRUE;
+}
+
+static NTSTATUS Usb4NetSendEthernet(void *Context, const uint8_t *Frame, uint32_t Length)
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    PAPPLE_USB4_PORT_STATE port = FindActiveTbIpPort(ctx);
+    if (!port || !Frame || Length < 14u || Length > USB4_TBIP_MAX_ETH_FRAME) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    uint32_t nframes = (Length + USB4_DATA_MAX_PAYLOAD - 1u) / USB4_DATA_MAX_PAYLOAD;
+    if (nframes == 0 || nframes >= USB4_DATA_RING_ENTRIES - 2u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&port->DataTxLock, &oldIrql);
+    if (InterlockedCompareExchange(&port->Ring1Active, 0, 0) == 0) {
+        KeReleaseSpinLock(&port->DataTxLock, oldIrql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /* Reclaim completed TX descriptors */
+    while (port->DataTxCons != port->DataTxProd) {
+        uint32_t cidx = port->DataTxCons & (USB4_DATA_RING_ENTRIES - 1u);
+        if ((port->DataTxRing[cidx].Metadata & NHI_DESC_COMPLETED) == 0) {
+            break;
+        }
+        port->DataTxCons++;
+    }
+
+    uint32_t inFlight = port->DataTxProd - port->DataTxCons;
+    if (inFlight + nframes >= USB4_DATA_RING_ENTRIES - 1u) {
+        KeReleaseSpinLock(&port->DataTxLock, oldIrql);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    uint16_t frameId = (port->PeerPrtcstns & TBNET_MATCH_FRAGS_ID) ? port->TxFrameId++ : 0u;
+    uint32_t remaining = Length;
+    uint32_t srcOff = 0u;
+
+    for (uint32_t f = 0; f < nframes; f++) {
+        uint32_t chunk = (remaining > USB4_DATA_MAX_PAYLOAD) ? USB4_DATA_MAX_PAYLOAD : remaining;
+        uint32_t idx = port->DataTxProd & (USB4_DATA_RING_ENTRIES - 1u);
+        uint8_t *dst = port->DataTxBufs + (size_t)idx * USB4_DATA_FRAME_SIZE;
+
+        TBIP_FRAME_HEADER *hdr = (TBIP_FRAME_HEADER *)dst;
+        hdr->FrameSize  = chunk;
+        hdr->FrameIndex = (uint16_t)f;
+        hdr->FrameId    = frameId;
+        hdr->FrameCount = nframes;
+        RtlCopyMemory(dst + sizeof(TBIP_FRAME_HEADER), Frame + srcOff, chunk);
+
+        uint32_t wireLen = chunk + (uint32_t)sizeof(TBIP_FRAME_HEADER);
+        port->DataTxRing[idx].Address = port->DataTxBufsIova + (uint64_t)idx * USB4_DATA_FRAME_SIZE;
+        port->DataTxRing[idx].Metadata = (wireLen & 0xFFFu) |
+                                         (TBIP_PDF_FRAME_END << NHI_DESC_EOF_SHIFT) |
+                                         (TBIP_PDF_FRAME_START << NHI_DESC_SOF_SHIFT) |
+                                         NHI_DESC_REQ_STS;
+        port->DataTxRing[idx].Reserved = 0;
+
+        port->DataTxProd++;
+        srcOff += chunk;
+        remaining -= chunk;
+    }
+
+    KeMemoryBarrier();
+    ULONG txOff = NHI_TX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+    RegWrite32(port->Nhi, txOff + NHI_RING_PROD_CONS,
+               (port->DataTxProd & (USB4_DATA_RING_ENTRIES - 1u)) << 16);
+
+    port->DataTxFrames += nframes;
+    port->EthTxPackets++;
+    port->EthTxBytes += Length;
+
+    KeReleaseSpinLock(&port->DataTxLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN Usb4NetRecvEthernet(void *Context, uint8_t *OutBuf, uint32_t BufCap, uint32_t *OutLen)
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    PAPPLE_USB4_PORT_STATE port = FindActiveTbIpPort(ctx);
+    if (!port || !OutBuf || !OutLen || BufCap < 64u) {
+        return FALSE;
+    }
+
+    KIRQL oldIrql;
+    BOOLEAN gotPacket = FALSE;
+    uint32_t pktLen = 0;
+
+    KeAcquireSpinLock(&port->DataRxLock, &oldIrql);
+    if (InterlockedCompareExchange(&port->Ring1Active, 0, 0) == 0) {
+        KeReleaseSpinLock(&port->DataRxLock, oldIrql);
+        return FALSE;
+    }
+
+    ULONG rxOff = NHI_RX_RING_BASE + TBIP_DATA_RING_HOP * NHI_RING_STRIDE;
+    uint32_t reposted = 0;
+
+    for (uint32_t iter = 0; iter < 32u; iter++) {
+        uint32_t idx = port->DataRxCons & (USB4_DATA_RING_ENTRIES - 1u);
+        uint32_t meta = port->DataRxRing[idx].Metadata;
+        if ((meta & NHI_DESC_COMPLETED) == 0) {
+            break;
+        }
+        KeMemoryBarrier();
+
+        uint32_t wireLen = meta & 0xFFFu;
+        if (wireLen == 0) wireLen = USB4_DATA_FRAME_SIZE;
+        port->DataRxFrames++;
+
+        const uint8_t *src = port->DataRxBufs + (size_t)idx * USB4_DATA_FRAME_SIZE;
+        if ((meta & (NHI_DESC_CRC_ERR | NHI_DESC_OVERRUN)) != 0 ||
+            wireLen <= sizeof(TBIP_FRAME_HEADER)) {
+            port->RxDrops++;
+            port->RxAsmActive = FALSE;
+            port->RxAsmLen = 0;
+        } else {
+            TBIP_FRAME_HEADER hdr;
+            RtlCopyMemory(&hdr, src, sizeof(hdr));
+            const uint8_t *pay = src + sizeof(TBIP_FRAME_HEADER);
+            if (hdr.FrameSize == 0 || hdr.FrameSize > wireLen - sizeof(TBIP_FRAME_HEADER) ||
+                hdr.FrameCount == 0 || hdr.FrameCount > 17u) {
+                port->RxDrops++;
+                port->RxAsmActive = FALSE;
+                port->RxAsmLen = 0;
+            } else if (hdr.FrameCount == 1u && hdr.FrameIndex == 0u) {
+                /* Fast path: single-frame Ethernet packet */
+                port->RxAsmActive = FALSE;
+                port->RxAsmLen = 0;
+                if (hdr.FrameSize <= BufCap) {
+                    RtlCopyMemory(OutBuf, pay, hdr.FrameSize);
+                    pktLen = hdr.FrameSize;
+                    gotPacket = TRUE;
+                } else {
+                    port->RxDrops++;
+                }
+            } else if (hdr.FrameIndex == 0u) {
+                /* Multi-frame start */
+                if (port->RxAsmBuf && hdr.FrameSize <= USB4_TBIP_MAX_ETH_FRAME) {
+                    RtlCopyMemory(port->RxAsmBuf, pay, hdr.FrameSize);
+                    port->RxAsmLen = hdr.FrameSize;
+                    port->RxAsmExpectedCount = hdr.FrameCount;
+                    port->RxAsmNextIndex = 1u;
+                    port->RxAsmFrameId = hdr.FrameId;
+                    port->RxAsmActive = TRUE;
+                } else {
+                    port->RxDrops++;
+                    port->RxAsmActive = FALSE;
+                }
+            } else if (port->RxAsmActive &&
+                       hdr.FrameIndex == port->RxAsmNextIndex &&
+                       hdr.FrameCount == port->RxAsmExpectedCount &&
+                       hdr.FrameId == port->RxAsmFrameId &&
+                       port->RxAsmLen + hdr.FrameSize <= USB4_TBIP_MAX_ETH_FRAME) {
+                RtlCopyMemory(port->RxAsmBuf + port->RxAsmLen, pay, hdr.FrameSize);
+                port->RxAsmLen += hdr.FrameSize;
+                port->RxAsmNextIndex++;
+                if (port->RxAsmNextIndex == port->RxAsmExpectedCount) {
+                    port->RxAsmActive = FALSE;
+                    if (port->RxAsmLen <= BufCap) {
+                        RtlCopyMemory(OutBuf, port->RxAsmBuf, port->RxAsmLen);
+                        pktLen = port->RxAsmLen;
+                        gotPacket = TRUE;
+                    } else {
+                        port->RxDrops++;
+                    }
+                    port->RxAsmLen = 0;
+                }
+            } else {
+                port->RxDrops++;
+                port->RxAsmActive = FALSE;
+                port->RxAsmLen = 0;
+            }
+        }
+
+        /* Re-post RX descriptor immediately */
+        port->DataRxRing[idx].Address  = port->DataRxBufsIova + (uint64_t)idx * USB4_DATA_FRAME_SIZE;
+        port->DataRxRing[idx].Metadata = NHI_DESC_REQ_STS;
+        port->DataRxRing[idx].Reserved = 0;
+        port->DataRxCons++;
+        port->DataRxProd = idx;
+        reposted++;
+
+        if (gotPacket) {
+            port->EthRxPackets++;
+            port->EthRxBytes += pktLen;
+            break;
+        }
+    }
+
+    if (reposted > 0) {
+        KeMemoryBarrier();
+        RegWrite32(port->Nhi, rxOff + NHI_RING_PROD_CONS, port->DataRxProd & 0xFFFFu);
+    }
+
+    KeReleaseSpinLock(&port->DataRxLock, oldIrql);
+    if (gotPacket) {
+        *OutLen = pktLen;
+    }
+    return gotPacket;
+}
+
+static void Usb4NetGetStats(void *Context, uint64_t *OutTxPkts, uint64_t *OutRxPkts,
+                            uint64_t *OutTxBytes, uint64_t *OutRxBytes, uint64_t *OutRxDrops)
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    uint64_t txP = 0, rxP = 0, txB = 0, rxB = 0, drops = 0;
+    for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+        if (ctx->Ports[p].Present) {
+            txP   += ctx->Ports[p].EthTxPackets;
+            rxP   += ctx->Ports[p].EthRxPackets;
+            txB   += ctx->Ports[p].EthTxBytes;
+            rxB   += ctx->Ports[p].EthRxBytes;
+            drops += ctx->Ports[p].RxDrops;
+        }
+    }
+    if (OutTxPkts)  *OutTxPkts  = txP;
+    if (OutRxPkts)  *OutRxPkts  = rxP;
+    if (OutTxBytes) *OutTxBytes = txB;
+    if (OutRxBytes) *OutRxBytes = rxB;
+    if (OutRxDrops) *OutRxDrops = drops;
 }
 
 static NTSTATUS EnableProtocolAdapter(
@@ -1625,7 +2777,7 @@ static NTSTATUS EnableProtocolAdapter(
     return Usb4CfgWrite32(Port, Route, NTASI_USB4_CFG_PORT, AdapterPort, cap, v);
 }
 
-static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
+static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     if (!Port->NhiActive || Port->HostLanePort == 0 || Port->HostLaneCap == 0) {
         return;
@@ -1670,6 +2822,7 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
             Port->XDomainProbeSent = TRUE;
             Usb4SendXDomainUuidReq(Port);
         }
+        Usb4ServiceTbIp(Port);
         return;
     }
 
@@ -1687,6 +2840,7 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
             Port->XDomainProbeSent = TRUE;
             Usb4SendXDomainUuidReq(Port);
         }
+        Usb4ServiceTbIp(Port);
         USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: USB4 CL0 link UP (%u Gbps, x%u) -> XDomain peer!\n",
                  Port->PortIndex, Port->LinkSpeedGbps, Port->LinkWidth);
         return;
@@ -1767,8 +2921,9 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
         }
     }
 
-    /* Establish USB3 Tunnel (Hop 8) if both host & downstream USB3 adapters exist */
-    if (Port->HostUsb3Port != 0 && Port->PeerUsb3UpPort != 0 && !Port->Usb3TunnelActive) {
+    /* Establish USB3 Tunnel (Hop 8) if both host & downstream USB3 adapters exist.
+     * On proxy-shared USB4-only ports, Aura owns usb-drd/PIPEHANDLER -> skip USB3 tunnel! */
+    if (!Port->ProxyUsb4Only && Port->HostUsb3Port != 0 && Port->PeerUsb3UpPort != 0 && !Port->Usb3TunnelActive) {
         NTSTATUS s1 = WriteHopEntry(Port, 0, Port->HostUsb3Port, 8u, Port->HostLanePort, 8u, 7u, TRUE);
         NTSTATUS s2 = WriteHopEntry(Port, peerRoute, Port->PeerUpLanePort, 8u, Port->PeerUsb3UpPort, 8u, 7u, TRUE);
         NTSTATUS s3 = WriteHopEntry(Port, peerRoute, Port->PeerUsb3UpPort, 8u, Port->PeerUpLanePort, 8u, 7u, TRUE);
@@ -1802,22 +2957,13 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_PORT_STATE Port)
             if (NT_SUCCESS(e1) && NT_SUCCESS(e2)) {
                 Port->PcieTunnelActive = 1u;
                 Port->State = APPLE_USB4_STATE_TUNNELS_UP;
-                if (Port->ApciecIntr2Axi != NULL) {
-                    /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
-                    RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
-                    KeMemoryBarrier();
-                }
-                if (Port->ApciecEcam) {
-                    Port->PcieRootId = RegRead32(Port->ApciecEcam, 0x0000u);
-                    Port->PcieDownstreamId = RegRead32(Port->ApciecEcam, 0x100000u);
-                    if (Port->PcieDownstreamId != 0xFFFFFFFFu && Port->PcieDownstreamId != 0u) {
-                        Port->PcieLinkUp = 1u;
-                    }
-                }
+                AcioPcieBringUp(Ctx, Port);
                 USB4_LOG(DPFLTR_INFO_LEVEL,
-                         "port%u: PCIe tunnel ACTIVE (host adp=%u <-> peer adp=%u, ecam=%08x/%08x)\n",
+                         "port%u: PCIe tunnel ACTIVE (host adp=%u <-> peer adp=%u, ecam=%08x/%08x, iommu=%u, egpu=%u)\n",
                          Port->PortIndex, Port->HostPciePort, Port->PeerPcieUpPort,
-                         Port->PcieRootId, Port->PcieDownstreamId);
+                         Port->PcieRootId, Port->PcieDownstreamId,
+                         (unsigned)Port->DartApciecState.ActiveMode,
+                         (unsigned)Port->PcieEnum.EgpuPresent);
             }
         }
     }
@@ -1870,10 +3016,20 @@ static void AcioLstxSetMux(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t PortIndex,
 
 static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
-    if (Port->PipeRoutedUsb4) {
+    if (Port->PipeRoutedUsb4 && !Port->ProxyUsb4Only) {
         (void)SetTypecPipeTarget(Port->PortIndex, APPLE_TYPEC_PIPE_DUMMY);
         Port->PipeRoutedUsb4 = 0;
     }
+    if (Port->DartApciec && Port->DartApciecState.Active && Port->Powered && Port->CioResetDone) {
+        static const APPLE_USB4_MMIO_OPS kMmioOps = {
+            KernelMmioRead32,
+            KernelMmioWrite32,
+        };
+        USB4_MMIO_WINDOW_CTX dartCtx = { Port->DartApciec, Port->DartApciecLen };
+        apple_usb4_dart_apciec_disable(&kMmioOps, &dartCtx, (uint32_t)Port->DartApciecLen,
+                                       &Port->DartApciecState);
+    }
+    RtlZeroMemory(&Port->PcieEnum, sizeof(Port->PcieEnum));
     AcioNhiStop(Port);
     Port->DartActive = FALSE;
     BOOLEAN lstxHigh = (Port->Powered && Port->CioResetDone && Port->Rc != NULL &&
@@ -1895,6 +3051,25 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     Port->PendingXDomainTlw = 0;
     Port->PendingXDomainTls = 0;
     Port->XDomainProbeSent = FALSE;
+    Port->XDomainPropsChangedSent = FALSE;
+    Port->XDomainPeerPropsQueried = FALSE;
+    Port->XDomainPeerPropsOffset = 0;
+    Port->XDomainPeerPropsLen = 0;
+    Port->XDomainPropsRetries = 0;
+    Port->PeerHasNetwork = FALSE;
+    Port->PeerPrtcstns = 0;
+    Port->TbIpState = APPLE_USB4_TBIP_OFF;
+    Port->TbIpLoginSent = FALSE;
+    Port->TbIpLoginReceived = FALSE;
+    Port->TbIpLoginRxCount = 0;
+    Port->TbIpLoginRespRxCount = 0;
+    Port->TbIpLogoutRxCount = 0;
+    Port->TbIpStatusRxCount = 0;
+    RtlZeroMemory(Port->DiagLoginRx, sizeof(Port->DiagLoginRx));
+    RtlZeroMemory(Port->DiagLoginRespRx, sizeof(Port->DiagLoginRespRx));
+    Port->DiagLoginRespMacLen = 0;
+    Port->RemoteTxHop = 0;
+    Port->UseE2e = FALSE;
     Port->Usb3TunnelActive = 0;
     Port->PcieTunnelActive = 0;
     Port->PcieLinkUp = 0;
@@ -2081,13 +3256,16 @@ static NTSTATUS AcioStartPort(
     Port->HostLaneSecPort = 0;
     Port->HostUsb3Port = 0;
     Port->HostPciePort = 0;
+    Port->HostNhiPort = 0;
     for (uint8_t ap = 1; ap <= Port->HostMaxPort && ap < 32u; ap++) {
         uint32_t adpType = 0;
         if (!NT_SUCCESS(Usb4CfgRead32(Port, 0, NTASI_USB4_CFG_PORT, ap, ADP_CS_2, &adpType))) {
             continue;
         }
         adpType &= 0xFFFFFFu;
-        if (adpType == TB_TYPE_PORT) {
+        if (adpType == TB_TYPE_NHI && Port->HostNhiPort == 0) {
+            Port->HostNhiPort = ap;
+        } else if (adpType == TB_TYPE_PORT) {
             uint32_t cs4 = 0;
             if (NT_SUCCESS(Usb4CfgRead32(Port, 0, NTASI_USB4_CFG_PORT, ap, ADP_CS_4, &cs4))) {
                 if ((cs4 & ADP_CS_4_LCK) != 0) {
@@ -2126,7 +3304,7 @@ static NTSTATUS AcioStartPort(
     for (int w = 0; w < 30; w++) {
         DelayUs(50000);
         RtkitDrainMailbox(Port);
-        Usb4ProbeLinkAndTunnels(Port);
+        Usb4ProbeLinkAndTunnels(Ctx, Port);
         if (Port->LinkUp) {
             break;
         }
@@ -2215,7 +3393,17 @@ static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
             for (int k = 0; k < 16 && NhiRxPop(port, &rxPdf, rxWire, &rxLen); k++) {
                 Usb4HandleUnsolicitedRx(port, rxPdf, rxWire, rxLen);
             }
-            Usb4ProbeLinkAndTunnels(port);
+            Usb4ProbeLinkAndTunnels(Ctx, port);
+        }
+        if (port->DartApciec && port->DartApciecState.Active && port->Powered && port->CioResetDone) {
+            static const APPLE_USB4_MMIO_OPS kMmioOps = {
+                KernelMmioRead32,
+                KernelMmioWrite32,
+            };
+            USB4_MMIO_WINDOW_CTX dartCtx = { port->DartApciec, port->DartApciecLen };
+            (void)apple_usb4_dart_apciec_poll_faults(&kMmioOps, &dartCtx,
+                                                     (uint32_t)port->DartApciecLen,
+                                                     &port->DartApciecState);
         }
     }
 
@@ -2296,18 +3484,23 @@ VOID AppleUsb4EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject
 static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS_RESPONSE *Resp)
 {
     RtlZeroMemory(Resp, sizeof(*Resp));
-    Resp->Version = 1u;
+    Resp->Version = 2u;
     Resp->ChipId = Ctx->ChipId;
     Resp->BoardId = Ctx->BoardId;
     Resp->GuestPortMask = Ctx->GuestPortMask;
     Resp->HandoffValid = Ctx->HandoffValid ? 1u : 0u;
     Resp->HandoffSections = Ctx->HandoffSections;
     Resp->PollTicks = Ctx->PollTicks;
+    Resp->PolicyFromHandoff = Ctx->PciePolicyFromHandoff ? 1u : 0u;
+    Resp->PolicyIommuMode = Ctx->PciePolicy.IommuMode;
+    Resp->PolicyRebarEnable = Ctx->PciePolicy.ResizableBarEnable;
+    Resp->PolicyDramBase = Ctx->PciePolicy.DramBase;
+    Resp->PolicyDramSize = Ctx->PciePolicy.DramSize;
 
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
         PAPPLE_USB4_PORT_STATE src = &Ctx->Ports[p];
         APPLE_USB4_PORT_STATUS *dst = &Resp->Ports[p];
-        dst->Present = src->Present ? 1u : 0u;
+        dst->Present = src->Present ? (src->ProxyUsb4Only ? 2u : 1u) : 0u;
         dst->PortIndex = p;
         if (!src->Present) {
             continue;
@@ -2373,6 +3566,32 @@ static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS
         dst->IrqCount = (uint32_t)src->IrqCount;
         dst->StartCount = src->StartCount;
         dst->DromLength = src->DromLength;
+
+        dst->IommuRequestedMode      = src->DartApciecState.Active
+                                           ? src->DartApciecState.RequestedMode
+                                           : Ctx->PciePolicy.IommuMode;
+        dst->IommuActiveMode         = src->DartApciecState.ActiveMode;
+        dst->IommuActive             = src->DartApciecState.Active;
+        dst->IommuBypassFallback     = src->DartApciecState.BypassFallback;
+        dst->IommuFourLevel          = src->DartApciecState.FourLevel;
+        dst->RebarPolicyEnabled      = Ctx->PciePolicy.ResizableBarEnable;
+        dst->EgpuPresent             = src->PcieEnum.EgpuPresent;
+        dst->EgpuRebarSupported      = src->PcieEnum.EgpuRebarSupported;
+        dst->EgpuRebarActive         = src->PcieEnum.EgpuRebarActive;
+        dst->EgpuRebarBarIndex       = src->PcieEnum.EgpuRebarBarIndex;
+        dst->EgpuBdf                 = src->PcieEnum.EgpuBdf;
+        dst->EgpuVendorId            = src->PcieEnum.EgpuVendorId;
+        dst->EgpuDeviceId            = src->PcieEnum.EgpuDeviceId;
+        dst->EgpuClassCode           = src->PcieEnum.EgpuClassCode;
+        dst->EgpuRebarBarSizeMiB     = src->PcieEnum.EgpuRebarBarSizeMiB;
+        dst->EgpuRebarMaxSupportedMiB = src->PcieEnum.EgpuRebarMaxSupportedMiB;
+        dst->IommuFaultCount         = src->DartApciecState.FaultCount;
+        dst->IommuMappedMiB          = src->DartApciecState.MappedMiB;
+        dst->EgpuVramBarBase         = src->PcieEnum.EgpuVramBarBase;
+        if (p < AURA_USB4_MAX_POLICY_PORTS) {
+            dst->PortMmio64Base = Ctx->PciePolicy.Ports[p].Mmio64Base;
+            dst->PortMmio64Size = Ctx->PciePolicy.Ports[p].Mmio64Size;
+        }
     }
 }
 
@@ -2473,7 +3692,7 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                Usb4ProbeLinkAndTunnels(&ctx->Ports[req->PortIndex]);
+                Usb4ProbeLinkAndTunnels(ctx, &ctx->Ports[req->PortIndex]);
                 WdfWaitLockRelease(ctx->Lock);
                 st = STATUS_SUCCESS;
             }
@@ -2508,6 +3727,83 @@ VOID AppleUsb4EvtIoDeviceControl(
                 info = sizeof(*resp);
                 st = STATUS_SUCCESS;
             }
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_USB4_GET_NET_STATUS: {
+        APPLE_USB4_NET_STATUS_RESPONSE *resp = NULL;
+        st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp), (PVOID *)&resp, NULL);
+        if (NT_SUCCESS(st)) {
+            RtlZeroMemory(resp, sizeof(*resp));
+            resp->Version = 1u;
+            resp->ProxyUsb4PortMask = ctx->ProxyUsb4PortMask;
+            resp->ActiveNetPort = 0xFFFFFFFFu;
+            WdfWaitLockAcquire(ctx->Lock, NULL);
+            for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+                PAPPLE_USB4_PORT_STATE src = &ctx->Ports[p];
+                APPLE_USB4_PORT_NET_STATUS *dst = &resp->Ports[p];
+                dst->Present = src->Present ? 1u : 0u;
+                dst->ProxyUsb4Only = src->ProxyUsb4Only ? 1u : 0u;
+                if (!src->Present) continue;
+                dst->TbIpState = src->TbIpState;
+                dst->HostNhiPort = src->HostNhiPort;
+                dst->LocalTxHop = src->LocalTxHop;
+                dst->RemoteTxHop = src->RemoteTxHop;
+                dst->UseE2e = src->UseE2e ? 1u : 0u;
+                dst->PeerPrtcstns = src->PeerPrtcstns;
+                dst->PeerHasNetwork = src->PeerHasNetwork ? 1u : 0u;
+                dst->LoginSent = src->TbIpLoginSent ? 1u : 0u;
+                dst->LoginReceived = src->TbIpLoginReceived ? 1u : 0u;
+                dst->Ring1Active = (InterlockedCompareExchange(&src->Ring1Active, 0, 0) != 0) ? 1u : 0u;
+                dst->LinkSpeedGbps = src->LinkSpeedGbps;
+                RtlCopyMemory(dst->LocalMac, src->LocalMac, 6u);
+                RtlCopyMemory(dst->PeerMac, src->PeerMac, 6u);
+                dst->DataTxFrames = src->DataTxFrames;
+                dst->DataRxFrames = src->DataRxFrames;
+                dst->EthTxPackets = src->EthTxPackets;
+                dst->EthRxPackets = src->EthRxPackets;
+                dst->EthTxBytes = src->EthTxBytes;
+                dst->EthRxBytes = src->EthRxBytes;
+                dst->RxDrops = src->RxDrops;
+                dst->PropsQueried = src->XDomainPeerPropsQueried ? 1u : 0u;
+                dst->PropsLen = src->XDomainPeerPropsLen;
+                dst->LoginRxCount = src->TbIpLoginRxCount;
+                dst->LoginRespRxCount = src->TbIpLoginRespRxCount;
+                dst->LogoutRxCount = src->TbIpLogoutRxCount;
+                dst->StatusRxCount = src->TbIpStatusRxCount;
+                RtlCopyMemory(dst->DiagLoginRx, src->DiagLoginRx, sizeof(dst->DiagLoginRx));
+                RtlCopyMemory(dst->DiagLoginRespRx, src->DiagLoginRespRx, sizeof(dst->DiagLoginRespRx));
+                dst->DiagLoginRespMacLen = src->DiagLoginRespMacLen;
+                if (dst->Ring1Active && resp->ActiveNetPort == 0xFFFFFFFFu) {
+                    resp->ActiveNetPort = p;
+                }
+            }
+            WdfWaitLockRelease(ctx->Lock);
+            info = sizeof(*resp);
+            st = STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case IOCTL_APPLE_USB4_NET_GET_IFACE: {
+        if (WdfRequestGetRequestorMode(Request) != KernelMode) {
+            st = STATUS_ACCESS_DENIED;
+            break;
+        }
+        APPLE_USB4_NET_INTERFACE *iface = NULL;
+        st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*iface), (PVOID *)&iface, NULL);
+        if (NT_SUCCESS(st)) {
+            RtlZeroMemory(iface, sizeof(*iface));
+            iface->Version      = APPLE_USB4_NET_IFACE_VERSION;
+            iface->Size         = sizeof(*iface);
+            iface->Context      = ctx;
+            iface->QueryLink    = Usb4NetQueryLink;
+            iface->SendEthernet = Usb4NetSendEthernet;
+            iface->RecvEthernet = Usb4NetRecvEthernet;
+            iface->GetStats     = Usb4NetGetStats;
+            info = sizeof(*iface);
+            st = STATUS_SUCCESS;
         }
         break;
     }
@@ -2650,12 +3946,22 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
-        port->Present = TRUE;
-        port->State = APPLE_USB4_STATE_OFF;
+        port->Present       = TRUE;
+        port->ProxyUsb4Only = ((ctx->ProxyUsb4PortMask & (1u << p)) != 0) ? TRUE : FALSE;
+        port->State         = APPLE_USB4_STATE_OFF;
+        port->LocalTxHop    = TBIP_LOCAL_TX_HOP;
+        port->LocalMac[0]   = (uint8_t)(((p + 1u) << 4) | 0x02u);
+        port->LocalMac[1]   = 0xA0u;
+        port->LocalMac[2]   = (uint8_t)((ctx->ChipId >> 8) & 0xFFu);
+        port->LocalMac[3]   = (uint8_t)(ctx->ChipId & 0xFFu);
+        port->LocalMac[4]   = (uint8_t)(p + 1u);
+        port->LocalMac[5]   = 0x40u;
+        KeInitializeSpinLock(&port->DataTxLock);
+        KeInitializeSpinLock(&port->DataRxLock);
     }
 
-    USB4_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware OK: chip=0x%x board=0x%x guest_mask=0x%x secs=%u\n",
-             ctx->ChipId, ctx->BoardId, ctx->GuestPortMask, ctx->HandoffSections);
+    USB4_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware OK: chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x secs=%u\n",
+             ctx->ChipId, ctx->BoardId, ctx->GuestPortMask, ctx->ProxyUsb4PortMask, ctx->HandoffSections);
     return STATUS_SUCCESS;
 }
 
@@ -2669,6 +3975,8 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
         if (port->Present) {
             AcioStopPort(ctx, port);
             AcioDartFree(port);
+            port->DartApciecStrictReady = FALSE;
+            RtlZeroMemory(&port->DartApciecStrictDomain, sizeof(port->DartApciecStrictDomain));
         }
         UnmapWindow(&port->Nhi, &port->NhiLen);
         UnmapWindow(&port->Pdf, &port->PdfLen);
@@ -2694,6 +4002,9 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     UnmapWindow(&ctx->PmgrCioBase, &ctx->PmgrCioLen);
     UnmapWindow(&ctx->PmgrCioSubBase, &ctx->PmgrCioSubLen);
     UnmapWindow(&ctx->AopGpioBase, &ctx->AopGpioLen);
+    DartSlabPoolFreeAll(&ctx->DartPool);
+    ctx->SharedIdentityReady = FALSE;
+    RtlZeroMemory(&ctx->SharedIdentityDomain, sizeof(ctx->SharedIdentityDomain));
     if (ctx->HandoffBase) {
         MmUnmapIoSpace(ctx->HandoffBase, ctx->HandoffLen);
         ctx->HandoffBase = NULL;
@@ -2711,7 +4022,7 @@ NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
     if (ctx->PollTimer) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(500));
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
     }
     return STATUS_SUCCESS;
 }
@@ -2787,7 +4098,7 @@ NTSTATUS AppleUsb4EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     WDF_TIMER_CONFIG tmrCfg;
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, AppleUsb4EvtPollTimer, 500);
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, AppleUsb4EvtPollTimer, 200);
     WDF_OBJECT_ATTRIBUTES tmrAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&tmrAttrs);
     tmrAttrs.ParentObject = device;

@@ -4619,12 +4619,81 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
         if (InterlockedCompareExchange(
                 &adapter->DisplayScanoutMode, 0, 0) ==
             AGXW_DISPLAY_SCANOUT_UNAVAILABLE) {
-            /* DIAGNOSTIC_CPU was the full-frame CPU copy, and that is gone.
-             * Refuse rather than silently presenting nothing: a mode that
-             * cannot put a pixel on the panel must not report success. */
-            status = STATUS_NOT_SUPPORTED;
-            (VOID)InterlockedIncrement(
-                &adapter->DisplayCompatCopySkippedCount);
+            if (AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13 &&
+                adapter->Display.FrameBuffer.base != NULL &&
+                adapter->Display.FrameBuffer.stride != 0u &&
+                adapter->Display.FrameBuffer.height != 0u &&
+                (SIZE_T)adapter->Display.FrameBuffer.height <=
+                    MAXSIZE_T / (SIZE_T)adapter->Display.FrameBuffer.stride) {
+                BOOLEAN copied = FALSE;
+
+                LONG fb_seq = InterlockedCompareExchange(
+                    &adapter->G13DirectFbPresentSeq, 0, 0);
+                if (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
+                    !mpo_state.Enabled) {
+                    copied = TRUE;
+                } else if (fb_seq != 0 &&
+                           fb_seq != InterlockedCompareExchange(
+                                         &adapter->G13DirectFbConsumedSeq, 0, 0)) {
+                    (VOID)InterlockedExchange(
+                        &adapter->G13DirectFbConsumedSeq, fb_seq);
+                    copied = TRUE;
+                } else if (view.Allocation != NULL) {
+                    SIZE_T fb_bytes =
+                        (SIZE_T)adapter->Display.FrameBuffer.stride *
+                        (SIZE_T)adapter->Display.FrameBuffer.height;
+
+                    LONG64 copy_start =
+                        KeQueryPerformanceCounter(NULL).QuadPart;
+                    LONG64 copy_end;
+
+                    KeEnterCriticalRegion();
+                    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+                    copied = AgxwCopyApertureAllocationToBufferLocked(
+                        adapter, view.Allocation, (uint64_t)address.QuadPart,
+                        adapter->Display.FrameBuffer.base, fb_bytes);
+                    ExReleasePushLockExclusive(&adapter->DeviceLock);
+                    KeLeaveCriticalRegion();
+                    copy_end = KeQueryPerformanceCounter(NULL).QuadPart;
+                    AgxwDisplayAccountWait(
+                        &adapter->PresentStageMapTicks,
+                        &adapter->PresentStageMapCount,
+                        &adapter->PresentStageMapMaxTicks,
+                        copy_start, copy_end);
+                }
+                if (copied) {
+                    status = STATUS_SUCCESS;
+                    (VOID)InterlockedIncrement(
+                        &adapter->DisplayScanoutPresentAttemptCount);
+                    (VOID)InterlockedIncrement(
+                        &adapter->DisplayScanoutPresentSubmittedCount);
+                    (VOID)InterlockedIncrement(
+                        &adapter->DisplayScanoutCompletionCount);
+                    (VOID)InterlockedIncrement(
+                        &adapter->DisplayScanoutCompletionCompletedCount);
+                    (VOID)InterlockedExchange64(
+                        &adapter->DisplayFlipCompletedGeneration,
+                        (LONG64)generation);
+                    (VOID)InterlockedExchange64(
+                        &adapter->DisplayFlipDisplayedAddress,
+                        address.QuadPart);
+                    (VOID)InterlockedExchange(
+                        &adapter->DisplayFlipDisplayedAddressValid, 1);
+                    (VOID)InterlockedExchange64(
+                        &adapter->DisplayFlipReportedScanoutPa,
+                        address.QuadPart);
+                    AgxwDisplayPublishLatchedMpoState(adapter, &mpo_state);
+                } else {
+                    status = STATUS_DEVICE_BUSY;
+                }
+            } else {
+                /* DIAGNOSTIC_CPU was the full-frame CPU copy, and that is gone.
+                 * Refuse rather than silently presenting nothing: a mode that
+                 * cannot put a pixel on the panel must not report success. */
+                status = STATUS_NOT_SUPPORTED;
+                (VOID)InterlockedIncrement(
+                    &adapter->DisplayCompatCopySkippedCount);
+            }
         } else {
             PAGXW_DISPLAY_SCANOUT_SURFACE surface = NULL;
             uint32_t swap_id = 0u;

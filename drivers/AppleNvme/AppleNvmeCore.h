@@ -223,23 +223,38 @@ enum ntasi_ans_pmgr_domain_id {
  * APCIE_ST_SYS=0x290280408 APCIE_ST1_SYS=0x290280410.
  */
 /*
- * SoC FINGERPRINT for the pmgr_east base below.
+ * SoC FINGERPRINT for the PMGR block.
  *
- * NTASI_ANS_PMGR_T602X_EAST_BASE is T602x-SPECIFIC.  When the four words come
- * from firmware _CRS, ntasi_ans_pmgr_validate_layout() is what stops a
- * different SoC's addresses from being used.  A driver that DERIVES the
- * address instead has no such check -- it would happily write 0x2902801a8 on a
- * T600x (M1 Pro/Max), where the ANS apertures are 0x38F400000/0x393CC0000/
- * 0x393C50000 and 0x290280000 is not the pmgr_east block at all.
- *
- * So the derivation is gated on the ANS coprocessor aperture firmware actually
- * published.  It is SoC-specific and it is data the driver already has:
+ * Each PMGR base below is SoC-SPECIFIC.  When the four words come from
+ * firmware _CRS, ntasi_ans_pmgr_validate_layout() is what stops a different
+ * SoC's addresses from being used.  A driver that DERIVES the address instead
+ * has no such check, so the derivation is gated on the ANS coprocessor aperture
+ * firmware actually published.  It is SoC-specific and it is data the driver
+ * already has:
+ *   T600x: cpu 0x38F400000, mailbox 0x38F408000, nvme 0x393CC0000,
+ *          sart 0x393C50000  (Asahi t600x-nvme.dtsi; the live J316s ADT
+ *          reports the same windows and sart-version 3)
  *   T602x: cpu 0x347400000, mailbox 0x347408000, nvme 0x34BCC0000,
  *          sart 0x34BC50000  (Asahi t602x-nvme.dtsi; byte-exact match with the
  *          live-ADT values Mu printed on this J414s, WIP.md 2026-07-28)
  * Any other base refuses the derivation and leaves the reset unavailable,
  * which fails loudly in telemetry rather than writing an unknown register.
  */
+
+/*
+ * T6000/T6001 (M1 Pro/Max).  APCIE_ST, APCIE_ST_SYS and APCIE_ST1_SYS are in
+ * the first pmgr block at 0x28e080000; ps_ans2 is in pmgr_east at 0x28e580000
+ * (Asahi t600x-pmgr.dtsi; live J316s ADT: ANS2 at 0x28e5803b8).
+ */
+#define NTASI_ANS_T600X_ASC_BASE            UINT64_C(0x38F400000)
+#define NTASI_ANS_PMGR_T600X_BASE           UINT64_C(0x28e080000)
+#define NTASI_ANS_PMGR_T600X_EAST_BASE      UINT64_C(0x28e580000)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST      UINT64_C(0x148)
+#define NTASI_ANS_PMGR_T600X_OFFSET_ANS2          UINT64_C(0x3b8)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST_SYS  UINT64_C(0x2e8)
+#define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST1_SYS UINT64_C(0x2f0)
+
+#define NTASI_ANS_T8103_ASC_BASE            UINT64_C(0x27BC00000)
 #define NTASI_ANS_T602X_ASC_BASE            UINT64_C(0x347400000)
 
 #define NTASI_ANS_PMGR_T602X_EAST_BASE      UINT64_C(0x290280000)
@@ -296,7 +311,23 @@ struct ntasi_ans_pmgr_soc_layout {
     uint64_t offset[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
     const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint64_t domain_block[NTASI_ANS_PMGR_DOMAIN_COUNT];
 };
+
+static inline uint64_t
+ntasi_ans_pmgr_domain_block(const struct ntasi_ans_pmgr_soc_layout *soc,
+                            enum ntasi_ans_pmgr_domain_id domain)
+{
+    return soc->domain_block[domain] != 0 ? soc->domain_block[domain] :
+                                            soc->block_base;
+}
+
+static inline uint64_t
+ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
+                              enum ntasi_ans_pmgr_domain_id domain)
+{
+    return ntasi_ans_pmgr_domain_block(soc, domain) + soc->offset[domain];
+}
 
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
