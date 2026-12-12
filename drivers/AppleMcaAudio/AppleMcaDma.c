@@ -1305,24 +1305,19 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
 NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
 {
 #if defined(NTASI_J313_ATSP_AUDIBLE)
-    if (Adapter->IsT8103 && Adapter->Atsp.initialised && !Adapter->Safety.tripped) {
-        PNTASI_MCA_RENDER ren = &Adapter->Render;
-        PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
-        ntasi_mca_render_write port_bit;
-        BOOLEAN permitted;
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    PVOID clusters;
+    ntasi_mca_render_write port_bit;
+    NTSTATUS status = STATUS_ACCESS_DENIED;
 
-        if (!ren->Running || clusters == NULL) {
-            return STATUS_DEVICE_NOT_READY;
-        }
-        WdfSpinLockAcquire(Adapter->HwLock);
-        permitted = Adapter->SpeakerguardRequired
-                        ? (BOOLEAN)ntasi_sgv2_audible_permitted(&Adapter->Sgv2,
-                                                                AppleMcaSafetyNow())
-                        : Adapter->SpeakerAudibleOptIn;
-        WdfSpinLockRelease(Adapter->HwLock);
-        if (!permitted) {
-            return STATUS_ACCESS_DENIED;
-        }
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    WdfSpinLockAcquire(Adapter->HwLock);
+    clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    if (!ren->Running || !Adapter->AcxRenderStreamRunning || ren->Desc == NULL || clusters == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (Adapter->IsT8103 && Adapter->HardwareReady && Adapter->RenderPermitted &&
+               Adapter->Atsp.initialised && !Adapter->Safety.tripped &&
+               ntasi_sgv2_audible_permitted(&Adapter->Sgv2, AppleMcaSafetyNow())) {
         ntasi_mca_render_build_port_disable(ren->Desc, &port_bit);
         AppleMcaModify32(clusters,
                          ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) +
@@ -1333,15 +1328,18 @@ NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
                              port_bit.offset,
                          port_bit.mask, port_bit.mask);
         Adapter->Telemetry.RenderPortConnected = TRUE;
-        return STATUS_SUCCESS;
+        status = STATUS_SUCCESS;
     }
-    return STATUS_ACCESS_DENIED;
+    WdfSpinLockRelease(Adapter->HwLock);
+    WdfSpinLockRelease(Adapter->CaptureLock);
+    return status;
 #else
     UNREFERENCED_PARAMETER(Adapter);
     return STATUS_NOT_SUPPORTED;
 #endif
 }
 
+/* Caller holds HwLock, shared with grant revocation and port publication. */
 VOID AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
 {
     PNTASI_MCA_RENDER ren = &Adapter->Render;
@@ -1436,15 +1434,12 @@ VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
         /* Unconditional, in both phases.  In phase 1 the bit was never set and
          * clearing it is a no-op; making the stop path identical either way is
          * worth more than the write it saves. */
-        ntasi_mca_render_build_port_disable(ren->Desc, &disable);
         if (Adapter->IsT8103) {
-            AppleMcaModify32(clusters,
-                             ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) + disable.offset,
-                             disable.mask, disable.value);
-            AppleMcaModify32(clusters,
-                             ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) + disable.offset,
-                             disable.mask, disable.value);
+            WdfSpinLockAcquire(Adapter->HwLock);
+            AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+            WdfSpinLockRelease(Adapter->HwLock);
         } else {
+            ntasi_mca_render_build_port_disable(ren->Desc, &disable);
             AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
                              disable.value);
             if (NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
@@ -1454,8 +1449,8 @@ VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
                         disable.offset,
                     disable.mask, disable.value);
             }
+            Adapter->Telemetry.RenderPortConnected = FALSE;
         }
-        Adapter->Telemetry.RenderPortConnected = FALSE;
 
         ntasi_mca_render_serdes_disable(ren->Desc, &disable);
         AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,

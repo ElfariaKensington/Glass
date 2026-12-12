@@ -119,6 +119,12 @@ BANNED = (
         re.compile(r"\bMmAllocateContiguousMemory\s*\("),
         "no cache/protection control; use MmAllocateContiguousMemorySpecifyCacheNode",
     ),
+    (
+        "mandatory out-pointer passed as NULL",
+        re.compile(r"\bKeQueryInterruptTimePrecise\s*\(\s*(NULL|0|nullptr)\s*\)"),
+        "QpcTimeStamp is _Out_, not optional: the kernel writes through it; "
+        "pass the address of a ULONG64",
+    ),
 )
 
 MAP_IO_CALL = re.compile(r"\bMmMapIoSpaceEx\s*\((.*?)\)", re.S)
@@ -188,6 +194,7 @@ BAD_SOURCES = {
     "plain mmio": "void f(void){ MmMapIoSpace(a,b,c); }",
     "executable pool type": "void f(void){ void*p=ExAllocatePool2(NonPagedPool,1,'t'); }",
     "contiguous": "void f(void){ MmAllocateContiguousMemory(1,m); }",
+    "null precise time": "void f(void){ t = KeQueryInterruptTimePrecise(NULL); }",
     "exec mapping": "void f(void){ MmMapIoSpaceEx(a,b,PAGE_EXECUTE_READWRITE); }",
     "vague mapping": "void f(void){ MmMapIoSpaceEx(a,b,MmNonCached); }",
 }

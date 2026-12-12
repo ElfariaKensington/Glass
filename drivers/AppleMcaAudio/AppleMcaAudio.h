@@ -402,6 +402,7 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               Mapped[NTASI_MCA_RES_MAX];
     ULONG               MappedLength[NTASI_MCA_RES_MAX];
     ULONG               ResourceCount;
+    BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
     ULONG               PmgrWindowBaseOffset;
@@ -415,8 +416,9 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             UnitIdValid;
     ULONG               SpeakerId;
     BOOLEAN             SpeakerIdValid;
-    PVOID               T8103GpioAp; /* direct map of 0x23c100000 + 0x1000 to avoid SPI3 Code 12 */
-    PVOID               T8103Pmgr;   /* direct map of 0x23b700000 + 0x1000 to avoid KBBL Code 12 */
+    BOOLEAN             AcpiSharedSpeakerResources;
+    BOOLEAN             PmgrResourceShared;
+    BOOLEAN             GpioResourceShared;
     struct ntasi_nco_tables NcoTables;
     struct ntasi_atsp_state Atsp;
     struct ntasi_sgv2_interlock Sgv2;
@@ -569,7 +571,11 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
                                     struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter);
 /* ACTIVE -> MUTE.  Takes no token, deliberately. */
-VOID     AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
+/* Caller holds HwLock. A failed mute enters the hardware fault path. */
+NTSTATUS AppleMcaAmpMuteT8103Locked(PNTASI_MCA_ADAPTER Adapter);
+/* Caller holds HwLock and has validated the J313 audible grant. */
+NTSTATUS AppleMcaAmpApplyT8103CeilingLocked(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- AppleMcaMca.c: NCO + MCA cluster bring-up ------------------------- */

@@ -168,10 +168,8 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
          * limiting + hardware -20 dB DVC clamp while output is active.
          * Push locked DVC whenever tripped, lease-expired, or not audible.
          */
-        BOOLEAN audible_now = Adapter->SpeakerguardRequired
-                                  ? (BOOLEAN)ntasi_sgv2_audible_permitted(
-                                        &Adapter->Sgv2, AppleMcaSafetyNow())
-                                  : Adapter->SpeakerAudibleOptIn;
+        BOOLEAN audible_now = (BOOLEAN)ntasi_sgv2_audible_permitted(
+            &Adapter->Sgv2, AppleMcaSafetyNow());
         if (Adapter->Safety.tripped || !Adapter->Telemetry.AmpsOutputActive ||
             !audible_now) {
             for (i = 0; i < count; i++) {
@@ -196,9 +194,6 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
                                                 AppleMcaSafetyResetPin(Adapter),
                                                 FALSE);
                 }
-            }
-            if (!audible_now && Adapter->Telemetry.AmpsOutputActive) {
-                Adapter->Telemetry.AmpsOutputActive = FALSE;
             }
         }
         Adapter->Telemetry.RenderPermitted =
@@ -322,10 +317,10 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
     if (adapter->IsT8103) {
         ULONG64 now = AppleMcaSafetyNow();
 
-        if (ntasi_sgv2_tick(&adapter->Sgv2, now)) {
-            /* Lease expired: disconnect pins immediately and clamp DVC below. */
+        (VOID)ntasi_sgv2_tick(&adapter->Sgv2, now);
+        if (!ntasi_sgv2_audible_permitted(&adapter->Sgv2, now)) {
+            (VOID)AppleMcaAmpMuteT8103Locked(adapter);
             AppleMcaDmaDisconnectRenderPortT8103(adapter);
-            adapter->Telemetry.AmpsOutputActive = FALSE;
         }
         if (adapter->Atsp.initialised && !adapter->AcxRenderStreamRunning) {
             if (adapter->LastAtspIdle100ns != 0u && now > adapter->LastAtspIdle100ns) {
@@ -387,6 +382,7 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
     WdfSpinLockRelease(Adapter->HwLock);
 
     if (Adapter->SafetyTimer != NULL) {
+        /* ReleaseHardware stops the watchdog without freeing the timer. */
         (VOID)WdfTimerStart(Adapter->SafetyTimer,
                             WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
         return STATUS_SUCCESS;
@@ -433,6 +429,8 @@ VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter)
     Adapter->RenderPermitted = FALSE;
     Adapter->Telemetry.RenderPermitted = FALSE;
     if (Adapter->HardwareReady) {
+        if (Adapter->IsT8103)
+            (VOID)AppleMcaAmpMuteT8103Locked(Adapter);
         AppleMcaDmaDisconnectRenderPortT8103(Adapter);
         AppleMcaSafetyApplyLocked(Adapter);
         (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
