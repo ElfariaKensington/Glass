@@ -238,7 +238,10 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
         LeaveCriticalSection(&pD->presentLock);
         return hr;
     }
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    /* DXVK Signal already executes an explicit flush. A second flush
+     * on every G13 present adds a redundant submission boundary. */
+    if (pD->GpuGeneration != 13u)
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
     completed = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
     if (completed >= value) {
         LeaveCriticalSection(&pD->presentLock);
@@ -278,7 +281,13 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
             hr = DXGI_ERROR_DEVICE_HUNG;
             break;
         }
-        wait_result = WaitForSingleObject(event, (DWORD)(deadline - now));
+        /* A delayed event must not park the compositor for an entire
+         * second after the fence has retired. Recheck the actual value
+         * without rearming the same event or extending the deadline. */
+        DWORD slice = (DWORD)(deadline - now);
+        if (pD->GpuGeneration == 13u && slice > 4u)
+            slice = 4u;
+        wait_result = WaitForSingleObject(event, slice);
         if (wait_result == WAIT_TIMEOUT)
             continue;
         if (wait_result != WAIT_OBJECT_0) {
