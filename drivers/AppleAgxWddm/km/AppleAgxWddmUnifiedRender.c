@@ -2357,6 +2357,24 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
             RtlInitUnicodeString(&name, L"AgxwG15RecoverDiag");
             (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)rd, (ULONG)sizeof(*rd));
         }
+        if (St->Boot != NULL && St->Boot->config.is_g15c)
+        {
+            struct agxw_g15_fault_log *fl = agxw_g15_boot_fault_log(St->Boot);
+            if (fl != NULL)
+            {
+                BOOLEAN interesting = (fl->total_faults != 0u);
+                for (ULONG ek = 0u; !interesting && ek < 16u; ek++)
+                {
+                    if (ek != 1u && fl->event_kind_counts[ek] != 0u)
+                        interesting = TRUE;
+                }
+                if (interesting)
+                {
+                    RtlInitUnicodeString(&name, L"AgxwG15FaultLog");
+                    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)fl, (ULONG)sizeof(*fl));
+                }
+            }
+        }
     }
     if (St->Boot != NULL && St->Boot->config.is_g15c && St->SharedJob != NULL)
     {
@@ -5411,8 +5429,14 @@ static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AG
             (VOID)InterlockedExchange(&St->FaultPid, (LONG)(ULONG_PTR)proc->OwnerProcessId);
     }
 
-    /* Capture VDM/CDM stream + XRAY + GEOM footer before recovery resets inflight slots. */
+    /* Capture VDM/CDM stream + XRAY + GEOM footer + persistent fault history
+     * before recovery resets inflight slots. */
     AgxwG17rCaptureFaultVdmLocked(St->Adapter, job, TRUE);
+    if (St->Boot != NULL && St->Boot->config.is_g15c)
+    {
+        ULONG fpid = (ULONG)InterlockedCompareExchange(&St->FaultPid, 0, 0);
+        agxw_g15_job_record_fault_log(job, fpid, (int32_t)Result);
+    }
 
     {
         const int rr = AgxwG17rV27JobRecover(job);

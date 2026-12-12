@@ -96,6 +96,8 @@ void agxw_g15_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
 uint32_t agxw_g15_job_copy_fault_work_regs(const struct agxw_g17_job *job, uint8_t *dst,
                                            size_t dst_cap, uint32_t *out_cdm_len);
 
+void agxw_g15_job_record_fault_log(struct agxw_g17_job *job, uint32_t pid, int32_t result);
+
 #if defined(__cplusplus)
 }
 #endif

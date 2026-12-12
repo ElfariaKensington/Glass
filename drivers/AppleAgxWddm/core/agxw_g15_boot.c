@@ -859,6 +859,9 @@ static int drain_event_ring(struct agxw_g17_boot *b, struct agxw_g15_boot_state 
         if (b->trace.reports_drained != UINT32_MAX)
             b->trace.reports_drained++;
 
+        if (words[0] < 16u)
+            s->fault_log.event_kind_counts[words[0]]++;
+
         if (words[0] == 1u)
         {
             /* Stage event bitmask in words[1..4] (128 bits). */
@@ -892,6 +895,12 @@ static int drain_event_ring(struct agxw_g17_boot *b, struct agxw_g15_boot_state 
             b->trace.recovery_events++;
             memcpy(s->last_error_words, words, sizeof(words));
             err = AGXW_G17_BOOT_ERR_REPORT;
+        }
+        else
+        {
+            /* Record any unexpected/unhandled event type (e.g. GrowTVB 6/7). */
+            for (uint32_t w = 0; w < 8u; w++)
+                s->fault_log.last_other_words[w] = words[w];
         }
 
         cons = (cons + 1u) % AGXW_G15_RING_SLOTS;
@@ -1251,8 +1260,14 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x09cu, top100);
         s->pstate_cap = top100;
         put32u(g, 0x7f0u, 1u);
-        put32u(g, 0x99cu, 40u);
-        put32u(g, 0x9a0u, 10u);
+        /* Raise 3D (DM1, 0x99c) and TA (DM0, 0x9a0) progress_check_interval on G15S
+         * (14-core GPU) from 40 ms / 10 ms (80 ms / 20 ms 2-tick kill) to 1500 ms /
+         * 1000 ms (3.0 s / 2.0 s 2-tick kill) so heavy CAD / SolidWorks assemblies
+         * are not prematurely killed by TimeoutMsg (0x70/0x71) while genuine hangs
+         * still trigger Phase 1 in-place recovery well inside 17.6 s 0x9d0/0x9dc
+         * and 30 s NEXT_RENDER_TIMEOUT_US. */
+        put32u(g, 0x99cu, is_g15s ? 1500u : 40u);
+        put32u(g, 0x9a0u, is_g15s ? 1000u : 10u);
         /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
          * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
          * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
@@ -2122,6 +2137,17 @@ struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b
     s->recover_diag.error_events = s->error_events;
     s->recover_diag.last_error_word0 = s->last_error_words[0];
     return &s->recover_diag;
+}
+
+struct agxw_g15_fault_log *agxw_g15_boot_fault_log(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || !b->config.is_g15c)
+        return NULL;
+    s->fault_log.magic = AGXW_G15_FAULT_LOG_MAGIC;
+    s->fault_log.version = AGXW_G15_FAULT_LOG_VERSION;
+    s->fault_log.size = (uint32_t)sizeof(s->fault_log);
+    return &s->fault_log;
 }
 
 int agxw_g15_boot_has_fault_snapshot(const struct agxw_g17_boot *b)

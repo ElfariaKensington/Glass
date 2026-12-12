@@ -3469,6 +3469,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     if (pipelined)
     {
         if (job->generation == 0u || gs->pb_exposed == 0u ||
+            gs->prev_render_was_initbm != 0u ||
             gs->order_count >= G15_TOTAL_INFLIGHT ||
             gs->inflight_count >= g15_render_pipeline_limit(job) ||
             gs->inflight_rt_render != 0u ||
@@ -3839,7 +3840,8 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
          * non-RT renders, which use the independent TA/FS + r_pool slot 33 engine). */
         int render_ok = (gs->inflight_rt_render == 0u &&
                          (gs->inflight_count == 0u ||
-                          (gs->pb_exposed != 0u && job->generation > 0u)));
+                          (gs->pb_exposed != 0u && gs->prev_render_was_initbm == 0u &&
+                           job->generation > 0u)));
         int rt_ok = is_rt
                         ? (render_ok &&
                            gs->cp_inflight_count < G15_RT_COMPUTE_MAX_PIPELINE &&
@@ -4171,6 +4173,8 @@ static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_j
 
         gs->inflight_head = (gs->inflight_head + 1u) % G15_UNITS;
         gs->inflight_count--;
+        if (gs->inflight_count == 0u)
+            gs->prev_render_was_initbm = 0u;
         if (done.is_rt != 0u && gs->inflight_rt_render > 0u)
             gs->inflight_rt_render--;
         for (uint32_t i = 0u; i < gs->order_count; i++)
@@ -4789,9 +4793,11 @@ int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *comman
         !job->boot->running || job->boot->faulted)
         return 0;
     /* Pipeline non-RT render passes behind earlier non-RT renders and computes
-     * (including RT computes on the independent CDM/cp_pool engine) once initbm
-     * (generation 1) has completed; drain before/after any RT/SCS render. */
+     * (including RT computes on the independent CDM/cp_pool engine) once any
+     * in-flight InitBM render (boot gen 1 or post-recovery) has completed;
+     * drain before/after any RT/SCS render. */
     return job->generation > 0u && gs->pb_exposed != 0u &&
+           gs->prev_render_was_initbm == 0u &&
            gs->order_count > 0u && gs->order_count < G15_TOTAL_INFLIGHT &&
            gs->inflight_count < g15_render_pipeline_limit(job) &&
            gs->inflight_rt_render == 0u &&
@@ -4813,7 +4819,8 @@ int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const 
     int is_rt = compute_payload_is_rt(payload, bytes);
     int render_ok = (gs->inflight_rt_render == 0u &&
                      (gs->inflight_count == 0u ||
-                      (gs->pb_exposed != 0u && job->generation > 0u)));
+                      (gs->pb_exposed != 0u && gs->prev_render_was_initbm == 0u &&
+                       job->generation > 0u)));
     int rt_ok = is_rt
                     ? (render_ok &&
                        gs->cp_inflight_count < G15_RT_COMPUTE_MAX_PIPELINE &&
@@ -5167,4 +5174,106 @@ void agxw_g15_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
                                      ? gs->inflight[gs->inflight_head].fs_stamp
                                      : gs->q_fs.target_stamp);
     out->signalled = job->boot != NULL ? job->boot->signalled[0] : 0u;
+}
+
+void agxw_g15_job_record_fault_log(struct agxw_g17_job *job, uint32_t pid, int32_t result)
+{
+    struct agxw_g15_job_state *gs =
+        (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    struct agxw_g15_boot_state *bs =
+        (job != NULL && job->boot != NULL && job->boot->config.is_g15c)
+            ? (struct agxw_g15_boot_state *)job->boot->g15
+            : NULL;
+    struct agxw_g15_fault_log *fl;
+    struct agxw_g15_fault_log_entry *e;
+    uint32_t idx;
+    uint64_t tpu;
+
+    if (gs == NULL || bs == NULL)
+        return;
+    fl = agxw_g15_boot_fault_log(job->boot);
+    if (fl == NULL)
+        return;
+    fl->total_faults++;
+    idx = (fl->total_faults <= 4u) ? (fl->total_faults - 1u)
+                                   : (4u + ((fl->total_faults - 5u) & 3u));
+    e = &fl->entries[idx];
+    memset(e, 0, sizeof(*e));
+    e->seq = fl->total_faults;
+    e->pid = pid;
+    e->result = result;
+    e->words[0] = bs->last_error_words[0];
+    e->words[1] = bs->last_error_words[1];
+    e->words[2] = bs->last_error_words[2];
+    e->words[3] = bs->last_error_words[3];
+    e->gmmu_info = bs->first_fault_status;
+    e->gmmu_addr = bs->first_fault_addr;
+    if (e->gmmu_info == 0u)
+    {
+        for (uint32_t b = 0u; b < 4u; b++)
+        {
+            if (bs->fault_status[b] != 0u)
+            {
+                e->gmmu_info = bs->fault_status[b];
+                e->gmmu_addr = bs->fault_addr[b];
+                break;
+            }
+        }
+    }
+    tpu = (job->boot->ticks_per_us != 0u) ? (uint64_t)job->boot->ticks_per_us : 1u;
+    if (gs->inflight_is_compute)
+    {
+        const struct g15_inflight_compute *hc =
+            (gs->cp_inflight_count > 0u) ? &gs->cp_inflight[gs->cp_inflight_head] : NULL;
+        uint64_t now_t = now_counter(job->boot);
+        e->gen = (hc != NULL) ? hc->generation : gs->compute_ordinal;
+        if (hc != NULL && now_t >= hc->since)
+        {
+            uint64_t us = (now_t - hc->since) / tpu;
+            e->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+        }
+        e->extra_flags = 1u | (((hc != NULL ? hc->unit : 0u) & 0xfu) << 4) |
+                         ((gs->cp_inflight_count & 0xffu) << 8) |
+                         ((gs->inflight_count & 0xffu) << 16);
+    }
+    else
+    {
+        const struct g15_inflight_render *hr =
+            (gs->inflight_count > 0u) ? &gs->inflight[gs->inflight_head] : NULL;
+        uint64_t now_t = now_counter(job->boot);
+        e->gen = (hr != NULL) ? hr->generation : gs->draw_ordinal;
+        if (hr != NULL && now_t >= hr->since)
+        {
+            uint64_t us = (now_t - hr->since) / tpu;
+            e->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+        }
+        e->width_height = (gs->last_render.width & 0xffffu) |
+                          ((gs->last_render.height & 0xffffu) << 16);
+        e->render_flags = gs->last_render.flags;
+        if (hr != NULL && hr->unit < G15_UNITS)
+        {
+            const struct g15_render_unit *ru = &gs->render[hr->unit];
+            const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
+            uint32_t ta_done = stamp_reached(get32_v(gs->q_ta.user_stamp.mem.cpu, 0u),
+                                             hr->ta_stamp, gs->q_ta.target_stamp)
+                                   ? 1u
+                                   : 0u;
+            uint32_t fs_done = stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u),
+                                             hr->fs_stamp, gs->q_fs.target_stamp)
+                                   ? 1u
+                                   : 0u;
+            e->extra_flags = (ta_done << 1) | (fs_done << 2) |
+                             ((gs->prev_render_was_initbm & 1u) << 3) |
+                             ((hr->unit & 0xfu) << 4) |
+                             ((gs->inflight_count & 0xffu) << 8) |
+                             ((gs->cp_inflight_count & 0xffu) << 16);
+            if (its != NULL)
+            {
+                e->ta_start = get64_unaligned_v(its, 0x00u);
+                e->ta_end = get64_unaligned_v(its, 0x08u);
+                e->frag_start = get64_unaligned_v(its, 0x20u);
+                e->frag_end = get64_unaligned_v(its, 0x28u);
+            }
+        }
+    }
 }
