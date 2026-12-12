@@ -22,6 +22,7 @@
 enum ntasi_rtkit_power_state {
     NTASI_RTKIT_POWER_OFF = 0x00,
     NTASI_RTKIT_POWER_SLEEP = 0x01,
+    NTASI_RTKIT_POWER_IDLE = 0x201,
     NTASI_RTKIT_POWER_QUIESCED = 0x10,
     NTASI_RTKIT_POWER_ON = 0x20,
     NTASI_RTKIT_POWER_INIT = 0x220,
@@ -237,6 +238,7 @@ struct ntasi_rtkit_runtime {
     struct ntasi_rtkit_shared_buffer ioreport;
     struct ntasi_rtkit_shared_buffer oslog;
     bool booted;
+    bool warm_restart;
     bool crashed;
 
     /*
@@ -408,6 +410,10 @@ int ntasi_rtkit_runtime_sleep(struct ntasi_rtkit_runtime *runtime);
  * which interleave with the AP/IOP power acknowledgements. */
 int ntasi_rtkit_runtime_sleep_drain_application(
     struct ntasi_rtkit_runtime *runtime);
+/* S2R idle (AP_PWR_STATE=0x201 then IOP_PWR_STATE=0x201, Linux apple_rtkit_idle_with). */
+int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime);
+/* S2R warm restart: keeps existing shared buffers, runs COLD boot with warm EPMAP reply. */
+int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime);
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime);
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime);
 

@@ -784,6 +784,12 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         reply = with_type(NTASI_RTKIT_MGMT_EPMAP) |
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
         reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        if (runtime->warm_restart) {
+            if (done)
+                reply |= (uint64_t)bitmap;
+            else
+                reply |= (uint64_t)bitmap | (UINT64_C(1) << 1);
+        }
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_REPLY_EPMAP;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT, reply);
         if (status != 0)
@@ -793,7 +799,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_START_ENDPOINTS;
 
-    {
+    if (!runtime->warm_restart) {
         /*
          * `required` endpoints abort the boot if they are advertised but
          * refuse to start.  TRACEKIT (0x0a) is deliberately optional: m1n1's
@@ -917,6 +923,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             runtime->ap_power_acked = true;
     }
 
+    runtime->warm_restart = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_DONE;
     runtime->booted = true;
     return NTASI_RTKIT_RUNTIME_OK;
@@ -988,6 +995,50 @@ int ntasi_rtkit_runtime_sleep_drain_application(
     runtime->booted = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
     return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime)
+{
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL || !runtime->booted)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SLEEP;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_AP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_ap_power(runtime, NTASI_RTKIT_POWER_IDLE, true);
+    if (status != 0)
+        return status;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_IOP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_iop_power(runtime, NTASI_RTKIT_POWER_IDLE, true);
+    if (status != 0)
+        return status;
+    runtime->booted = false;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
+    return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime)
+{
+    enum ntasi_rtkit_boot_mode saved_mode;
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    saved_mode = runtime->boot_mode;
+    runtime->boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
+    runtime->warm_restart = true;
+    status = ntasi_rtkit_runtime_boot(runtime);
+    runtime->warm_restart = false;
+    runtime->boot_mode = saved_mode;
+    return status;
 }
 
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime)
