@@ -2039,7 +2039,18 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0x900u, bg_a);
     put64(w, 0x928u, pbg_r);
     put64(w, 0x930u, pbg_a);
-    put64(w, 0x938u, u->zls_control);
+    {
+        /* Force Z/S store on TVB-overflow partial renders whenever a backing
+         * depth/stencil plane is bound (matching G17/M5 PARTIAL_STORE). Never
+         * force z_load/s_load here: JobParameters3 is shared with the initial
+         * partial pass where loadOp=CLEAR must clear rather than load
+         * uninitialized RAM. */
+        uint64_t partial_zls =
+            u->zls_control |
+            (u->depth.base != 0u ? (UINT64_C(1) << 19) : 0u) |
+            (u->stencil.base != 0u ? (UINT64_C(1) << 18) : 0u);
+        put64(w, 0x938u, partial_zls);
+    }
     put64(w, 0x940u, 0x04040404u);
     put64(w, 0x948u, u->depth.base);
     put64(w, 0x950u, (uint64_t)u->depth.stride);
