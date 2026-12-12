@@ -33,7 +33,7 @@
 # result.json ("not_run") exactly one line saying so; that is not a failure.
 #
 # Exit 0 only when every declared suite and check ran and passed (result.json
-# "PASS"): 33 plain suites, 34 with --m1n1-git. A missing input is a failure
+# "PASS"): 37 plain suites, 38 with --m1n1-git. A missing input is a failure
 # ("cannot run: input missing"), never a skip. See REPAIR-20261118.md.
 
 set -eu
@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=36
-EXPECTED_SANITIZE=35
+EXPECTED_PLAIN=37
+EXPECTED_SANITIZE=36
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -558,6 +558,11 @@ build_and_run agxw-clock \
     "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
     "$root/tests/AgxwClockTests.c"
 
+# The CRTC_VSYNC one-shot schedule: the callback's decision and the overlap of
+# an older callback with a newer swap-completion re-phase, in both orders.
+build_and_run agxw-vsync-schedule \
+    "$root/tests/AgxwVsyncScheduleTests.c"
+
 build_and_run agxw-history \
     "$root/core/agxw_history.c" \
     "$root/tests/AgxwHistoryTests.c"
@@ -851,6 +856,10 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_clock.c" \
         "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
         "$root/tests/AgxwClockTests.c"
+
+    sanitize_and_run agxw-vsync-schedule \
+        -I "$root/core" \
+        "$root/tests/AgxwVsyncScheduleTests.c"
 
     sanitize_and_run agxw-history \
         -I "$root/core" \

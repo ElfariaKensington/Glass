@@ -5753,6 +5753,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     AgxwDriverObject = DriverObject;
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
+    AgxwDisplayVsyncScheduleInit();
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.

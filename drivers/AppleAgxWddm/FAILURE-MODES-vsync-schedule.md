@@ -50,3 +50,32 @@ accept an absolute due time.
   does (see PR evidence).
 - **V6** tearing or double frames from the new phase: not expected; the timer
   only paces notifications, scanout retirement is unchanged.
+
+## Review follow-up: overlapping callback and re-phase (written before the fix)
+
+Reported on Glass#106: a timer callback already past its rundown check can
+run concurrently with a swap-completion re-phase. If the re-phase stores and
+arms its new due point (completion + period + 0.75 ms) before the old
+callback reads the schedule, the callback takes that future due point as its
+own, adds a period and re-arms over it: the next tick lands a whole period
+late (modelled: 9.08 ms -> 17.42 ms after completion at 120 Hz).
+
+- **V7** an older callback overwrites a newer re-phase. Guards:
+  1. One spin lock serializes "read due point, decide, store, ExSetTimer"
+     in all three arm paths (callback, re-phase, ControlInterrupt enable),
+     so the arms are ordered and the last one stored is the one armed.
+  2. The callback advances the schedule only when the stored due point is
+     no longer in the future (more than half a period ahead means a newer
+     arm replaced the tick that fired; the callback leaves it alone). It
+     still notifies: its tick did occur.
+  3. The decision is a pure function (`core/agxw_vsync_schedule.h`), and a
+     host suite replays both orders (callback then re-phase, re-phase then
+     callback) and checks that the re-phase deadline survives each time.
+- **V8** the lock is taken at an IRQL it cannot be taken at, or held across
+  a blocking call: all three paths run at or below DISPATCH_LEVEL, the lock
+  is a spin lock acquired with KeAcquireSpinLock, and only ExSetTimer /
+  ExCancelTimer (both callable at DISPATCH_LEVEL) run under it.
+- **V9** a callback that fires early by more than half a period skips its
+  re-arm and VSync stops: high-resolution timers do not expire before their
+  due time by more than the clock granularity, far below half a period.
+  Sign if it happens anyway: callback count stops rising while enabled.
