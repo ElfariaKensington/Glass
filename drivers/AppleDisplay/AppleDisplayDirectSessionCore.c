@@ -816,11 +816,11 @@ static int client_call(void *opaque, const char wire_tag[4],
                        uint8_t *output)
 {
     struct asi_direct_session *s = opaque;
-    return asi_dcp_dcpep_runtime_call(&s->dcpep, wire_tag, input, in_len,
-                                      out_len, output, out_len) ==
-                   ASI_DCP_DCPEP_RUNTIME_OK
-               ? 0
-               : -1;
+    int rc = asi_dcp_dcpep_runtime_call(&s->dcpep, wire_tag, input, in_len,
+                                        out_len, output, out_len);
+    s->s2r_last_call_idx++;
+    s->s2r_last_dcpep_status = rc;
+    return rc == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
 }
 
 static int client_call_oob(void *opaque, const char wire_tag[4],
@@ -828,11 +828,11 @@ static int client_call_oob(void *opaque, const char wire_tag[4],
                            uint8_t *output)
 {
     struct asi_direct_session *s = opaque;
-    return asi_dcp_dcpep_runtime_call_oob(&s->dcpep, wire_tag, input, in_len,
-                                          out_len, output, out_len) ==
-                   ASI_DCP_DCPEP_RUNTIME_OK
-               ? 0
-               : -1;
+    int rc = asi_dcp_dcpep_runtime_call_oob(&s->dcpep, wire_tag, input, in_len,
+                                            out_len, output, out_len);
+    s->s2r_last_call_idx++;
+    s->s2r_last_dcpep_status = rc;
+    return rc == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
 }
 
 static struct asi_direct_session_buffer *buffer_slot(struct asi_direct_session *s)
@@ -2608,15 +2608,33 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     }
     s->serviceable = 1;
 
-    /* Step 13: OOBCMD set_power_state(1) (A464..A534(1) OOB) */
+    /* Settle 5 ms after warm RTKit boot to drain any post-boot messages. */
+    s2r_drain_us(s, 5000ull);
+
+    /* Step 13: set_power_state(1) (A464..A534(1) OOB, with in-band fallback) */
     s->s2r_d572_seen = 0;
     s->s2r_d572_on = 0xffffffffu;
+    s->s2r_last_call_idx = 0;
+    s->s2r_last_dcpep_status = 0;
     s->s2r_last_step = 13;
-    s->dcpep.call_deadline_us = now_us(s) + 2000000ull;
+    s->dcpep.call_quiet_poll_limit = 300000u;
+    s->dcpep.call_deadline_us = now_us(s) + 3000000ull;
     status = asi_dcp_h17g_client_s2r_power(&s->client, true, true, true);
     s->dcpep.call_deadline_us = 0;
+    if ((status != ASI_DCP_H17G_CLIENT_OK || s->crashed) &&
+        !s->crashed && s->s2r_last_call_idx == 7u) {
+        /* A464..A462 succeeded, OOBCMD A534(1) failed -> try in-band A534(1). */
+        s->dcpep.channel_dirty = 0;
+        s->dcpep.call_deadline_us = now_us(s) + 3000000ull;
+        status = asi_dcp_h17g_client_s2r_power(&s->client, true, false, false);
+        s->dcpep.call_deadline_us = 0;
+    }
+    s->dcpep.call_quiet_poll_limit = 0;
     if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
-        s->s2r_last_status = status;
+        /* Pack (crashed << 24) | (call_idx << 16) | (dcpep_status & 0xFFFF). */
+        s->s2r_last_status = (int32_t)(((uint32_t)(s->crashed ? 1u : 0u) << 24) |
+                                       (s->s2r_last_call_idx << 16) |
+                                       ((uint32_t)s->s2r_last_dcpep_status & 0xffffu));
         return ASI_DIRECT_SESSION_ERR_CLIENT;
     }
 

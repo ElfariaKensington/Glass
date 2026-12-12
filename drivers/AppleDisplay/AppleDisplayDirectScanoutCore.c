@@ -580,6 +580,8 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         o->saved_nits = level;
         o->panel_on = 0;
         o->blanks++;
+        if (s->ops.s2r_power_down != NULL)
+            (void)asi_direct_session_s2r_suspend(s);
     } else {
         const struct asi_direct_scanout *fb = active_surface(b, o);
         uint32_t level = o->saved_nits;
@@ -591,6 +593,15 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
+        if (s->s2r_powered_off) {
+            status = asi_direct_session_s2r_resume(s);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                s->window = &o->off_window;
+                o->restore_failures++;
+                o->last_status = status;
+                return status;
+            }
+        }
         b->internal_op = 1;
         b->internal_id = 0;
         b->internal_done = 0;

@@ -350,6 +350,8 @@ struct asi_direct_session {
     int32_t s2r_last_status;
     uint32_t s2r_suspends;
     uint32_t s2r_resumes;
+    int32_t s2r_last_dcpep_status;
+    uint32_t s2r_last_call_idx;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit
      * is up IS the crash (boots 77, 83, 85: last rx 0x116100070c4000, then

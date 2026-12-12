@@ -1015,20 +1015,41 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
     UNICODE_STRING Path;
     OBJECT_ATTRIBUTES Attr;
     HANDLE Key = NULL;
-    static const PCWSTR Names[6] = {
+    static const PCWSTR Names[10] = {
         L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
         L"DcpS2rLastStatus", L"DcpS2rCpuPsOff", L"DcpS2rCpuPsOn",
+        L"DcpS2rDiag1", L"DcpS2rDiag2", L"DcpS2rDiag3", L"DcpS2rDiag4",
     };
-    ULONG Vals[6];
+    ULONG Vals[10];
+    ULONG LastCbTag = 0;
+    ULONG LastDeclTag = 0;
 
     if (Session == NULL || C == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
+    if (Session->dcpep.callbacks_seen > 0u) {
+        const char *T = Session->dcpep.cb_tag_ring[
+            (Session->dcpep.callbacks_seen - 1u) % ASI_DCP_DCPEP_CB_RING];
+        LastCbTag = ((ULONG)(UCHAR)T[0] << 24) | ((ULONG)(UCHAR)T[1] << 16) |
+                    ((ULONG)(UCHAR)T[2] << 8) | (ULONG)(UCHAR)T[3];
+    }
+    LastDeclTag = ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[0] << 24) |
+                  ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[1] << 16) |
+                  ((ULONG)(UCHAR)Session->dcpep.last_declined_tag[2] << 8) |
+                  (ULONG)(UCHAR)Session->dcpep.last_declined_tag[3];
     Vals[0] = Session->s2r_suspends;
     Vals[1] = Session->s2r_resumes;
     Vals[2] = Session->s2r_last_step;
     Vals[3] = (ULONG)Session->s2r_last_status;
     Vals[4] = C->S2rCpuPsOff;
     Vals[5] = C->S2rCpuPsOn;
+    Vals[6] = ((ULONG)(Session->s2r_d572_seen ? 1u : 0u) << 24) |
+              ((ULONG)(Session->s2r_d572_on & 0xffu) << 16) |
+              ((ULONG)(Session->dcpep.deadline_abandoned_calls & 0xffu) << 8) |
+              (ULONG)(Session->dcpep.unrecognised_messages & 0xffu);
+    Vals[7] = ((ULONG)(Session->dcpep.callbacks_seen & 0xffffu) << 16) |
+              (ULONG)(Session->dcpep.callbacks_declined & 0xffffu);
+    Vals[8] = LastCbTag;
+    Vals[9] = LastDeclTag;
 
     RtlInitUnicodeString(
         &Path,
@@ -1038,7 +1059,7 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
                                NULL, NULL);
     if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_SET_VALUE, &Attr)))
         return;
-    for (ULONG i = 0; i < 6u; i++) {
+    for (ULONG i = 0; i < 10u; i++) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Names[i]);
         (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
@@ -2896,6 +2917,8 @@ static VOID J813sRecordWriteWorker(PVOID Context)
                                (const UCHAR *)&Run->RuntimeStatsWriteBuf,
                                (ULONG)sizeof(Run->RuntimeStatsWriteBuf), Flush);
     }
+    if (Run->C.S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, &Run->C);
     Wrote = J813sNowUs(NULL) - Wrote;
     J813sLock(Run);
     Run->Owner.record_writes++;
@@ -3290,6 +3313,8 @@ NTSTATUS AppleDisplayDirectOwnerStartEx(
 #endif
     KeMemoryBarrier();
     (VOID)InterlockedExchangePointer((PVOID volatile *)&J813sOwner, Run);
+    if (Run->C.S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, &Run->C);
     if (J813sIrqRingDepth() != 0u)
         (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
@@ -3462,6 +3487,11 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
         J813sCursorOnPanelPowerLocked(Run, On);
         Status = asi_direct_external_panel_power(&Run->External, &Run->Owner,
                                                Run->Gate, On ? 1 : 0);
+        if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
+            !Run->Session->s2r_powered_off && Run->C.S2rSavedIrqArmed) {
+            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+            Run->C.S2rSavedIrqArmed = 0;
+        }
         if (On && Status == ASI_DIRECT_SESSION_OK && Run->Cursor.PendingValid)
             J813sCursorOnSwapCompleteLocked(Run);
         if (!Run->External.pending && !Run->External.cursor_pending)
