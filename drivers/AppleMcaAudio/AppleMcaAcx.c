@@ -665,8 +665,17 @@ NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
     ACX_JACK_CALLBACKS_INIT(&callbacks);
     callbacks.EvtAcxJackRetrievePresenceState = AppleMcaEvtJackPresence;
     ACX_JACK_CONFIG_INIT(&config);
-    config.Flags = AcxJackConfigJackDetection;
-    config.Callbacks = &callbacks;
+    /* The headphone pin is the only safe render endpoint on this board.
+     * Keep it enumerated across unplug. The codec still requires a real
+     * tip and verified speaker shutdown before unmuting. Mic detection
+     * remains dynamic because the shared codec cannot capture and render
+     * simultaneously. */
+    if (Headphones && Adapter->J316s) {
+        config.Flags = AcxJackConfigNoFlags;
+    } else {
+        config.Flags = AcxJackConfigJackDetection;
+        config.Callbacks = &callbacks;
+    }
     config.Description.ChannelMapping = Headphones ?
         SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT : SPEAKER_FRONT_CENTER;
     config.Description.ConnectionType = AcxConnType3Point5mm;
@@ -691,7 +700,7 @@ NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
 
 VOID AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter)
 {
-    if (Adapter->AcxHeadphoneJack != NULL)
+    if (!Adapter->J316s && Adapter->AcxHeadphoneJack != NULL)
         AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadphoneJack);
     if (Adapter->AcxHeadsetMicJack != NULL)
         AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadsetMicJack);

@@ -325,29 +325,21 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /*
-     * Mark the stream live BEFORE the hardware starts.  The refill runs from
-     * the capture timer and the first period is filled the moment the DMA is
-     * started; a stream still marked idle at that instant would contribute an
-     * underrun for no reason.
-     */
-    WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    /* SetRenderPacket can pre-roll packet zero before Run. A resume
-     * also keeps its cursor and the packets released before Pause. */
-    ctx->Running = TRUE;
-    ctx->Adapter->AcxRenderStreamRunning = TRUE;
-    WdfSpinLockRelease(ctx->Adapter->CaptureLock);
-
-    status = AppleMcaRenderStart(ctx->Adapter, ctx->SampleRate);
-    if (!NT_SUCCESS(status)) {
+    /* The clock and ADMAC must run during codec PLL setup. Leave the
+     * client cursor parked until Run can succeed. Otherwise the refill
+     * can consume pre-roll, even EOS, into a still-muted route. */
+    if (!ctx->Adapter->J316s) {
         WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-        ctx->Running = FALSE;
-        ctx->Adapter->AcxRenderStreamRunning = FALSE;
+        ctx->Running = TRUE;
+        ctx->Adapter->AcxRenderStreamRunning = TRUE;
         WdfSpinLockRelease(ctx->Adapter->CaptureLock);
-        return status;
     }
-
-    return STATUS_SUCCESS;
+    status = AppleMcaRenderStart(ctx->Adapter, ctx->SampleRate);
+    WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
+    ctx->Running = NT_SUCCESS(status) ? TRUE : FALSE;
+    ctx->Adapter->AcxRenderStreamRunning = ctx->Running;
+    WdfSpinLockRelease(ctx->Adapter->CaptureLock);
+    return status;
 }
 
 static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
@@ -383,7 +375,8 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
      * tighter than it is.
      */
     *FifoSize = 0x18u * (NTASI_MCA_RENDER_ENDPOINT_CONTAINER / 8u);
-    *Delay = (NTASI_MCA_CAPTURE_TIMER_MS +
+    *Delay = ((ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->J316s ?
+                  NTASI_MCA_HEADPHONE_TIMER_MS : NTASI_MCA_CAPTURE_TIMER_MS) +
               ((frames * NTASI_MCA_DMA_MAX_QUEUED * 1000u) /
                NTASI_MCA_RENDER_ENDPOINT_RATE)) *
              10000u;
@@ -560,7 +553,7 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
                                             ctx->ReadOffset % ctx->PacketSize != 0u)) {
     case NTASI_MCA_RENDER_PACKET_OK:
         /* A later release can skip a slot but cannot rewind the window. */
-        if ((ctx->ReadyMask >> (ULONG)(Packet - ctx->CurrentPacket)) != 0u) {
+        if ((ctx->ReadyMask & (1u << (ULONG)(Packet - ctx->CurrentPacket))) != 0u) {
             ctx->Adapter->HeadphoneSetPktLate++;
             status = STATUS_DATA_LATE_ERROR;
             break;
@@ -644,13 +637,16 @@ static VOID AppleMcaEvtRenderStreamCleanup(WDFOBJECT Object)
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Running = FALSE;
+    /* Keep ownership through stop. A newly opened stream must never
+     * have its DMA stopped by cleanup of the preceding stream. */
     if (ctx->Adapter->AcxRenderStreamContext == ctx) {
-        ctx->Adapter->AcxRenderStreamContext = NULL;
         ctx->Adapter->AcxRenderStreamRunning = FALSE;
+        WdfSpinLockRelease(ctx->Adapter->CaptureLock);
+        AppleMcaRenderStop(ctx->Adapter);
+        WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
+        ctx->Adapter->AcxRenderStreamContext = NULL;
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
-
-    AppleMcaRenderStop(ctx->Adapter);
     AppleMcaFreeRenderPacketArray(ctx);
 }
 

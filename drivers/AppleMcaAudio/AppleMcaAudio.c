@@ -543,17 +543,29 @@ static VOID AppleMcaRecordHeadphoneState(PNTASI_MCA_ADAPTER Adapter)
     pktDiag[5] = Adapter->HeadphoneSetPktOther;
     WdfSpinLockRelease(Adapter->CaptureLock);
     if (flags == Adapter->LastHeadphoneFlags &&
-        report[1] == (ULONG)Adapter->LastHeadphoneStatus)
-        return;
+        report[1] == (ULONG)Adapter->LastHeadphoneStatus) {
+        /* Record an allocation even when Run never happened. Only refresh
+         * moving packet counters every two seconds while streaming. */
+        if (RtlCompareMemory(pktDiag, Adapter->LastHeadphonePacketDiag,
+                             sizeof(pktDiag)) == sizeof(pktDiag))
+            return;
+        if (pktDiag[0] == Adapter->LastHeadphonePacketDiag[0] &&
+            pktDiag[1] == Adapter->LastHeadphonePacketDiag[1] &&
+            ++Adapter->HeadphoneReportTicks < 20u)
+            return;
+    }
 
     result = WdfDeviceOpenRegistryKey(Adapter->Device, PLUGPLAY_REGKEY_DEVICE,
                                      KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
     if (!NT_SUCCESS(result))
         return;
     result = WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(report), report);
-    (VOID)WdfRegistryAssignValue(key, &pktName, REG_BINARY, sizeof(pktDiag), pktDiag);
+    if (NT_SUCCESS(result))
+        result = WdfRegistryAssignValue(key, &pktName, REG_BINARY, sizeof(pktDiag), pktDiag);
     WdfRegistryClose(key);
     if (NT_SUCCESS(result)) {
+        Adapter->HeadphoneReportTicks = 0;
+        RtlCopyMemory(Adapter->LastHeadphonePacketDiag, pktDiag, sizeof(pktDiag));
         Adapter->LastHeadphoneFlags = flags;
         Adapter->LastHeadphoneStatus = (NTSTATUS)report[1];
     }
@@ -606,7 +618,7 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     AppleMcaJackDrainLocked(adapter);
     WdfSpinLockRelease(adapter->CaptureLock);
 
-    if (adapter->J316s && ++adapter->JackPollTicks >= 25u) {
+    if (adapter->J316s && ++adapter->JackPollTicks >= (100u / NTASI_MCA_HEADPHONE_TIMER_MS)) {
         adapter->JackPollTicks = 0;
         WdfWorkItemEnqueue(adapter->JackPollWork);
     }
