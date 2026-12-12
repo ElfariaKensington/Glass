@@ -212,6 +212,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount;
     ULONG NonPrimaryWriteRefs;
+    ULONG UatLeafRefCount;
     BOOLEAN TransactionReserve;
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;

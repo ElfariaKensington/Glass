@@ -73,35 +73,30 @@ static void test_frequency_protection(void)
 {
     double wf = 0.0, tw = 0.0;
 
-    /* Sub-bass (40 Hz): woofer must be attenuated >40 dB, tweeter >100 dB. */
-    measure_sine(40.0, &wf, &tw);
-    CHECK(wf < -40.0, "40 Hz woofer subsonic protection > 40 dB");
-    CHECK(tw < -100.0, "40 Hz tweeter protection > 100 dB");
+    /* Sub-bass (30 Hz): woofer strongly attenuated, tweeter blocked >65 dB. */
+    measure_sine(30.0, &wf, &tw);
+    CHECK(wf < -18.0, "30 Hz woofer subsonic protection > 18 dB");
+    CHECK(tw < -65.0, "30 Hz tweeter protection > 65 dB");
 
-    /* Bass (100 Hz): woofer attenuated >12 dB, tweeter >85 dB. */
-    measure_sine(100.0, &wf, &tw);
-    CHECK(wf < -12.0, "100 Hz woofer subsonic rolloff > 12 dB");
-    CHECK(tw < -85.0, "100 Hz tweeter protection > 85 dB");
+    /* Bass (120 Hz): woofer J314 bass lift + Bankstown active, tweeter blocked >45 dB. */
+    measure_sine(120.0, &wf, &tw);
+    CHECK(wf > 0.0, "120 Hz woofer J314 bass boost active");
+    CHECK(tw < -45.0, "120 Hz tweeter protection > 45 dB");
 
-    /* Lower-mid (400 Hz): woofer passes cleanly (~0 dB), tweeter blocked >45 dB. */
+    /* Lower-mid (400 Hz): J314 enclosure-resonance dip on woofer, tweeter blocked >25 dB. */
     measure_sine(400.0, &wf, &tw);
-    CHECK(wf > -1.0 && wf < 0.5, "400 Hz woofer passband flat");
-    CHECK(tw < -45.0, "400 Hz tweeter protection > 45 dB");
+    CHECK(wf > -12.0 && wf < -5.0, "400 Hz woofer J314 enclosure correction");
+    CHECK(tw < -25.0, "400 Hz tweeter protection > 25 dB");
 
-    /* 800 Hz: tweeter blocked >24 dB (plus hardware 800 Hz HPF on top). */
+    /* 800 Hz: tweeter attenuated >12 dB in DSP (plus hardware 800 Hz HPF on top). */
     measure_sine(800.0, &wf, &tw);
-    CHECK(wf > -1.5 && wf < 0.5, "800 Hz woofer passband");
-    CHECK(tw < -24.0, "800 Hz tweeter protection > 24 dB");
+    CHECK(wf > -14.0 && wf < -8.0, "800 Hz woofer J314 dip");
+    CHECK(tw < -12.0, "800 Hz tweeter attenuation > 12 dB");
 
-    /* Crossover (1600 Hz): woofer at -6 dB, tweeter at -8 dB (-6 dB - 1.9 dB trim). */
-    measure_sine(1600.0, &wf, &tw);
-    CHECK(wf > -7.0 && wf < -5.0, "1600 Hz woofer at -6 dB");
-    CHECK(tw > -9.0 && tw < -7.0, "1600 Hz tweeter at -8 dB");
-
-    /* High frequency (5000 Hz): tweeter passes cleanly (-2 dB trim), woofer blocked >38 dB. */
+    /* High frequency (5000 Hz): tweeter open passband, woofer blocked >50 dB. */
     measure_sine(5000.0, &wf, &tw);
-    CHECK(wf < -38.0, "5000 Hz woofer rolloff > 38 dB");
-    CHECK(tw > -2.5 && tw < -1.5, "5000 Hz tweeter passband");
+    CHECK(wf < -50.0, "5000 Hz woofer rolloff > 50 dB");
+    CHECK(tw > -2.0 && tw < 3.0, "5000 Hz tweeter J314 passband");
 }
 
 static void test_stereo_isolation(void)
@@ -155,10 +150,10 @@ static void test_full_scale_square_stability(void)
           "full-scale square succeeds");
 
     for (f = 0; f < N; f++) {
-        /* Peak ceiling enforced and low 8 bits remain zero. */
-        CHECK(amps[f * 6u + 0u] <= 1825361100 && amps[f * 6u + 0u] >= -1825361100,
+        /* Peak ceiling enforced (0.90 woofer, 0.85 tweeter) and low 8 bits remain zero. */
+        CHECK(amps[f * 6u + 0u] <= 0x73333300 && amps[f * 6u + 0u] >= -0x73333300,
               "woofer within peak ceiling");
-        CHECK(amps[f * 6u + 2u] <= 1717986918 && amps[f * 6u + 2u] >= -1717986918,
+        CHECK(amps[f * 6u + 2u] <= 0x6CCCCB00 && amps[f * 6u + 2u] >= -0x6CCCCB00,
               "tweeter within peak ceiling");
         CHECK(((uint32_t)amps[f * 6u + 0u] & 0xFFu) == 0u, "woofer canonical 24-in-32");
         CHECK(((uint32_t)amps[f * 6u + 2u] & 0xFFu) == 0u, "tweeter canonical 24-in-32");

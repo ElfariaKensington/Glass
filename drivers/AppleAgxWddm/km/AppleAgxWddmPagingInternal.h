@@ -266,6 +266,8 @@ static __inline ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER Adapter)
 }
 
 /* Internal cross-TU paging prototypes */
+#define AGXW_SHADOW_REVOKE_BATCH_CAP 64u
+
 VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 uint64_t AgxwUatEntryFrame(uint64_t Entry);

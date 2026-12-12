@@ -2967,7 +2967,7 @@ static VOID AgxwDisplayPresentCompletion(
     (void)AgxwCompletionQueueServiceDpc(adapter);
 }
 
-static NTSTATUS AgxwDisplayEvictRetiredSurface(
+static NTSTATUS AgxwDisplayEvictOneRetiredInUseSurface(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
 {
@@ -2980,8 +2980,7 @@ static NTSTATUS AgxwDisplayEvictRetiredSurface(
             &Adapter->DisplayScanoutSurfaces[index];
 
         if (!surface->InUse) {
-            *SurfaceOut = surface;
-            return STATUS_SUCCESS;
+            continue;
         }
         /* Fix (b), SF5: the snapshot slots stay mapped until the stop. */
         if (AgxwDisplaySnapshotSlot(surface, NULL)) {
@@ -3052,6 +3051,25 @@ static NTSTATUS AgxwDisplayEvictRetiredSurface(
         }
     }
     return STATUS_DEVICE_BUSY;
+}
+
+static NTSTATUS AgxwDisplayEvictRetiredSurface(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
+{
+    ULONG index;
+
+    *SurfaceOut = NULL;
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
+            &Adapter->DisplayScanoutSurfaces[index];
+
+        if (!surface->InUse) {
+            *SurfaceOut = surface;
+            return STATUS_SUCCESS;
+        }
+    }
+    return AgxwDisplayEvictOneRetiredInUseSurface(Adapter, SurfaceOut);
 }
 
 /* Retire cached surfaces whose runtime allocation handle is already dead.
@@ -3536,6 +3554,27 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             ? APPLE_DISPLAY_FMT_X2R10G10B10
             : APPLE_DISPLAY_FMT_BGRA8888,
         &surface->Handle, &surface->Dva);
+    if (status == STATUS_DEVICE_BUSY && surface->Handle == NULL) {
+        /* DCP DART has fewer usable 32 MiB windows (6) than the 8-slot
+         * DisplayScanoutSurfaces cache (e.g. 2 snapshot + 3 DWM + fullscreen
+         * app DirectFlip). Evict one retired non-snapshot surface and retry. */
+        PAGXW_DISPLAY_SCANOUT_SURFACE evicted = NULL;
+
+        if (NT_SUCCESS(AgxwDisplayEvictOneRetiredInUseSurface(
+                Adapter, &evicted))) {
+            (VOID)InterlockedIncrement(&Adapter->DisplayMapScanoutAttemptCount);
+            AgxwDisplayMapScanoutResult(
+                Adapter, STATUS_PENDING, AGXW_DISPLAY_MAP_SCANOUT_STAGE_CALL);
+            status = Adapter->DisplayScanoutInterface.MapScanout(
+                Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+                surface->PhysicalPages, (uint32_t)reference_count,
+                View->Width, View->Height, scanout_stride,
+                (View->Format == D3DDDIFMT_A2R10G10B10)
+                    ? APPLE_DISPLAY_FMT_X2R10G10B10
+                    : APPLE_DISPLAY_FMT_BGRA8888,
+                &surface->Handle, &surface->Dva);
+        }
+    }
     AgxwDisplayMapScanoutResult(
         Adapter, status,
         NT_SUCCESS(status)
@@ -5652,6 +5691,7 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
         return FALSE;
     }
     compatible =
+        AgxwDisplayAllocationIsPrimary(Adapter, Allocation) &&
         view.Width == Adapter->DisplayScanoutCaps.width &&
         view.Height == Adapter->DisplayScanoutCaps.height &&
         (view.Format == D3DDDIFMT_A8R8G8B8 ||

@@ -488,9 +488,24 @@ cdd_fail:
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_FLAGS, NULL);
     }
-    source_allocation =
-        pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
-            .hDeviceSpecificAllocation;
+    /* WDDM 2.0 RedirectedFlip passes a 0-based pAllocationInfo[0..NumSrcAllocations-1]
+     * array (verified against dxgkrnl.sys PresentRedirected), whereas legacy Flip/Blt
+     * uses 1-based DXGK_PRESENT_SOURCE_INDEX (1). Reading index 1 on a 1-element
+     * RedirectedFlip array walks off dxgkrnl's stack and bugchecks 0x3B. */
+    if (pPresent->Flags.RedirectedFlip) {
+        if (pPresent->NumSrcAllocations == 0u) {
+            AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NO_SOURCE);
+            return AgxwFlipPresentFinish(adapter, pPresent,
+                                         STATUS_INVALID_PARAMETER,
+                                         AGXW_FLIP_REJECT_NO_SOURCE, NULL);
+        }
+        source_allocation =
+            pPresent->pAllocationInfo[0].hDeviceSpecificAllocation;
+    } else {
+        source_allocation =
+            pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+                .hDeviceSpecificAllocation;
+    }
     if (source_allocation == NULL) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NO_SOURCE);
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,

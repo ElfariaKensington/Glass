@@ -1818,7 +1818,7 @@ NTSTATUS AppleDisplayDirectCursorSetPosition(
 NTSTATUS AppleDisplayDirectCursorSetShape(
     _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
-    _In_ ULONG XHot, _In_ ULONG YHot)
+    _In_ ULONG XHot, _In_ ULONG YHot, _In_ ULONG Flags)
 {
     PDIRECT_SESSION_RUN Run = (PDIRECT_SESSION_RUN)InterlockedCompareExchangePointer(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
@@ -1853,9 +1853,19 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     KeReleaseSpinLock(&Cur->Lock, OldIrql);
 
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            Pixels, Width, Height, Pitch, XHot, YHot,
-            ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        if (Flags == 0x1u) {
+            CoreStatus = asi_disp_cursor_copy_monochrome(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else if (Flags == 0x4u) {
+            CoreStatus = asi_disp_cursor_copy_masked_color(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        } else {
+            CoreStatus = asi_disp_cursor_copy_argb(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&Cur->ShapeLock);
@@ -2313,10 +2323,14 @@ static VOID J813sServiceThread(PVOID Context)
         BOOLEAN Pending =
             InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0;
         BOOLEAN CursorDirty = !Pending && J813sCursorHasPendingUpdate(Run);
+        BOOLEAN PanelOff = (Run->Owner.panel_on == 0) ? TRUE : FALSE;
         BOOLEAN SkipSleep = FALSE;
+        BOOLEAN WaitIndefinite = FALSE;
 
         if (CursorDirty) {
             SkipSleep = TRUE;
+        } else if (PanelOff && !Pending && J813sIrqRingDepth() == 0u) {
+            WaitIndefinite = TRUE;
         } else if (IrqDriven) {
             TargetUs = Pending ? J813S_IRQ_WATCHDOG_ACTIVE_US
                                : J813S_IRQ_WATCHDOG_IDLE_US;
@@ -2347,6 +2361,14 @@ static VOID J813sServiceThread(PVOID Context)
         (VOID)InterlockedExchange(&Run->TimerFired, 0);
         if (SkipSleep) {
             if (KeReadStateEvent(&Run->StopEvent) != 0)
+                break;
+        } else if (WaitIndefinite) {
+            /* Panel is blanked (Modern Standby / monitor off): sleep with zero
+             * timer wakeups until StopEvent or ServiceWakeEvent (panel on). */
+            Wait = KeWaitForMultipleObjects(2, WaitObjects, WaitAny,
+                                            Executive, KernelMode, FALSE,
+                                            NULL, NULL);
+            if (Wait == STATUS_WAIT_0)
                 break;
         } else if (Run->ServiceTimer != NULL) {
             EXT_SET_PARAMETERS SetParams;
@@ -2787,6 +2809,7 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
     }
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 panel %s status=%d (ext=%u)\n",
                On ? "on" : "off", Status, Run->External.active ? 1u : 0u);
@@ -2866,6 +2889,7 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
                                            Height, Pitch);
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 surface %llx %lux%lu/%lu attach=%d\n",
                (unsigned long long)Physical.QuadPart, Width, Height, Pitch,
@@ -2907,6 +2931,7 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
     *BackMapped = Run->Owner.flip.physical[1] != 0 ? TRUE : FALSE;
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 attach %llx back %llx attach=%d flips=%u "
                "enable=%d\n",

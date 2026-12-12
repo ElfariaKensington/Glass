@@ -3435,7 +3435,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     SIZE_T shadow_run_count = 0u;
     uint32_t shadow_run_range = 0u;
     uint64_t shadow_run_va = 0u;
-    if (count != 0u) {
+    if (count != 0u && Adapter->AllocationShadowActiveCopyEpoch == 0u) {
         status = AgxwBeginAllocationShadowCopyEpochLocked(Adapter, &shadow_epoch);
         if (!NT_SUCCESS(status)) {
             fail_site = 11u; fail_range = 0u;
@@ -3470,6 +3470,28 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
 #endif
                 &physical, &walk_result);
             if (!NT_SUCCESS(status)) {
+                /* Conservative read/primary-write ranges (e.g. a borrowed DXGI
+                 * swapchain backbuffer unmapped concurrently by ResizeBuffers /
+                 * DestroyResource before DXVK drains its wrapper) can name a
+                 * VA whose UAT leaf is already unmapped. An unmapped UAT page
+                 * cannot carry CPU-authoritative shadow data or be accessed by
+                 * the GPU (hardware MMU faults it cleanly), so skip unmapped
+                 * pages while still failing closed on permission/table errors. */
+                if (status == STATUS_INVALID_ADDRESS &&
+                    walk_result == NTASI_AGX_UAT_ERR_UNMAPPED) {
+                    if (shadow_run_alloc != NULL) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, shadow_run_alloc, shadow_run_start,
+                            shadow_run_count);
+                        shadow_run_alloc = NULL;
+                        shadow_run_count = 0u;
+                        if (!NT_SUCCESS(status)) {
+                            fail_site = 8u; fail_range = shadow_run_range;
+                            fail_detail = shadow_run_va; goto Fail;
+                        }
+                    }
+                    continue;
+                }
                 fail_site = 5u; fail_range = i; fail_detail = va; goto Fail;
             }
             if (set->Count >= set->Capacity) {

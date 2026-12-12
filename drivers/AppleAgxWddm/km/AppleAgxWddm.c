@@ -4676,11 +4676,23 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,
      * use the same permanent fail-stop as TDR. The child D0 path below only
      * orders retained display work; it never powers the panel itself. */
-    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID &&
-        DevicePowerState != PowerDeviceD0) {
-        if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
-            KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
-                         (ULONG_PTR)DevicePowerState, 0u, 0u);
+    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID) {
+        BOOLEAN isShutdown =
+            (ActionType == PowerActionShutdown ||
+             ActionType == PowerActionShutdownReset ||
+             ActionType == PowerActionShutdownOff);
+        if (DevicePowerState != PowerDeviceD0) {
+            if (AgxwUsesAgx3Backend(adapter)) {
+                (VOID)AgxwG17RenderSuspend(adapter);
+                if (isShutdown) {
+                    AgxwG17RenderStopThermal(adapter);
+                }
+            } else if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                             (ULONG_PTR)DevicePowerState, 0u, 0u);
+            }
+        } else if (AgxwUsesAgx3Backend(adapter)) {
+            (VOID)AgxwG17RenderResume(adapter);
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {

@@ -2081,7 +2081,8 @@ NTSTATUS AppleDisplaySetPointerShape(
         return AppleDisplayDirectCursorSetShape(
             pSetPointerShape->pPixels, pSetPointerShape->Width,
             pSetPointerShape->Height, pSetPointerShape->Pitch,
-            pSetPointerShape->XHot, pSetPointerShape->YHot);
+            pSetPointerShape->XHot, pSetPointerShape->YHot,
+            pSetPointerShape->Flags.Value);
     }
 #endif
     if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))

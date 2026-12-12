@@ -190,7 +190,7 @@
 
 /* How often the capture rings are drained.  There is no interrupt: see
  * README.md, "No interrupt by design". */
-#define NTASI_MCA_CAPTURE_TIMER_MS 10u
+#define NTASI_MCA_CAPTURE_TIMER_MS 4u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -206,7 +206,7 @@
  * consuming whatever the ring holds, so the ring is pre-zeroed and a late
  * refill plays silence rather than the previous period again.
  */
-#define NTASI_MCA_RENDER_PERIOD_FRAMES 512u
+#define NTASI_MCA_RENDER_PERIOD_FRAMES 480u
 #define NTASI_MCA_RENDER_PERIODS       8u
 
 /*

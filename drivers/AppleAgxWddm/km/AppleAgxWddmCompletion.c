@@ -2215,7 +2215,8 @@ static VOID AgxwCompletionHardwarePollTimer(
          InterlockedCompareExchange(&adapter->ApplicationRingHead, 0, 0) ==
          InterlockedCompareExchange(&adapter->ApplicationRingTail, 0, 0)) &&
         !AgxwCompletionRefusedFencesDue(adapter)) {
-        (void)AgxwCompletionArmHardwarePoll(adapter);
+        if (!AgxwG17RenderIsPowerSuspended(adapter))
+            (void)AgxwCompletionArmHardwarePoll(adapter);
         return;
     }
     (void)AgxwCompletionQueueHardwarePollWorker(adapter);

@@ -1523,6 +1523,23 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
                         sizeof(P->boot.trace));
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    if (Step == 3u)
+    {
+        /* Reset prior-boot fault scalars when a clean GPU boot begins so stale
+         * faults from earlier boots never masquerade as current-boot faults. */
+        static const PCWSTR kClearFaultScalars[] = {
+            L"AgxwFaultInfoLo", L"AgxwFaultInfoHi",
+            L"AgxwFaultAddrLo", L"AgxwFaultAddrHi",
+            L"AgxwFaultGen",    L"AgxwFaultGeom",
+            L"AgxwFaultSlotMeta",
+        };
+        ULONG zero = 0u;
+        for (ULONG ci = 0u; ci < RTL_NUMBER_OF(kClearFaultScalars); ci++)
+        {
+            RtlInitUnicodeString(&name, kClearFaultScalars[ci]);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
+        }
+    }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }

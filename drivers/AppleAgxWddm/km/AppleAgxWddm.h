@@ -5397,6 +5397,9 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when idle G17 service (effort drop, idle boot poll, pending
  * timeout or urgent journal/persist flush) is actually due. */
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5775,7 +5778,35 @@ VOID AgxwCaptureFaultShadowMetaLocked(
     _In_ uint32_t PageOffset,
     _Out_writes_bytes_(1024) uint8_t *OutBuf);
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
-    _Inout_ PAGXW_ADAPTER Adapter);
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId);
+uint64_t AgxwUatEntryFrame(uint64_t Entry);
+uint64_t AgxwFrameBloomBit(uint64_t Frame);
+ULONG AgxwFramesSortUnique(
+    _Inout_updates_(Count) uint64_t *Frames,
+    _In_ ULONG Count);
+VOID AgxwShadowUatLeafRefIncLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t Pte);
+VOID AgxwShadowUatLeafRefDecAndReleaseLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t Pte,
+    _In_ BOOLEAN AllowCopyBack);
+ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_reads_(PfnCount) const uint64_t *SortedPfns,
+    _In_ ULONG PfnCount,
+    _Out_writes_to_(OutCapacity, return) uint64_t *OutFrames,
+    _In_ ULONG OutCapacity,
+    _Out_ PBOOLEAN AnyWriteInflightOut);
+ULONG AgxwRetireShadowsForUnmappedApertureLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(PfnCount) const uint64_t *SortedPfns,
+    _In_ ULONG PfnCount,
+    _Out_writes_to_(RevokeFramesCapacity, return) uint64_t *RevokeFramesOut,
+    _In_ ULONG RevokeFramesCapacity,
+    _Inout_ PULONG CursorBucket,
+    _Out_opt_ PBOOLEAN RevokeOverflowOut);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native
  * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
 NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
@@ -6120,6 +6151,9 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ HANDLE AllocationHandle,
     _Out_ PAGXW_DISPLAY_ALLOCATION_VIEW View);
 ULONG AgxwDisplayAllocationStride(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
+BOOLEAN AgxwDisplayAllocationIsPrimary(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(

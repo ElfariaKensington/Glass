@@ -278,6 +278,12 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         *out = (uint32_t)D3DDDIFMT_A8B8G8R8;
         return TRUE;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
+        return TRUE;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        *out = (uint32_t)D3DDDIFMT_A16B16G16R16F;
+        return TRUE;
     default:
         return FALSE;
     }
@@ -290,6 +296,9 @@ tritonD3dToDxgiFormat(uint32_t format)
     case D3DDDIFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
     case D3DDDIFMT_A8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DDDIFMT_A2B10G10R10:
+    case D3DDDIFMT_A2R10G10B10: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case D3DDDIFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -731,10 +740,12 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
                                  AGXW_ALLOC_NO_CPU_MAP;
     uint64_t row, used;
 
-    /* A standard primary may carry the measured-linear declaration
-     * (AGXW_ALLOC_LINEAR_TIGHT); the layout is measured here regardless. */
+    /* Both direct-scanout primaries (e.g. J514s 3024x1964 where width % 32 != 0)
+     * and standard primaries may carry AGXW_ALLOC_PITCH_ALIGN128; a standard
+     * primary may also carry AGXW_ALLOC_LINEAR_TIGHT. The layout is measured
+     * here regardless. */
     if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
-        (private_data->flags != direct_flags &&
+        ((private_data->flags & ~AGXW_ALLOC_PITCH_ALIGN128) != direct_flags &&
          (private_data->flags & ~(AGXW_ALLOC_PITCH_ALIGN128 |
                                   AGXW_ALLOC_LINEAR_TIGHT)) != standard_flags) ||
         private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
@@ -2172,6 +2183,13 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
          !tritonLinearPrimaryOpenShape(private_data, width, height, format,
                                        &primary_row, &primary_used))) {
+        tritonFdLog("open-linear-primary refused: flags=0x%x align=%u size=%llu "
+                    "%ux%u fmt=%u bridge=%d",
+                    (unsigned)private_data->flags,
+                    (unsigned)private_data->align_log2,
+                    (unsigned long long)private_data->size,
+                    (unsigned)width, (unsigned)height, (unsigned)format,
+                    tritonBridgeRuntimeDeviceRequested() ? 1 : 0);
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
@@ -2202,6 +2220,15 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
             layout.offset != 0u || layout.rowPitch != primary_row ||
             layout.size < primary_used || measured_size < primary_used ||
             layout.size > measured_size || private_data->size < measured_size) {
+            tritonFdLog("open-linear-primary layout refused: hr=0x%08lx %ux%u "
+                        "want_row=%llu got_row=%llu off=%llu lsz=%llu msz=%llu psz=%llu",
+                        (unsigned long)hr, (unsigned)width, (unsigned)height,
+                        (unsigned long long)primary_row,
+                        (unsigned long long)layout.rowPitch,
+                        (unsigned long long)layout.offset,
+                        (unsigned long long)layout.size,
+                        (unsigned long long)measured_size,
+                        (unsigned long long)private_data->size);
             if (r->pResource != NULL) {
                 ID3D11Resource_Release(r->pResource);
                 r->pResource = NULL;

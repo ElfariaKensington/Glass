@@ -440,6 +440,8 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     WDF_TIMER_CONFIG_INIT_PERIODIC(&config, AppleMcaCaptureTimerFunc,
                                    NTASI_MCA_CAPTURE_TIMER_MS);
     config.AutomaticSerialization = FALSE;
+    config.UseHighResolutionTimer = WdfTrue;
+    config.TolerableDelay = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Adapter->Device;
 

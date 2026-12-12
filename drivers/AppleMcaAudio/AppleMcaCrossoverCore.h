@@ -29,6 +29,8 @@
 #define NTASI_MCA_CROSSOVER_ENABLED 0
 #endif
 
+#define NTASI_MCA_FIR_TAPS 256u
+
 struct ntasi_mca_biquad_state {
     int64_t x1;
     int64_t x2;
@@ -37,11 +39,18 @@ struct ntasi_mca_biquad_state {
 };
 
 struct ntasi_mca_crossover_side {
-    /* Woofer path: 150 Hz LR4 HPF (2 biquads) -> 1600 Hz LR4 LPF (2 biquads) */
+    /* Bankstown psychoacoustic bass enhancer (20-200 Hz -> 200-600 Hz harmonics) */
+    struct ntasi_mca_biquad_state bx_hpf_20;
+    struct ntasi_mca_biquad_state bx_lpf_200;
+    struct ntasi_mca_biquad_state bx_hpf_200;
+    struct ntasi_mca_biquad_state bx_lpf_600;
+    /* Shared 256-tap circular FIR history buffer (Q29) */
+    int32_t fir_hist[NTASI_MCA_FIR_TAPS];
+    unsigned int fir_pos;
+    /* Woofer 70 Hz LR4 subsonic excursion protection */
     struct ntasi_mca_biquad_state wf_hpf[2];
-    struct ntasi_mca_biquad_state wf_lpf[2];
-    /* Tweeter path: 1600 Hz LR4 HPF (2 biquads) */
-    struct ntasi_mca_biquad_state tw_hpf[2];
+    /* Tweeter 200 Hz safety sub-bass block (on top of J314 tweeter FIR + HW 800 Hz HPF) */
+    struct ntasi_mca_biquad_state tw_hpf;
 };
 
 struct ntasi_mca_crossover_state {

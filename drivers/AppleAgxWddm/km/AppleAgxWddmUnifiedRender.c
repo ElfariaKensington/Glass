@@ -524,6 +524,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG UmaRetirePending;
     volatile LONG CdmLinkSyncs;
     volatile LONG G15Recoveries;
+    volatile LONG PowerSuspended;
     /* Heap-resident scratch for AgxwG17rCollectObjects & multi-command submit
      * parsing (serialized by DeviceLock; avoids kernel stack pressure). */
     const struct agxw_g17_job_object *CollectScratch[AGXW_G17R_OBJECTS];
@@ -1754,7 +1755,8 @@ static VOID AgxwG17rQueueSmcThermal(AGXW_G17R_STATE *St)
 
     if (St == NULL || St->SmcPollWorkItem == NULL)
         return;
-    if (InterlockedCompareExchange(&St->SmcPollStopping, 0, 0) != 0)
+    if (InterlockedCompareExchange(&St->SmcPollStopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0)
         return;
     now = KeQueryInterruptTime();
     last = (ULONGLONG)InterlockedCompareExchange64(&St->LastSmcPoll, 0, 0);
@@ -3158,7 +3160,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->TaInlineMaxUs = 80u;
     st->TaThreadPollMaxUs = 300u;
     st->BoostEffort = AGXW_G17_EFFORT_MAX;
-    st->IdleEffortHoldMs = 1000u;
+    st->IdleEffortHoldMs = 120u;
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
@@ -6146,82 +6148,54 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
     }
 
+    /* If a submit arrives before an explicit D0 resume, lift PowerSuspended so
+     * normal completion service and thermal polling resume immediately. */
+    if (InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0)
+        (VOID)InterlockedExchange(&st->PowerSuspended, 0);
+
     /* When dynamic 16 KiB UMA shadow slabs are live, ensure CPU-authoritative
      * USC/Ioto shadow pages and all control streams (including linked CDM
      * continuation chunks, VDM, scissor, depth-bias) are copied in from VidMm
-     * 4 KiB source pages before command validation and GPU execution. O(1)
-     * no-op whenever no UMA shadow slabs exist. */
-    if (AgxwG17RenderHasLiveShadowSlabs(Adapter))
+     * 4 KiB source pages before command validation and GPU execution. Keep the
+     * copy epoch open across AgxwPrimaryWritesAcquireLocked so pages already
+     * synced here are not mapped and copied a second time in the same submit. */
     {
         uint64_t preEpoch = 0u;
-        status = AgxwBeginAllocationShadowCopyEpochLocked(Adapter, &preEpoch);
-        if (!NT_SUCCESS(status))
-            return status;
-        status = AgxwSyncAllCpuAuthShadowsForGpuLocked(Adapter);
-        for (uint32_t i = 0u; NT_SUCCESS(status) && i < cmdCount; i++)
+
+        if (AgxwG17RenderHasLiveShadowSlabs(Adapter))
         {
-            const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
-            if (pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_compute))
+            status = AgxwBeginAllocationShadowCopyEpochLocked(Adapter, &preEpoch);
+            if (!NT_SUCCESS(status))
+                return status;
+            status = AgxwSyncAllCpuAuthShadowsForGpuLocked(Adapter, VmId);
+            for (uint32_t i = 0u; NT_SUCCESS(status) && i < cmdCount; i++)
             {
-                struct ntasi_kmd_uapi_cmd_compute cc;
-                RtlCopyMemory(&cc, pc->Payload, sizeof(cc));
-                if (cc.cdm_ctrl_stream_base != 0u &&
-                    cc.cdm_ctrl_stream_end > cc.cdm_ctrl_stream_base)
+                const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
+                if (pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_compute))
                 {
-                    ULONG linksSynced = 0u;
-                    status = AgxwSyncLinkedCdmStreamForGpuLocked(
-                        Adapter, VmId, cc.cdm_ctrl_stream_base,
-                        cc.cdm_ctrl_stream_end, &linksSynced);
-                    if (linksSynced != 0u)
-                        (VOID)InterlockedExchangeAdd(&st->CdmLinkSyncs, (LONG)linksSynced);
-                }
-                if (NT_SUCCESS(status) &&
-                    pc->Header.size >= AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 24u)
-                {
-                    uint64_t iftPool = 0u, iftBytes = 0u;
-                    RtlCopyMemory(&iftPool,
-                                  (const uint8_t *)pc->Payload +
-                                      AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 8u,
-                                  sizeof(iftPool));
-                    RtlCopyMemory(&iftBytes,
-                                  (const uint8_t *)pc->Payload +
-                                      AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 16u,
-                                  sizeof(iftBytes));
-                    if (iftPool != 0u && iftBytes != 0u)
+                    struct ntasi_kmd_uapi_cmd_compute cc;
+                    RtlCopyMemory(&cc, pc->Payload, sizeof(cc));
+                    if (cc.cdm_ctrl_stream_base != 0u &&
+                        cc.cdm_ctrl_stream_end > cc.cdm_ctrl_stream_base)
                     {
-                        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                            Adapter, VmId, iftPool, iftBytes);
+                        ULONG linksSynced = 0u;
+                        status = AgxwSyncLinkedCdmStreamForGpuLocked(
+                            Adapter, VmId, cc.cdm_ctrl_stream_base,
+                            cc.cdm_ctrl_stream_end, &linksSynced);
+                        if (linksSynced != 0u)
+                            (VOID)InterlockedExchangeAdd(&st->CdmLinkSyncs, (LONG)linksSynced);
                     }
-                }
-            }
-            else if (!pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_render))
-            {
-                struct ntasi_kmd_uapi_cmd_render rc;
-                RtlCopyMemory(&rc, pc->Payload, sizeof(rc));
-                if (rc.vdm_ctrl_stream_base != 0u)
-                {
-                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                        Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000));
-                }
-                if (NT_SUCCESS(status) && rc.isp_scissor_base != 0u)
-                {
-                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                        Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE);
-                }
-                if (NT_SUCCESS(status) && rc.isp_dbias_base != 0u)
-                {
-                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-                        Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE);
-                }
-                for (uint32_t rqStage = 0u; NT_SUCCESS(status) && rqStage < 2u; rqStage++)
-                {
-                    size_t rqOff = AGXW_G17_UAPI_RENDER_RAY_QUERY + (size_t)rqStage * 56u;
-                    if (pc->Header.size >= rqOff + 32u)
+                    if (NT_SUCCESS(status) &&
+                        pc->Header.size >= AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 24u)
                     {
                         uint64_t iftPool = 0u, iftBytes = 0u;
-                        RtlCopyMemory(&iftPool, (const uint8_t *)pc->Payload + rqOff + 16u,
+                        RtlCopyMemory(&iftPool,
+                                      (const uint8_t *)pc->Payload +
+                                          AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 8u,
                                       sizeof(iftPool));
-                        RtlCopyMemory(&iftBytes, (const uint8_t *)pc->Payload + rqOff + 24u,
+                        RtlCopyMemory(&iftBytes,
+                                      (const uint8_t *)pc->Payload +
+                                          AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 16u,
                                       sizeof(iftBytes));
                         if (iftPool != 0u && iftBytes != 0u)
                         {
@@ -6230,82 +6204,137 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                         }
                     }
                 }
+                else if (!pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_render))
+                {
+                    struct ntasi_kmd_uapi_cmd_render rc;
+                    RtlCopyMemory(&rc, pc->Payload, sizeof(rc));
+                    if (rc.vdm_ctrl_stream_base != 0u)
+                    {
+                        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                            Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000));
+                    }
+                    if (NT_SUCCESS(status) && rc.isp_scissor_base != 0u)
+                    {
+                        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                            Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE);
+                    }
+                    if (NT_SUCCESS(status) && rc.isp_dbias_base != 0u)
+                    {
+                        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                            Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE);
+                    }
+                    for (uint32_t rqStage = 0u; NT_SUCCESS(status) && rqStage < 2u; rqStage++)
+                    {
+                        size_t rqOff = AGXW_G17_UAPI_RENDER_RAY_QUERY + (size_t)rqStage * 56u;
+                        if (pc->Header.size >= rqOff + 32u)
+                        {
+                            uint64_t iftPool = 0u, iftBytes = 0u;
+                            RtlCopyMemory(&iftPool, (const uint8_t *)pc->Payload + rqOff + 16u,
+                                          sizeof(iftPool));
+                            RtlCopyMemory(&iftBytes, (const uint8_t *)pc->Payload + rqOff + 24u,
+                                          sizeof(iftBytes));
+                            if (iftPool != 0u && iftBytes != 0u)
+                            {
+                                status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                                    Adapter, VmId, iftPool, iftBytes);
+                            }
+                        }
+                    }
+                }
             }
-        }
-        (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
-        if (!NT_SUCCESS(status))
-            return status;
-    }
-
-    /* Validate all commands against THIS VM synchronously before handoff,
-     * primary acquisition, publication or queuing so refusals return atomically. */
-    {
-        struct agxw_g17_job *checkJob = (st->SharedContext != 0u) ? st->SharedJob : vm->Job;
-        if (st->SharedContext != 0u)
-        {
-            status = AgxwG17rVmMapperLocked(st, vm, where);
             if (!NT_SUCCESS(status))
+            {
+                (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
                 return status;
-        }
-        for (uint32_t i = 0u; i < cmdCount; i++)
-        {
-            const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
-            if (i == 0u && first && !pc->Compute)
-                continue;
-            if (pc->Compute)
-            {
-                int result = agxw_g17_job_check_compute_vm(checkJob, vm->Mapper, pc->Payload,
-                                                           pc->Header.size);
-                if (result != 0)
-                {
-                    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_REFUSED, result,
-                                   where,
-                                   ((ULONGLONG)checkJob->generation << 32) | SubmissionFenceId);
-                    AgxwG17rNoteEvidence(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
-                                         AGXW_G17_REFUSAL_SITE_SUBMIT, &pc->Header, pc->Payload,
-                                         pc->Header.size, SubmissionFenceId, Context->ContextId,
-                                         &checkJob->refusal);
-                    return result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
-                                                                  : STATUS_INVALID_PARAMETER;
-                }
-            }
-            else if (checkJob != NULL && (busyQueue || cmdCount > 1u))
-            {
-                int result = agxw_g17_job_check_render_vm(checkJob, vm->Mapper, pc->Payload,
-                                                          pc->Header.size);
-                if (result != 0)
-                {
-                    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_JOB_SUBMIT_REFUSED,
-                                   result, where,
-                                   ((ULONGLONG)checkJob->generation << 32) | SubmissionFenceId);
-                    AgxwG17rNoteEvidence(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
-                                         AGXW_G17_REFUSAL_SITE_SUBMIT, &pc->Header, pc->Payload,
-                                         pc->Header.size, SubmissionFenceId, Context->ContextId,
-                                         &checkJob->refusal);
-                    return STATUS_INVALID_PARAMETER;
-                }
             }
         }
-    }
 
-    if (st->SharedContext != 0u && !busyQueue && !first &&
-        (st->SharedJobOwner != VmId || st->ActiveSlot != VmId))
-    {
-        status = AgxwG17rHandOffToVmLocked(st, vm, VmId, AGXW_G17_DDI_JOB_SUBMIT,
-                                           Context->ContextId, &lost);
-        if (lost)
+        /* Validate all commands against THIS VM synchronously before handoff,
+         * primary acquisition, publication or queuing so refusals return atomically. */
         {
-            AgxwG17rLose(st, st->SharedJob, (LONG)status);
-            AgxwG17rDropOutstanding(st);
-            return status;
+            struct agxw_g17_job *checkJob = (st->SharedContext != 0u) ? st->SharedJob : vm->Job;
+            if (st->SharedContext != 0u)
+            {
+                status = AgxwG17rVmMapperLocked(st, vm, where);
+                if (!NT_SUCCESS(status))
+                {
+                    if (preEpoch != 0u)
+                        (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+                    return status;
+                }
+            }
+            for (uint32_t i = 0u; i < cmdCount; i++)
+            {
+                const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
+                if (i == 0u && first && !pc->Compute)
+                    continue;
+                if (pc->Compute)
+                {
+                    int result = agxw_g17_job_check_compute_vm(checkJob, vm->Mapper, pc->Payload,
+                                                               pc->Header.size);
+                    if (result != 0)
+                    {
+                        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_REFUSED, result,
+                                       where,
+                                       ((ULONGLONG)checkJob->generation << 32) | SubmissionFenceId);
+                        AgxwG17rNoteEvidence(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                             AGXW_G17_REFUSAL_SITE_SUBMIT, &pc->Header, pc->Payload,
+                                             pc->Header.size, SubmissionFenceId, Context->ContextId,
+                                             &checkJob->refusal);
+                        if (preEpoch != 0u)
+                            (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+                        return result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
+                                                                      : STATUS_INVALID_PARAMETER;
+                    }
+                }
+                else if (checkJob != NULL && (busyQueue || cmdCount > 1u))
+                {
+                    int result = agxw_g17_job_check_render_vm(checkJob, vm->Mapper, pc->Payload,
+                                                              pc->Header.size);
+                    if (result != 0)
+                    {
+                        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_JOB_SUBMIT_REFUSED,
+                                       result, where,
+                                       ((ULONGLONG)checkJob->generation << 32) | SubmissionFenceId);
+                        AgxwG17rNoteEvidence(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                             AGXW_G17_REFUSAL_SITE_SUBMIT, &pc->Header, pc->Payload,
+                                             pc->Header.size, SubmissionFenceId, Context->ContextId,
+                                             &checkJob->refusal);
+                        if (preEpoch != 0u)
+                            (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+            }
         }
+
+        if (st->SharedContext != 0u && !busyQueue && !first &&
+            (st->SharedJobOwner != VmId || st->ActiveSlot != VmId))
+        {
+            status = AgxwG17rHandOffToVmLocked(st, vm, VmId, AGXW_G17_DDI_JOB_SUBMIT,
+                                               Context->ContextId, &lost);
+            if (lost)
+            {
+                if (preEpoch != 0u)
+                    (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+                AgxwG17rLose(st, st->SharedJob, (LONG)status);
+                AgxwG17rDropOutstanding(st);
+                return status;
+            }
+            if (!NT_SUCCESS(status))
+            {
+                if (preEpoch != 0u)
+                    (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
+                return status;
+            }
+        }
+
+        status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes, &primaryWrites);
+        if (preEpoch != 0u)
+            (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
         if (!NT_SUCCESS(status))
             return status;
     }
-
-    status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes, &primaryWrites);
-    if (!NT_SUCCESS(status))
-        return status;
 
     /* Publish as many leading commands as fit directly onto the live depth-8
      * hardware pipeline (zero VidSch roundtrips between commands!), queuing any
@@ -6829,6 +6858,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         InterlockedCompareExchange(&st->RefusalCountPending, 0, 0) != 0)
         return TRUE;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 ||
         st->Boot == NULL || !st->Boot->running || st->Boot->faulted)
         return FALSE;
     now = KeQueryInterruptTime();
@@ -6849,6 +6879,91 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
             return TRUE;
     }
     return FALSE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderIsPowerSuspended(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL &&
+           InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONGLONG deadline;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
+        return STATUS_SUCCESS;
+
+    /* Drain any in-flight or queued GPU commands cleanly before marking the
+     * adapter power-suspended so firmware is idle with effort floor 0. */
+    deadline = KeQueryInterruptTime() + 2000ULL * 10000ULL;
+    while (KeQueryInterruptTime() < deadline)
+    {
+        BOOLEAN idle;
+
+        AgxwG17RenderService(Adapter);
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
+                InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
+        if (idle)
+        {
+            (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
+                st->Boot->current_effort != 0u)
+                (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+        }
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (idle)
+            return STATUS_SUCCESS;
+        {
+            LARGE_INTEGER step;
+            step.QuadPart = -20000LL; /* 2 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+        }
+    }
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+    if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
+        st->Boot->current_effort != 0u)
+        (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    BOOLEAN wasSuspended;
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    wasSuspended = (InterlockedExchange(&st->PowerSuspended, 0) != 0);
+    if (wasSuspended && InterlockedCompareExchange(&st->Lost, 0, 0) == 0 &&
+        st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+    {
+        (VOID)InterlockedExchange64(&st->LastIdlePoll, (LONG64)KeQueryInterruptTime());
+        (VOID)agxw_g17_boot_poll(st->Boot);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (wasSuspended)
+        (VOID)AgxwCompletionArmPoll(Adapter);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -7586,6 +7701,9 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
         ULONGLONG now = KeQueryInterruptTime();
         ULONGLONG lastWork = (ULONGLONG)InterlockedCompareExchange64(&St->LastWorkTime, 0, 0);
         ULONGLONG lastIdle = (ULONGLONG)InterlockedCompareExchange64(&St->LastIdlePoll, 0, 0);
+
+        if (InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0)
+            return;
 
         /* Drop host effort floor back to 0 after IdleEffortHoldMs (default 120 ms
          * at Normal thermal level, capped to 32 ms when Warm/Hot/Critical)

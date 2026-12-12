@@ -2415,28 +2415,55 @@ static NTSTATUS AgxwUpdatePageTable(
                 canonical_page[index] = 0;
         }
     }
-    for (index = 0; index < output_count; index++) {
-        canonical_destination[index] = (LONG64)staged[index];
-        if (index - g17_skip_first < g17_skip_count) {
-            if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                g17_skip_valid++;
-            continue;
+    {
+        const BOOLEAN track_leaf_shadows =
+            (Update->PageTableLevel == 0u &&
+             Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
+
+        for (index = 0; index < output_count; index++) {
+            uint64_t old_hw;
+            uint64_t new_hw;
+            BOOLEAN old_valid;
+            BOOLEAN new_valid_entry;
+
+            canonical_destination[index] = (LONG64)staged[index];
+            if (index - g17_skip_first < g17_skip_count) {
+                if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                    g17_skip_valid++;
+                continue;
+            }
+            old_hw = (uint64_t)hardware_destination[index];
+            new_hw = staged[index];
+            old_valid = (old_hw & NTASI_AGX_UAT_PTE_VALID) != 0u;
+            new_valid_entry = (new_hw & NTASI_AGX_UAT_PTE_VALID) != 0u;
+            /* Boot 2 (M3): a valid entry removed or replaced is a change. */
+            if (old_valid && old_hw != new_hw) {
+                changed_valid++;
+            } else if (!old_valid && new_valid_entry) {
+                new_valid++;
+            }
+            hardware_destination[index] = (LONG64)new_hw;
+            if (track_leaf_shadows) {
+                BOOLEAN frame_changed =
+                    (old_valid != new_valid_entry) ||
+                    (old_valid &&
+                     AgxwUatEntryFrame(old_hw) != AgxwUatEntryFrame(new_hw));
+                if (frame_changed) {
+                    if (new_valid_entry)
+                        AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
+                    if (old_valid)
+                        AgxwShadowUatLeafRefDecAndReleaseLocked(
+                            Adapter, old_hw, TRUE);
+                }
+            }
+            /* Part 6 (C71): VidMm's page and the twin agree here again. */
+            AgxwCopyMarkClearLocked(Adapter, table_shadow, destination_index + index);
+            /* Rule A: record what the twin's entries now name (the revoke's
+             * back-reference). */
+            if (new_valid_entry)
+                table_shadow->LeafFrameBloom |=
+                    AgxwFrameBloomBit(AgxwUatEntryFrame(new_hw));
         }
-        /* Boot 2 (M3): a valid entry removed or replaced is a change. */
-        if (((uint64_t)hardware_destination[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
-            (uint64_t)hardware_destination[index] != staged[index])
-            changed_valid++;
-        else if (((uint64_t)hardware_destination[index] & NTASI_AGX_UAT_PTE_VALID) == 0u &&
-                 (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-            new_valid++;
-        hardware_destination[index] = (LONG64)staged[index];
-        /* Part 6 (C71): VidMm's page and the twin agree here again. */
-        AgxwCopyMarkClearLocked(Adapter, table_shadow, destination_index + index);
-        /* Rule A: record what the twin's entries now name (the revoke's
-         * back-reference). */
-        if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-            table_shadow->LeafFrameBloom |=
-                AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
     }
     if (output_count != 0u && AgxwNeedsUatTableClean(Adapter))
         AgxwCleanDcachePoc((const VOID *)hardware_destination,
@@ -2751,14 +2778,27 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
                 destination;
     hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress +
                destination;
-    for (index = 0; index < count; index++) {
-        canonical[index] = 0;
-        if (index - skip_first < skip_count)
-            continue;
-        /* Boot 2 (M3): a valid entry removed is a change. */
-        if (((uint64_t)hardware[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-            changed_valid++;
-        hardware[index] = 0;
+    {
+        const BOOLEAN track_leaf_shadows =
+            (level == 0u && Adapter->AllocationShadowLookupCount != 0u)
+                ? TRUE : FALSE;
+
+        for (index = 0; index < count; index++) {
+            uint64_t old_hw;
+
+            canonical[index] = 0;
+            if (index - skip_first < skip_count)
+                continue;
+            old_hw = (uint64_t)hardware[index];
+            hardware[index] = 0;
+            /* Boot 2 (M3): a valid entry removed is a change. */
+            if ((old_hw & NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                changed_valid++;
+                if (track_leaf_shadows)
+                    AgxwShadowUatLeafRefDecAndReleaseLocked(
+                        Adapter, old_hw, FALSE);
+            }
+        }
     }
     if (count != 0u && AgxwNeedsUatTableClean(Adapter))
         AgxwCleanDcachePoc((const VOID *)hardware,
@@ -3975,26 +4015,53 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             destination->CopyMarkBaseVa = copy_base;
         else if (destination->CopyMarkBaseVa != copy_base)
             destination->CopyMarkBaseVa = UINT64_MAX;
-        for (index = 0u; index < (ULONG)count; index++) {
-            if (index - skip_first < skip_count) {
-                if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                    skip_valid++;
-                continue;
+        {
+            const BOOLEAN track_leaf_shadows =
+                (source->TableLevel == 0u &&
+                 Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
+
+            for (index = 0u; index < (ULONG)count; index++) {
+                uint64_t old_hw;
+                uint64_t new_hw;
+                BOOLEAN old_valid;
+                BOOLEAN new_valid_entry;
+
+                if (index - skip_first < skip_count) {
+                    if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                        skip_valid++;
+                    continue;
+                }
+                old_hw = (uint64_t)to[index];
+                new_hw = staged[index];
+                old_valid = (old_hw & NTASI_AGX_UAT_PTE_VALID) != 0u;
+                new_valid_entry = (new_hw & NTASI_AGX_UAT_PTE_VALID) != 0u;
+                /* Boot 2 (M3): a valid entry removed or replaced is a change. */
+                if (old_valid && old_hw != new_hw) {
+                    changed_valid++;
+                } else if (!old_valid && new_valid_entry) {
+                    new_valid++;
+                }
+                to[index] = (LONG64)new_hw;
+                if (track_leaf_shadows) {
+                    BOOLEAN frame_changed =
+                        (old_valid != new_valid_entry) ||
+                        (old_valid &&
+                         AgxwUatEntryFrame(old_hw) != AgxwUatEntryFrame(new_hw));
+                    if (frame_changed) {
+                        if (new_valid_entry)
+                            AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
+                        if (old_valid)
+                            AgxwShadowUatLeafRefDecAndReleaseLocked(
+                                Adapter, old_hw, FALSE);
+                    }
+                }
+                AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
+                /* Rule A, and boot 2's M4: what the twin's entries now name, at
+                 * every level (a directory COPY's table pointers included), as
+                 * UPDATE's commit records them. */
+                if (new_valid_entry)
+                    destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(new_hw));
             }
-            /* Boot 2 (M3): a valid entry removed or replaced is a change. */
-            if (((uint64_t)to[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
-                (uint64_t)to[index] != staged[index])
-                changed_valid++;
-            else if (((uint64_t)to[index] & NTASI_AGX_UAT_PTE_VALID) == 0u &&
-                     (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                new_valid++;
-            to[index] = (LONG64)staged[index];
-            AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
-            /* Rule A, and boot 2's M4: what the twin's entries now name, at
-             * every level (a directory COPY's table pointers included), as
-             * UPDATE's commit records them. */
-            if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         destination->LeafInitialUnit = 0u;
         if (count != 0u && AgxwNeedsUatTableClean(Adapter))
