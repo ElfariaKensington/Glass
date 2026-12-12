@@ -62,22 +62,37 @@ int main(void)
     /* Unset (0) or stale schedule restarts one period from now. */
     check(agxw_vsync_callback_next_due(0, due0, PERIOD, &next) == 1 &&
               next == due0 + PERIOD, "unset schedule restarts from now");
-    /* V9: a callback slightly early (under half a period) still advances. */
+    /* V9: an early expiry re-arms the same due point; it is never consumed. */
     check(agxw_vsync_callback_next_due(due0, due0 - 1000, PERIOD, &next) == 1 &&
-              next == due0 + PERIOD, "slightly early tick still advances");
-    /* V7: a stored due point more than half a period ahead is a newer arm. */
-    check(agxw_vsync_callback_next_due(due0 + PERIOD, due0, PERIOD, &next) == 0,
-          "newer arm in the future is left alone");
+              next == due0, "early expiry keeps its due point");
+    /* V7: a stored due point anywhere in the future is owed, not consumed. */
+    check(agxw_vsync_callback_next_due(due0 + PERIOD, due0, PERIOD, &next) == 1 &&
+              next == due0 + PERIOD, "newer arm a period ahead is kept");
+    check(agxw_vsync_callback_next_due(due0 + 1, due0, PERIOD, &next) == 1 &&
+              next == due0 + 1, "newer arm one tick ahead is kept");
     check(agxw_vsync_callback_next_due(due0, due0, 0, &next) == 0, "zero period never arms");
 
-    /* V7, the reported order: the old tick fired at due0; its callback is
-     * delayed; the completion re-phases; the callback runs 500 ticks after
-     * the completion.  The re-phase deadline must survive. */
-    m.stored = due0;
-    rephase(&m, completion);
-    callback(&m, completion + 500);
-    check(m.stored == completion + REPHASE,
-          "callback after re-phase keeps the re-phase deadline");
+    /* V7, the reported orders: the old tick fired at due0; its callback is
+     * delayed; the completion re-phases (deadline 90,833 ticks later); the
+     * callback resumes at several points before that deadline, including
+     * either side of half a period (review of d5b2d96f: 49,166 / 49,167,
+     * and 50,000).  The re-phase deadline must survive every time. */
+    {
+        static const int64_t resume[] = {
+            500, 41666, 41667, 49166, 49167, 50000, 90000, REPHASE - 1,
+        };
+        for (size_t i = 0; i < sizeof(resume) / sizeof(resume[0]); i++) {
+            m.stored = due0;
+            rephase(&m, completion);
+            callback(&m, completion + resume[i]);
+            if (m.stored != completion + REPHASE) {
+                fprintf(stderr, "agxw-vsync-schedule: resume at +%lld moved the deadline to +%lld\n",
+                        (long long)resume[i], (long long)(m.stored - completion));
+            }
+            check(m.stored == completion + REPHASE,
+                  "callback after re-phase keeps the re-phase deadline");
+        }
+    }
 
     /* V7, the other order: the callback runs before the completion, then the
      * re-phase arms; the re-phase deadline must be the armed one. */

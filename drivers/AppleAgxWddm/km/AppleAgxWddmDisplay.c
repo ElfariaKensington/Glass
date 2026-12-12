@@ -2698,9 +2698,10 @@ static VOID AgxwDisplayVsyncArmAtLocked(_Inout_ PAGXW_ADAPTER Adapter,
         DueQpc = NowQpc + Freq;
     }
     delay = delayQpc > 0 ? (delayQpc * 10000000ll) / Freq : 0;
+    /* V3/V9: never fire sooner than 0.1 ms, but keep the requested due point
+     * stored so the absolute schedule does not shift. */
     if (delay < AGXW_VSYNC_MIN_DELAY_100NS) {
         delay = AGXW_VSYNC_MIN_DELAY_100NS;
-        DueQpc = NowQpc + (AGXW_VSYNC_MIN_DELAY_100NS * Freq) / 10000000ll;
     }
     (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, DueQpc);
     ExInitializeSetTimerParameters(&timerParams);
@@ -2728,8 +2729,9 @@ static VOID AgxwDisplayVsyncArmFromNow(_Inout_ PAGXW_ADAPTER Adapter,
     KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
 }
 
-/* Timer callback: advance the schedule unless a newer arm replaced the tick
- * that fired (agxw_vsync_callback_next_due, V7/V9). */
+/* Timer callback: advance the schedule from a due point that has passed, or
+ * re-arm a due point that is still owed (a newer re-phase, or an early
+ * expiry) unchanged (agxw_vsync_callback_next_due, V7/V9). */
 static VOID AgxwDisplayVsyncArmNextTick(_Inout_ PAGXW_ADAPTER Adapter,
                                         LONG Period100ns)
 {

@@ -64,18 +64,25 @@ late (modelled: 9.08 ms -> 17.42 ms after completion at 120 Hz).
   1. One spin lock serializes "read due point, decide, store, ExSetTimer"
      in all three arm paths (callback, re-phase, ControlInterrupt enable),
      so the arms are ordered and the last one stored is the one armed.
-  2. The callback advances the schedule only when the stored due point is
-     no longer in the future (more than half a period ahead means a newer
-     arm replaced the tick that fired; the callback leaves it alone). It
-     still notifies: its tick did occur.
+  2. The callback never consumes a due point that has not passed: if the
+     stored due point is still in the future (a newer arm replaced the tick
+     that fired, or the timer expired early), it re-arms that same due point
+     unchanged; only a due point at or before now advances by a period. It
+     still notifies: its tick did occur. (A first version skipped only when
+     the stored due point was more than half a period ahead; review showed
+     a callback resuming 5 ms after the re-phase still consumed the pending
+     9.08 ms deadline.)
   3. The decision is a pure function (`core/agxw_vsync_schedule.h`), and a
      host suite replays both orders (callback then re-phase, re-phase then
-     callback) and checks that the re-phase deadline survives each time.
+     callback) with the stale callback resuming at several points before the
+     re-phase deadline (including just before and after half a period), and
+     checks that the re-phase deadline survives each time.
 - **V8** the lock is taken at an IRQL it cannot be taken at, or held across
   a blocking call: all three paths run at or below DISPATCH_LEVEL, the lock
   is a spin lock acquired with KeAcquireSpinLock, and only ExSetTimer /
   ExCancelTimer (both callable at DISPATCH_LEVEL) run under it.
-- **V9** a callback that fires early by more than half a period skips its
-  re-arm and VSync stops: high-resolution timers do not expire before their
-  due time by more than the clock granularity, far below half a period.
-  Sign if it happens anyway: callback count stops rising while enabled.
+- **V9** an early expiry must not stop VSync or move the schedule: re-arming
+  the same future due point keeps the timer armed for it. When that due
+  point is less than 0.1 ms away, the timer is armed 0.1 ms out (V3 clamp)
+  but the stored due point stays the requested one, so the schedule does
+  not shift.
