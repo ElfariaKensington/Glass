@@ -129,7 +129,8 @@ int ntasi_aop_bootargs_patch(uint8_t *blob, size_t length,
                              const struct ntasi_aop_bootarg_patch *patches, size_t count,
                              size_t *out_applied);
 
-/* T6020 (M2 Pro) values, aop.rs HW_CFG_T6020 (:934-938). */
+/* SoC values from aop.rs HW_CFG_T6000 / HW_CFG_T6020. */
+#define NTASI_AOP_BOOTARG_EC0P_T6000 0x020000ull
 #define NTASI_AOP_BOOTARG_EC0P_T6020 0x010000000000ull
 #define NTASI_AOP_BOOTARG_NCAL_T6020 0x0ull
 #define NTASI_AOP_BOOTARG_ALIG_T6020 64ull
@@ -139,6 +140,7 @@ int ntasi_aop_bootargs_patch(uint8_t *blob, size_t length,
 
 /* Fill `out` (4 entries) with the T6020 patch set. */
 int ntasi_aop_bootargs_t6020_patches(struct ntasi_aop_bootarg_patch *out, size_t capacity);
+int ntasi_aop_bootargs_t6000_patches(struct ntasi_aop_bootarg_patch *out, size_t capacity);
 
 /* -- boot decision ------------------------------------------------------- */
 

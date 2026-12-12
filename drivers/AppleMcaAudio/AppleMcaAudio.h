@@ -77,6 +77,24 @@
 #define NTASI_MCA_RES_CAPTURE_SET  12u
 #define NTASI_MCA_RES_MAX          12u
 
+/* J316s shares the PMGR pages with other devices. Firmware describes those
+ * mappings in _DSD and leaves them out of the exclusive _CRS resources. */
+#define NTASI_MCA_J316S_SOC                 0x6000u
+#define NTASI_MCA_J316S_PMGR_BASE           UINT64_C(0x28e580000)
+#define NTASI_MCA_J316S_PMGR_LENGTH         0x1000u
+#define NTASI_MCA_J316S_PS_SIO              0x180u
+#define NTASI_MCA_J316S_PS_SIO_CPU          0x188u
+#define NTASI_MCA_J316S_PS_SPI_P            0x1e8u
+#define NTASI_MCA_J316S_PS_UART_P           0x230u
+#define NTASI_MCA_J316S_PS_I2C2             0x1b8u
+#define NTASI_MCA_J316S_PS_AUDIO_P          0x278u
+#define NTASI_MCA_J316S_PS_SIO_ADMA         0x280u
+#define NTASI_MCA_J316S_PS_MCA0             0x288u
+#define NTASI_MCA_J316S_GPIO_SPEAKER_SDZ     178u
+#define NTASI_MCA_J316S_GPIO_NUB_JACK_RESET  4u
+#define NTASI_MCA_J316S_DART_BANKS           2u
+#define NTASI_MCA_J316S_DART_STRIDE          0x4000u
+
 /* pmgr_east power-state register offsets (docs section 2). */
 #define NTASI_MCA_PS_SIO       0x1C0u
 #define NTASI_MCA_PS_I2C1      0x208u
@@ -162,6 +180,7 @@
 /* How often the capture rings are drained.  There is no interrupt: see
  * README.md, "No interrupt by design". */
 #define NTASI_MCA_CAPTURE_TIMER_MS 10u
+#define NTASI_MCA_HEADPHONE_TIMER_MS 4u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -178,6 +197,7 @@
  * refill plays silence rather than the previous period again.
  */
 #define NTASI_MCA_RENDER_PERIOD_FRAMES 512u
+#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES 240u /* 5 ms at 48 kHz */
 #define NTASI_MCA_RENDER_PERIODS       8u
 
 /*
@@ -197,12 +217,14 @@ C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_CHANNELS == NTASI_SPKSAFE_SPEAKER_COUNT);
  * truncated, and a truncated properties package would parse as malformed and
  * fail the read closed anyway.
  */
-#define NTASI_MCA_ACPI_REPLY_BYTES        2048u
+#define NTASI_MCA_ACPI_REPLY_BYTES        4096u
 #define NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS 5u
 
-/* Highest physical address a DART leaf PTE can express on T8110 (the offset
- * field is bits [39:10]), so the contiguous arena must live below it. */
-#define NTASI_MCA_DMA_MAX_PHYSICAL 0xFFFFFFFFFFull
+/* Highest physical address a DART TTBR can express on T8110 (40-bit PA,
+ * below 1 TiB) vs T6000/J316s (43-bit PA: TTBR holds l1_physical >> 12 in
+ * bits [30:0], covering Apple M1 Pro RAM which starts at 0x100_0000_0000). */
+#define NTASI_MCA_DMA_MAX_PHYSICAL       0xFFFFFFFFFFull
+#define NTASI_MCA_T6000_DMA_MAX_PHYSICAL 0x7FFFFFFFFFFull
 
 /* Per-boot telemetry.  Every field is filled during StartDevice and is the
  * evidence the hardware test order in docs section 12 asks for. */
@@ -362,6 +384,12 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             AcpiRenderOptIn;
     BOOLEAN             RegistryRenderOptIn;
     BOOLEAN             HardwareReady;
+    BOOLEAN             J316s;
+    BOOLEAN             JackClockEnabled;
+    BOOLEAN             HeadphonePrepared;
+    BOOLEAN             HeadphoneUnmuted;
+    PVOID               AcxHeadphoneJack;
+    PVOID               AcxHeadsetMicJack;
 
     /*
      * Safety gate, part two: the voice-coil thermal protection.  This is the
@@ -383,6 +411,18 @@ typedef struct _NTASI_MCA_ADAPTER {
      */
     WDFSPINLOCK         CaptureLock;
     WDFTIMER            CaptureTimer;
+    WDFWAITLOCK         JackLock;
+    WDFWORKITEM         JackPollWork;
+    ULONG               JackPollTicks;
+    ULONG               LastHeadphoneFlags;
+    NTSTATUS            LastHeadphoneStatus;
+    BOOLEAN             HeadphonePcmSeen;
+    ULONG               HeadphonePktCount;
+    ULONG               HeadphonePktSize;
+    ULONG               HeadphoneSetPktOk;
+    ULONG               HeadphoneSetPktLate;
+    ULONG               HeadphoneSetPktOverrun;
+    ULONG               HeadphoneSetPktOther;
 
     /* One contiguous, 16-KiB-aligned allocation holding the DART tables and
      * both ring buffers.  `Raw` is what must be freed. */
@@ -472,6 +512,8 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN High);
+BOOLEAN AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter);
+VOID AppleMcaI2cInitializeJack(PVOID Bus);
 NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex,
                                  ULONG Pin, BOOLEAN High);
 
@@ -571,6 +613,7 @@ VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter);
 ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter,
                                   ULONG64 *OutFirstOffset);
+VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter, ULONG64 Offset);
 NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- render (AppleMcaRender.c) ------------------------------------------ */
@@ -603,6 +646,9 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter);
 /* Poll tip/ring sense and re-run headset detection on a change.  PASSIVE. */
 VOID     AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackPrepareHeadphones(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackUpdateHeadphoneMute(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaJackStopHeadphones(PNTASI_MCA_ADAPTER Adapter);
 /* Start/stop the microphone stream (codec + cluster 2 RXB + ADMAC 11). */
 NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                                   ULONG SampleWidth);
@@ -615,6 +661,9 @@ VOID     AppleMcaJackDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAcxPrepareDeviceInit(PWDFDEVICE_INIT DeviceInit);
 NTSTATUS AppleMcaAcxInitializeDevice(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
+                               BOOLEAN Headphones, PVOID *Jack);
+VOID AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
 /* Hand one completed microphone period to the ACX stream, if one is running.
  * Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,

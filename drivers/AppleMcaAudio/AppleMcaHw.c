@@ -38,9 +38,9 @@ VOID AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value)
  * will never settle.  AppleMcaPowerUpChain() therefore does NOT raise them --
  * AppleMcaClusterEnableClocks() does, after the clock is up.
  */
-NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
+static NTSTATUS AppleMcaPmgrRaiseAt(PNTASI_MCA_ADAPTER Adapter, PVOID pmgr,
+                                    ULONG Offset)
 {
-    PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
     ULONG waited = 0;
     ULONG value;
 
@@ -73,6 +73,15 @@ NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
     }
 }
 
+NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
+{
+    if (Offset > Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST] ||
+        Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST] - Offset < sizeof(ULONG))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return AppleMcaPmgrRaiseAt(Adapter, Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST],
+                                Offset);
+}
+
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
     PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
@@ -92,23 +101,37 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
  */
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 {
-    static const ULONG chain[] = {
+    static const ULONG j414sChain[] = {
         NTASI_MCA_PS_SIO,
         NTASI_MCA_PS_AUDIO_P,
         NTASI_MCA_PS_SIO_ADMA,
         NTASI_MCA_PS_I2C1,
         NTASI_MCA_PS_I2C3,
     };
+    static const ULONG j316sChain[] = {
+        NTASI_MCA_J316S_PS_SIO,
+        NTASI_MCA_J316S_PS_AUDIO_P,
+        NTASI_MCA_J316S_PS_SIO_ADMA,
+        /* T600x SIO-DART is virtual. Both banks depend on SIO_CPU,
+         * whose other parents are SIO, AUDIO_P, SPI_P and UART_P.
+         * The old firmware property points at PMGR mini, not a gate. */
+        NTASI_MCA_J316S_PS_SPI_P,
+        NTASI_MCA_J316S_PS_UART_P,
+        NTASI_MCA_J316S_PS_SIO_CPU,
+    };
+    const ULONG *chain = Adapter->J316s ? j316sChain : j414sChain;
+    const ULONG count = Adapter->J316s ? RTL_NUMBER_OF(j316sChain) :
+                                        RTL_NUMBER_OF(j414sChain);
     PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
     ULONG i;
 
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    for (i = 0; i < RTL_NUMBER_OF(chain); i++)
+    for (i = 0; i < count; i++)
         Adapter->Telemetry.PmgrBefore[i] = AppleMcaRead32(pmgr, chain[i]);
 
-    for (i = 0; i < RTL_NUMBER_OF(chain); i++) {
+    for (i = 0; i < count; i++) {
         NTSTATUS status = AppleMcaPmgrRaise(Adapter, chain[i]);
 
         Adapter->Telemetry.PmgrAfter[i] = AppleMcaRead32(pmgr, chain[i]);
@@ -121,6 +144,9 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 
 VOID AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter)
 {
+    /* J316s may have inherited a SIO owner even when its DART refuses us. */
+    if (Adapter->J316s)
+        return;
     /* Reverse order of the raise, and only the leaves we own. */
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C3);
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C1);
@@ -156,7 +182,18 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
     if (gpio == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
+    if (Adapter->J316s) {
+        /* Each shared mapping covers exactly one pin. AP178 can only
+         * assert speaker shutdown. NUB4 resets the CS42L84. */
+        if (!((ResourceIndex == NTASI_MCA_RES_GPIO_AP &&
+               Pin == NTASI_MCA_J316S_GPIO_SPEAKER_SDZ && !High) ||
+              (ResourceIndex == NTASI_MCA_RES_GPIO_NUB &&
+               Pin == NTASI_MCA_J316S_GPIO_NUB_JACK_RESET)))
+            return STATUS_INVALID_PARAMETER;
+        offset = 0;
+    } else {
+        offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
+    }
     if (offset + sizeof(ULONG) > Adapter->MappedLength[ResourceIndex])
         return STATUS_INVALID_PARAMETER;
 
@@ -171,6 +208,11 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
         value |= NTASI_MCA_GPIO_DATA_MASK;
 
     AppleMcaWrite32(gpio, offset, value);
+    if (Adapter->J316s &&
+        ((AppleMcaRead32(gpio, offset) ^ value) &
+         (NTASI_MCA_GPIO_MODE_MASK | NTASI_MCA_GPIO_PERIPH_MASK |
+          NTASI_MCA_GPIO_DATA_MASK)) != 0)
+        return STATUS_DEVICE_HARDWARE_ERROR;
     return STATUS_SUCCESS;
 }
 
@@ -179,7 +221,39 @@ NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN Hi
     return AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_AP, Pin, High);
 }
 
+BOOLEAN AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter)
+{
+    const ULONG offset = 0u; /* AP178 is mapped as a single word. */
+    PVOID gpio = Adapter->Mapped[NTASI_MCA_RES_GPIO_AP];
+    ULONG mask = NTASI_MCA_GPIO_MODE_MASK | NTASI_MCA_GPIO_PERIPH_MASK |
+                 NTASI_MCA_GPIO_DATA_MASK;
+    ULONG shutdown = NTASI_MCA_GPIO_MODE_OUTPUT << NTASI_MCA_GPIO_MODE_SHIFT;
+
+    return (BOOLEAN)(Adapter->J316s && Adapter->JackReady && gpio != NULL &&
+                     Adapter->MappedLength[NTASI_MCA_RES_GPIO_AP] >= offset + sizeof(ULONG) &&
+                     (AppleMcaRead32(gpio, offset) & mask) == shutdown);
+}
+
 /* --------------------------------------------------------------- I2C ---- */
+
+#define MCA_I2C_SMSTA_ERROR ((1u << 25) | (1u << 24) | (1u << 23) | \
+                            (1u << 22) | (1u << 21) | (1u << 6))
+#define MCA_I2C_CTL_UNJAM   (1u << 8)
+#define MCA_I2C_CTL_ENABLE  (1u << 11)
+#define MCA_I2C_REG_REV     0x28u
+#define MCA_I2C_REG_IMASK   0x18u
+
+VOID AppleMcaI2cInitializeJack(PVOID Bus)
+{
+    /* i2c2 uses the live arm-io 24 MHz clock. 24 MHz / (16 * 15) = 100 kHz. */
+    ULONG ctl = NTASI_I2C_CTL_CLEAR_FIFOS | MCA_I2C_CTL_UNJAM | 15u;
+
+    if (AppleMcaRead32(Bus, MCA_I2C_REG_REV) >= 6u)
+        ctl |= MCA_I2C_CTL_ENABLE;
+    AppleMcaWrite32(Bus, MCA_I2C_REG_IMASK, 0);
+    AppleMcaWrite32(Bus, NTASI_I2C_REG_CTL, ctl);
+    AppleMcaWrite32(Bus, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+}
 
 static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
 {
@@ -188,6 +262,10 @@ static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
     for (;;) {
         ULONG status = AppleMcaRead32(base, NTASI_I2C_REG_SMSTA);
 
+        if ((status & MCA_I2C_SMSTA_ERROR) != 0) {
+            AppleMcaWrite32(base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+            return STATUS_IO_DEVICE_ERROR;
+        }
         if (ntasi_i2c_status_xfer_ended(status)) {
             /* write-1-to-clear */
             AppleMcaWrite32(base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);

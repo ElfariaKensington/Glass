@@ -52,6 +52,8 @@
 /* {2f6c9d18-47ab-4e05-9c73-8a1d2b5e6f40} -- AppleMcaAudio render circuit */
 DEFINE_GUID(GUID_APPLE_MCA_SPEAKER_COMPONENT, 0x2f6c9d18, 0x47ab, 0x4e05, 0x9c, 0x73,
             0x8a, 0x1d, 0x2b, 0x5e, 0x6f, 0x40);
+DEFINE_GUID(GUID_APPLE_MCA_HEADPHONE_COMPONENT, 0x07dcfabf, 0x8715, 0x4a6f, 0x9c, 0xcf,
+            0x27, 0x63, 0x79, 0x48, 0xaf, 0x19);
 
 #define NTASI_MCA_RPIN_HOST_RENDER 0u
 #define NTASI_MCA_RPIN_BRIDGE      1u
@@ -61,7 +63,7 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
     PNTASI_MCA_ADAPTER Adapter;
     ACXSTREAM          Stream;
     PACX_RTPACKET      Packets;
-    WDFMEMORY         *PacketMemory;
+    PMDL               PacketMdl;
     PUCHAR             Buffer;      /* PacketCount * PacketSize, non-paged */
     ULONG              PacketCount;
     ULONG              PacketSize;
@@ -85,8 +87,7 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
      * restarts every few milliseconds.
      */
     ULONG              CurrentPacket;   /* the packet being rendered now */
-    ULONG              LastClientPacket;/* newest the OS has released */
-    BOOLEAN            ClientPacketValid;
+    ULONG              ReadyMask; /* bit zero is CurrentPacket */
 
     /*
      * End of stream.  The OS may set it once; a second call after it must be
@@ -211,7 +212,7 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
     ULONG produced = 0;
 
     if (ctx == NULL || !ctx->Running || ctx->Buffer == NULL ||
-        ctx->PacketSize == 0u || !ctx->ClientPacketValid) {
+        ctx->PacketSize == 0u || ctx->PacketCount == 0u) {
         return 0;
     }
 
@@ -239,44 +240,42 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
             ctx->ReadOffset = 0;
             break;
         }
-        /*
-         * Stop at the packet the client last declared ready.  LastClientPacket
-         * is the index it released, so consuming past it means reading a
-         * packet that is still being filled.  Both counters are monotonic and
-         * share an origin, so a plain comparison is right.
-         */
-        if (ctx->CurrentPacket > ctx->LastClientPacket) {
+        /* Keep the packet clock moving through underflow. Never consume a
+         * skipped slot, even if the next one has already been released. */
+        if (ctx->EosSeen && (ULONG)(ctx->EosPacket - ctx->CurrentPacket) >=
+                                ctx->PacketCount)
             break;
+        if (ctx->EosSeen && ctx->CurrentPacket == ctx->EosPacket) {
+            ULONG end = ctx->EosLength - ctx->EosLength % NTASI_MCA_RENDER_FRAME_BYTES;
+            available = in_packet < end ? end - in_packet : 0u;
+            if (chunk > available)
+                chunk = available;
         }
 
-        /*
-         * End of stream truncates its own packet.  Everything after EosLength
-         * in it was never written by the client, and playing it would play
-         * whatever the previous pass through the circular buffer left there.
-         */
-        if (ctx->EosSeen && ctx->CurrentPacket == ctx->EosPacket &&
-            in_packet + chunk > ctx->EosLength) {
-            chunk = (in_packet < ctx->EosLength)
-                        ? (ctx->EosLength - in_packet)
-                        : 0u;
-            chunk -= chunk % NTASI_MCA_RENDER_FRAME_BYTES;
-            if (chunk == 0u) {
-                break;
+        if (chunk != 0u) {
+            if (ctx->ReadyMask & 1u) {
+                RtlCopyMemory(out, ctx->Buffer + ctx->ReadOffset, chunk);
+            } else {
+                RtlZeroMemory(out, chunk);
+                if (in_packet == 0u)
+                    Adapter->Telemetry.RenderUnderruns++;
             }
+            out += chunk;
+            remaining -= chunk;
+            ctx->ReadOffset += chunk;
+            produced += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
         }
 
-        RtlCopyMemory(out, ctx->Buffer + ctx->ReadOffset, chunk);
-        out += chunk;
-        remaining -= chunk;
-        ctx->ReadOffset += chunk;
-        produced += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
-
-        if (ctx->ReadOffset % ctx->PacketSize == 0u) {
+        /* Retire even an empty EOS exactly once. Skip any uninitialized
+         * tail without charging those bytes to the stream position. */
+        if (chunk == available) {
+            ctx->ReadOffset = (packet_index + 1u) * ctx->PacketSize;
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
 
             ULONG completed = ctx->CurrentPacket;
 
             ctx->LastPacketQpc = (ULONGLONG)qpc.QuadPart;
+            ctx->ReadyMask >>= 1;
             ctx->CurrentPacket++;
             if (ctx->ReadOffset >= ctx->PacketSize * ctx->PacketCount) {
                 ctx->ReadOffset = 0;
@@ -333,14 +332,8 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
      * underrun for no reason.
      */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    ctx->ReadOffset = 0;
-    ctx->CurrentPacket = 0;
-    ctx->FramesRendered = 0;
-    ctx->LastClientPacket = 0;
-    ctx->ClientPacketValid = FALSE;
-    ctx->EosSeen = FALSE;
-    ctx->EosPacket = 0;
-    ctx->EosLength = 0;
+    /* SetRenderPacket can pre-roll packet zero before Run. A resume
+     * also keeps its cursor and the packets released before Pause. */
     ctx->Running = TRUE;
     ctx->Adapter->AcxRenderStreamRunning = TRUE;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
@@ -376,7 +369,10 @@ static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
 static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize,
                                                     ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
+    PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = AppleMcaGetRenderStreamContext(Stream);
+    ULONG frames = ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->J316s ?
+        NTASI_MCA_HEADPHONE_PERIOD_FRAMES : NTASI_MCA_RENDER_PERIOD_FRAMES;
+
 
     /*
      * ADMAC's per-channel FIFO threshold for a 4-byte word, plus the ring the
@@ -388,7 +384,7 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
      */
     *FifoSize = 0x18u * (NTASI_MCA_RENDER_ENDPOINT_CONTAINER / 8u);
     *Delay = (NTASI_MCA_CAPTURE_TIMER_MS +
-              ((NTASI_MCA_RENDER_PERIOD_FRAMES * NTASI_MCA_RENDER_PERIODS * 1000u) /
+              ((frames * NTASI_MCA_DMA_MAX_QUEUED * 1000u) /
                NTASI_MCA_RENDER_ENDPOINT_RATE)) *
              10000u;
     return STATUS_SUCCESS;
@@ -396,15 +392,9 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
 
 static VOID AppleMcaFreeRenderPacketArray(PNTASI_MCA_RENDER_STREAM_CONTEXT Context)
 {
-    ULONG index;
-
-    if (Context->PacketMemory != NULL) {
-        for (index = 0; index < Context->PacketCount; index++) {
-            if (Context->PacketMemory[index] != NULL)
-                WdfObjectDelete(Context->PacketMemory[index]);
-        }
-        ExFreePoolWithTag(Context->PacketMemory, NTASI_MCA_POOL_TAG);
-        Context->PacketMemory = NULL;
+    if (Context->PacketMdl != NULL) {
+        IoFreeMdl(Context->PacketMdl);
+        Context->PacketMdl = NULL;
     }
     if (Context->Packets != NULL) {
         ExFreePoolWithTag(Context->Packets, NTASI_MCA_POOL_TAG);
@@ -426,77 +416,76 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
 {
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = AppleMcaGetRenderStreamContext(Stream);
     PACX_RTPACKET packets = NULL;
-    WDFMEMORY *memory = NULL;
+    PMDL mdl = NULL;
+    ULONG bytes;
     PUCHAR buffer = NULL;
     NTSTATUS status;
     ULONG index;
 
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    if (PacketCount == 0u || PacketSize == 0u)
+    if (Packets == NULL || PacketCount == 0u || PacketSize == 0u)
         return STATUS_INVALID_PARAMETER;
     /* A packet that is not a whole number of frames would put a sample across
      * a packet boundary, which the read cursor cannot express. */
     if ((PacketSize % NTASI_MCA_RENDER_FRAME_BYTES) != 0u)
         return STATUS_INVALID_PARAMETER;
-    if (PacketCount > 64u || PacketSize > (1u << 20))
+    if (PacketCount > 2u || PacketSize > (1u << 20))
         return STATUS_INVALID_PARAMETER;
 
-    AppleMcaFreeRenderPacketArray(ctx);
+    if (ctx->Packets != NULL || ctx->Running)
+        return STATUS_INVALID_DEVICE_STATE;
+    *Packets = NULL;
+    /* ACX maps whole pages. Use one zeroed allocation for both packets
+     * so padding never overlaps unrelated pool data. */
+    bytes = (PacketSize * PacketCount + PAGE_SIZE - 1u) & ~(ULONG)(PAGE_SIZE - 1u);
 
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                              sizeof(ACX_RTPACKET) * PacketCount,
                                              NTASI_MCA_POOL_TAG);
-    memory = (WDFMEMORY *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                          sizeof(WDFMEMORY) * PacketCount,
-                                          NTASI_MCA_POOL_TAG);
-    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     (SIZE_T)PacketCount * PacketSize,
-                                     NTASI_MCA_POOL_TAG);
-    if (packets == NULL || memory == NULL || buffer == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
+    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NTASI_MCA_POOL_TAG);
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    if (packets == NULL || buffer == NULL)
         goto fail;
-    }
-
+    mdl = IoAllocateMdl(buffer, bytes, FALSE, FALSE, NULL);
+    if (mdl == NULL)
+        goto fail;
+    MmBuildMdlForNonPagedPool(mdl);
     for (index = 0; index < PacketCount; index++) {
-        WDF_OBJECT_ATTRIBUTES attributes;
-        PUCHAR slice = buffer + (SIZE_T)index * PacketSize;
-
-        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-        attributes.ParentObject = Stream;
-        status = WdfMemoryCreatePreallocated(&attributes, slice, PacketSize,
-                                             &memory[index]);
-        if (!NT_SUCCESS(status))
-            goto fail;
-
         ACX_RTPACKET_INIT(&packets[index]);
-        WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&packets[index].RtPacketBuffer, memory[index],
-                                          NULL);
-        packets[index].RtPacketOffset = 0;
+        if (index == 0u) {
+            WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[index].RtPacketBuffer, mdl, bytes);
+        } else {
+            packets[index].RtPacketBuffer.Type = WdfMemoryDescriptorTypeInvalid;
+        }
+        packets[index].RtPacketOffset = index * PacketSize;
         packets[index].RtPacketSize = PacketSize;
     }
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Packets = packets;
-    ctx->PacketMemory = memory;
+    ctx->PacketMdl = mdl;
     ctx->Buffer = buffer;
     ctx->PacketCount = PacketCount;
     ctx->PacketSize = PacketSize;
     ctx->ReadOffset = 0;
-    ctx->ClientPacketValid = FALSE;
+    ctx->CurrentPacket = 0;
+    ctx->FramesRendered = 0;
+    ctx->ReadyMask = 0;
+    ctx->EosSeen = FALSE;
+    ctx->EosPacket = 0;
+    ctx->EosLength = 0;
+    ctx->LastPacketQpc = 0;
+    ctx->Adapter->HeadphonePktCount = PacketCount;
+    ctx->Adapter->HeadphonePktSize = PacketSize;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     *Packets = packets;
     return STATUS_SUCCESS;
 
 fail:
-    if (memory != NULL) {
-        for (index = 0; index < PacketCount; index++) {
-            if (memory[index] != NULL)
-                WdfObjectDelete(memory[index]);
-        }
-        ExFreePoolWithTag(memory, NTASI_MCA_POOL_TAG);
-    }
+    if (mdl != NULL)
+        IoFreeMdl(mdl);
     if (packets != NULL)
         ExFreePoolWithTag(packets, NTASI_MCA_POOL_TAG);
     if (buffer != NULL)
@@ -567,10 +556,17 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
 
     switch (ntasi_mca_render_packet_verdict(ctx->CurrentPacket, ctx->PacketCount,
                                             ctx->EosSeen != FALSE, Packet,
-                                            Flags)) {
+                                            Flags, ctx->PacketSize == 0u ||
+                                            ctx->ReadOffset % ctx->PacketSize != 0u)) {
     case NTASI_MCA_RENDER_PACKET_OK:
-        ctx->LastClientPacket = Packet;
-        ctx->ClientPacketValid = TRUE;
+        /* A later release can skip a slot but cannot rewind the window. */
+        if ((ctx->ReadyMask >> (ULONG)(Packet - ctx->CurrentPacket)) != 0u) {
+            ctx->Adapter->HeadphoneSetPktLate++;
+            status = STATUS_DATA_LATE_ERROR;
+            break;
+        }
+        ctx->ReadyMask |= 1u << (ULONG)(Packet - ctx->CurrentPacket);
+        ctx->Adapter->HeadphoneSetPktOk++;
 
         if ((Flags & (ULONG)KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u) {
             ctx->EosSeen = TRUE;
@@ -582,15 +578,19 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
         break;
 
     case NTASI_MCA_RENDER_PACKET_LATE:
+        ctx->Adapter->HeadphoneSetPktLate++;
         status = STATUS_DATA_LATE_ERROR;
         break;
     case NTASI_MCA_RENDER_PACKET_OVERRUN:
+        ctx->Adapter->HeadphoneSetPktOverrun++;
         status = STATUS_DATA_OVERRUN;
         break;
     case NTASI_MCA_RENDER_PACKET_AFTER_EOS:
+        ctx->Adapter->HeadphoneSetPktOther++;
         status = STATUS_INVALID_DEVICE_STATE;
         break;
     default:
+        ctx->Adapter->HeadphoneSetPktOther++;
         status = STATUS_INVALID_PARAMETER;
         break;
     }
@@ -683,7 +683,7 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
      * STATUS_ACCESS_DENIED at open has something to report; one that gets a
      * stream which plays nothing has a mystery.
      */
-    if (!adapter->RenderPermitted)
+    if (adapter->J316s ? !AppleMcaHeadphoneRouteSafe(adapter) : !adapter->RenderPermitted)
         return STATUS_ACCESS_DENIED;
 
     /* One rate, one channel count, one container.  Substituting would change
@@ -777,6 +777,7 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     ACXCIRCUIT circuit = NULL;
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(circuitName, L"Apple Internal Speakers");
+    DECLARE_CONST_UNICODE_STRING(jackName, L"Apple Headphones");
 
     /*
      * Only publish the endpoint when a human has already said the machine may
@@ -785,10 +786,16 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
      * a supervisor that refuses to let it out -- which looks exactly like
      * broken audio and is worse than having no speaker endpoint at all.
      */
-    if (!Adapter->RenderPermitted) {
-        return STATUS_SUCCESS;
+    if (!Adapter->J316s) {
+        if (!Adapter->RenderPermitted) {
+            return STATUS_SUCCESS;
+        }
+        if (!Adapter->Telemetry.AmpsInitialised)
+            return STATUS_DEVICE_NOT_READY;
+    } else if (!AppleMcaHeadphoneRouteSafe(Adapter)) {
+        return STATUS_DEVICE_NOT_READY;
     }
-    if (!Adapter->DartInstalled || !Adapter->Telemetry.AmpsInitialised) {
+    if (!Adapter->DartInstalled) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -796,8 +803,9 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     if (circuitInit == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    AcxCircuitInitSetComponentId(circuitInit, &GUID_APPLE_MCA_SPEAKER_COMPONENT);
-    status = AcxCircuitInitAssignName(circuitInit, &circuitName);
+    AcxCircuitInitSetComponentId(circuitInit, Adapter->J316s ?
+        &GUID_APPLE_MCA_HEADPHONE_COMPONENT : &GUID_APPLE_MCA_SPEAKER_COMPONENT);
+    status = AcxCircuitInitAssignName(circuitInit, Adapter->J316s ? &jackName : &circuitName);
     if (!NT_SUCCESS(status))
         goto fail;
 
@@ -835,16 +843,21 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     if (!NT_SUCCESS(status))
         return status;
 
-    /* Pin 1: the bridge to the amplifier array. */
+    /* Pin 1: the bridge to the physical output. */
     ACX_PIN_CONFIG_INIT_ID(&pinConfig, NTASI_MCA_RPIN_BRIDGE);
     pinConfig.Type = AcxPinTypeSource;
     pinConfig.Communication = AcxPinCommunicationNone;
-    pinConfig.Category = &KSNODETYPE_SPEAKER;
+    pinConfig.Category = Adapter->J316s ? &KSNODETYPE_HEADPHONES : &KSNODETYPE_SPEAKER;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = circuit;
     status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[1]);
     if (!NT_SUCCESS(status))
         return status;
+    if (Adapter->J316s) {
+        status = AppleMcaAcxCreateJack(Adapter, pins[1], TRUE, &Adapter->AcxHeadphoneJack);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     status = AcxCircuitAddPins(circuit, pins, NTASI_MCA_RPIN_COUNT);
     if (!NT_SUCCESS(status))
