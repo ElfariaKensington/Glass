@@ -505,9 +505,12 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 FragDbToIrqTotalUs;
     /* 0.48.0.0: host performance effort (25G76 RegionC + 0xe4) & fanless SMC GPU
      * thermal throttling + live Task Manager GPU temperature. */
-    ULONG BoostEffort;             /* AgxwEffort (default 0x10000 = 1578 MHz boost) */
+    ULONG BoostEffort;             /* AgxwEffort (default 0x10000 = max P-state boost) */
     ULONG IdleEffortHoldMs;        /* AgxwIdleEffortMs (default 120 ms normal / 32 ms warm+) */
-    volatile LONG64 LastWorkTime;  /* interrupt time of last submit/retire (interlocked) */
+    volatile LONG64 LastWorkTime;  /* interrupt time of last submit (interlocked) */
+    volatile LONG64 LastBoostWorkTime; /* interrupt time of last boosted burst/compute submit */
+    volatile LONG64 LastComputeTime;   /* interrupt time of last compute submit (1 s hot hold) */
+    volatile LONG64 LastRetireTime;    /* interrupt time of last retired GPU fence */
     BOOLEAN LastServiceDrainedPending; /* DeviceLock: pass just doorbelled queued submit */
     BOOLEAN DeferredCrossVmDrain;      /* DeviceLock: notify job N before cross-VM handoff */
     volatile LONG64 LastSmcPoll; /* interrupt time of last SMC Tg04/TVD0 read */
@@ -3633,7 +3636,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->TaInlineMaxUs = 80u;
     st->TaThreadPollMaxUs = 300u;
     st->BoostEffort = AGXW_G17_EFFORT_MAX;
-    st->IdleEffortHoldMs = 1000u;
+    st->IdleEffortHoldMs = 120u;
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
@@ -6216,16 +6219,37 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     /* 0.48.0.0: publish active host effort floor (Region C effort: 0xe4 on 25G76,
      * 0xe8 on 26B123) capped by fanless SMC thermal guard before ringing the
-     * firmware doorbell so GFX1 boosts from 338 MHz P1 up to 1578 MHz P12 under load. */
-    if (St->BoostEffort != 0u && St->Boot != NULL)
+     * firmware doorbell so GFX1 boosts from 338 MHz P1 up to max P-state under load.
+     * Keep isolated low-rate desktop ticks (e.g. 1 Hz Task Manager / clock / cursor
+     * blink with >= 60 ms GPU idle gap and no queued/inflight work) at P1 instead of
+     * spiking clocks to max P-state for a ~55 us repaint, while compute dispatches
+     * and continuous rendering (>= 17 fps or back-to-back GPU-bound frames) boost
+     * immediately. */
     {
-        ULONG cap = (ULONG)InterlockedCompareExchange(&St->ThermalEffortCap, 0, 0);
-        ULONG eff = St->BoostEffort;
-        if (cap < eff)
-            eff = cap;
-        (VOID)agxw_g17_boot_set_effort(St->Boot, eff);
+        ULONGLONG now = KeQueryInterruptTime();
+        ULONGLONG prevWork = (ULONGLONG)InterlockedExchange64(&St->LastWorkTime, (LONG64)now);
+        ULONGLONG lastRetire = (ULONGLONG)InterlockedCompareExchange64(&St->LastRetireTime, 0, 0);
+        ULONGLONG lastActive = (lastRetire > prevWork) ? lastRetire : prevWork;
+        BOOLEAN burst = compute ||
+                        St->PendingCount != 0u ||
+                        Vm->InflightCount != 0u ||
+                        (lastActive != 0ULL && now >= lastActive &&
+                         (now - lastActive) < 60ULL * 10000ULL);
+        if (burst)
+        {
+            (VOID)InterlockedExchange64(&St->LastBoostWorkTime, (LONG64)now);
+            if (compute)
+                (VOID)InterlockedExchange64(&St->LastComputeTime, (LONG64)now);
+            if (St->BoostEffort != 0u && St->Boot != NULL)
+            {
+                ULONG cap = (ULONG)InterlockedCompareExchange(&St->ThermalEffortCap, 0, 0);
+                ULONG eff = St->BoostEffort;
+                if (cap < eff)
+                    eff = cap;
+                (VOID)agxw_g17_boot_set_effort(St->Boot, eff);
+            }
+        }
     }
-    (VOID)InterlockedExchange64(&St->LastWorkTime, (LONG64)KeQueryInterruptTime());
     prepStart = KeQueryPerformanceCounter(&prepFreq);
     if (St->Boot != NULL && St->Boot->config.is_g14_v27_2 != 0u)
     {
@@ -7684,10 +7708,15 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
     lastPoll = (ULONGLONG)InterlockedCompareExchange64(&st->LastIdlePoll, 0, 0);
     if (st->Boot->current_effort != 0u)
     {
+        ULONGLONG lastBoost = (ULONGLONG)InterlockedCompareExchange64(&st->LastBoostWorkTime, 0, 0);
+        ULONGLONG lastCompute = (ULONGLONG)InterlockedCompareExchange64(&st->LastComputeTime, 0, 0);
+        ULONGLONG refBoost = (lastBoost != 0ULL) ? lastBoost : lastWork;
         ULONG holdMs = st->IdleEffortHoldMs;
+        if (lastCompute != 0ULL && lastCompute >= refBoost && holdMs < 1000u)
+            holdMs = 1000u;
         if (InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
             holdMs = 32u;
-        if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
+        if (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL)
             return TRUE;
     }
     if (st->IdleServiceMs != 0u)
@@ -8613,14 +8642,21 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
             return;
 
         /* Drop host effort floor back to 0 after IdleEffortHoldMs (default 120 ms
-         * at Normal thermal level, capped to 32 ms when Warm/Hot/Critical)
-         * of continuous GPU idle so GFX1 returns to P1/power-off when idle. */
+         * for graphics, 1000 ms for compute inter-dispatch gaps, capped to 32 ms
+         * when Warm/Hot/Critical) so GFX1 returns to P1/power-off when idle. */
         if (St->Boot != NULL && St->Boot->current_effort != 0u)
         {
+            ULONGLONG lastBoost =
+                (ULONGLONG)InterlockedCompareExchange64(&St->LastBoostWorkTime, 0, 0);
+            ULONGLONG lastCompute =
+                (ULONGLONG)InterlockedCompareExchange64(&St->LastComputeTime, 0, 0);
+            ULONGLONG refBoost = (lastBoost != 0ULL) ? lastBoost : lastWork;
             ULONG holdMs = St->IdleEffortHoldMs;
+            if (lastCompute != 0ULL && lastCompute >= refBoost && holdMs < 1000u)
+                holdMs = 1000u;
             if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
                 holdMs = 32u;
-            if (now >= lastWork && now - lastWork >= (ULONGLONG)holdMs * 10000ULL)
+            if (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL)
                 (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);
         }
 
@@ -8957,6 +8993,8 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
                     break;
             }
         }
+        if (retiredAny)
+            (VOID)InterlockedExchange64(&st->LastRetireTime, (LONG64)KeQueryInterruptTime());
         /* Queue low-priority 1 Hz M5 SMC Tg04/TVD0 poll onto DelayedWorkQueue
          * so this priority-16 completion thread never blocks on SMC IOCTLs,
          * and smoothly pace sustained fanless GPU duty cycle at Critical (>= 93 C). */

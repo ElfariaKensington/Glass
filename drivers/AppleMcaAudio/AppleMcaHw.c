@@ -36,14 +36,7 @@ static BOOLEAN AppleMcaPmgrTranslateOffset(PNTASI_MCA_ADAPTER Adapter, ULONG Off
     ULONG base;
     ULONG rel;
 
-    if (Adapter->IsT8103 && Adapter->T8103Pmgr != NULL) {
-        if (Offset + sizeof(ULONG) > 0x1000u)
-            return FALSE;
-        *WindowOffset = Offset;
-        return TRUE;
-    }
-
-    base = Adapter->PmgrWindowBaseOffset;
+    base = Adapter->IsT8103 ? 0u : Adapter->PmgrWindowBaseOffset;
     if (Offset < base)
         return FALSE;
     rel = Offset - base;
@@ -67,11 +60,6 @@ static PVOID AppleMcaPmgrBase(PNTASI_MCA_ADAPTER Adapter, ULONG WindowOffset)
 
     if (!Adapter->HardwareResourcesReady)
         return NULL;
-    if (Adapter->IsT8103 && Adapter->T8103Pmgr != NULL) {
-        if (WindowOffset > 0x1000u || 0x1000u - WindowOffset < sizeof(ULONG))
-            return NULL;
-        return Adapter->T8103Pmgr;
-    }
     length = Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST];
     if (WindowOffset > length || length - WindowOffset < sizeof(ULONG))
         return NULL;

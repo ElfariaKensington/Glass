@@ -5092,11 +5092,21 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                                     dcpCs = ASI_DCP_H17G_COLORSPACE_BT709;
                                     dcpXfer = ASI_DCP_H17G_XFER_LINEAR;
                                 }
-                                edrHm =
-                                    (ASI_J516C_PANEL_PEAK_NITS * 1000u) /
-                                    sdrNits;
-                                if (edrHm > ASI_J516C_EDR_CEILING_X1000)
-                                    edrHm = ASI_J516C_EDR_CEILING_X1000;
+                                {
+                                    const struct asi_dcp_board_config *dcpBoard =
+                                        AppleDisplayDirectOwnerBoard();
+                                    uint32_t peakNits =
+                                        (dcpBoard != NULL && dcpBoard->panel_peak_nits != 0u)
+                                            ? dcpBoard->panel_peak_nits
+                                            : ASI_J516C_PANEL_PEAK_NITS;
+                                    uint32_t edrCeil =
+                                        (dcpBoard != NULL && dcpBoard->edr_ceiling_x1000 != 0u)
+                                            ? dcpBoard->edr_ceiling_x1000
+                                            : ASI_J516C_EDR_CEILING_X1000;
+                                    edrHm = (peakNits * 1000u) / sdrNits;
+                                    if (edrHm > edrCeil)
+                                        edrHm = edrCeil;
+                                }
                             } else if (mpo_state.ColorSpaceTag == 3u) {
                                 dcpCs = ASI_DCP_H17G_COLORSPACE_BT2020;
                                 dcpXfer = ASI_DCP_H17G_XFER_SRGB;

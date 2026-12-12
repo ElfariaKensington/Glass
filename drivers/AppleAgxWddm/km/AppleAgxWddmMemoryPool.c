@@ -1421,10 +1421,11 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     pool->TotalPages =
         (profile->id == AGXW_PROFILE_J313)
             ? AGXW_G17_PRIMARY_PAGES_J313
-            : ((profile->id == AGXW_PROFILE_J516C ||
-                profile->id == AGXW_PROFILE_J514S)
+            : (profile->id == AGXW_PROFILE_J516C
                    ? AGXW_G17_PRIMARY_PAGES_J516C
-                   : AGXW_G17_PRIMARY_PAGES_J813);
+                   : (profile->id == AGXW_PROFILE_J514S
+                          ? AGXW_G17_PRIMARY_PAGES_J514S
+                          : AGXW_G17_PRIMARY_PAGES_J813));
     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(paLimit - 1u);

@@ -1244,7 +1244,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x024u, 3000u);
         put32u(g, 0x038u, 1u);       /* 26B123 inserted word */
         put32u(g, 0x074u, 1u);       /* COMMAND_SUBMISSION */
-        put32u(g, 0x07cu, 116739u);  /* J516c max_power_mw */
+        put32u(g, 0x07cu, is_g15s ? 40000u : 116739u); /* J514s (40 W) vs J516c (116.7 W) max_power_mw */
         /* Start with full S8 (800) ceiling; agxw_g15_boot_set_effort scales dynamically. */
         put32u(g, 0x08cu, top100);
         put32u(g, 0x090u, top100);

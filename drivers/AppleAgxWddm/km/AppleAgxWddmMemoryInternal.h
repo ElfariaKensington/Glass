@@ -284,6 +284,7 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
 #define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
+#define AGXW_G17_PRIMARY_PAGES_J514S 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games */
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u

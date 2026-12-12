@@ -87,23 +87,29 @@ _Static_assert(G15_ORDER_RING == 64u, "G15 order ring matches AGXW_G17R_MAX_INFL
 #define G15_PB_PAGE_LIST_SIZE 0x8000u
 #define G15_PB_BLOCK_LIST_SIZE 0x8000u
 
-/* Render pass geometry capacities: 16 MiB TPC (4 x 4 MiB), 8 MiB Tilemap (2 x 4 MiB). */
+/* Render pass geometry capacities: 16 MiB TPC (4 x 4 MiB) on 4-cluster G15C,
+ * 8 MiB TPC (2 x 4 MiB) on 2-cluster G15S; 8 MiB Tilemap (2 x 4 MiB). */
 #define G15_TPC_CHUNKS 4u
+#define G15S_TPC_CHUNKS 2u
 #define G15_TPC_BYTES (G15_TPC_CHUNKS * CHUNK_4M)
 #define G15_TILEMAP_CHUNKS 2u
 #define G15_TILEMAP_BYTES (G15_TILEMAP_CHUNKS * CHUNK_4M)
-/* Shared render UMA allocator (slot 33): 96 x 4 MiB = 384 MiB (98304 seeded 4 KiB pages,
- * 192 x 2 MiB pool-table rows, 4 MiB / 0x80000-entry SCS freelist matching g16/rt.rs
- * SCS_FREELIST_RECORDS), fitting BOTH vertex + fragment 40-core Gen1 ray-query stages
- * simultaneously (88272 pages) plus headroom. */
+/* Shared render UMA allocator (slot 33):
+ *  - 40-core G15C: 96 x 4 MiB = 384 MiB (98304 seeded 4 KiB pages, fits dual 40-core RT = 88272)
+ *  - <=18-core G15S: 48 x 4 MiB = 192 MiB (49152 seeded 4 KiB pages, fits dual 18-core RT = 44228) */
 #define G15_R_UMA_POOL_CHUNKS 96u
+#define G15S_R_UMA_POOL_CHUNKS 48u
 #define G15_R_UMA_STATE_BYTES 0x400000u
-/* T6031 G15C (40 cores, 4 clusters): shared compute UMA pool sized for Gen1 HW ray-query
- * SCS (989 pages/core -> 40040 extra pages, ~2.56x provisioning matching macOS 27.2's
- * 2.6x rule in g16/rt.rs:529): 108 x 4 MiB = 432 MiB (110592 seeded 4 KiB pages,
- * 216 x 2 MiB pool-table rows <= 256 max rows, 4 MiB / 0x80000-entry freelist). */
+/* Shared compute UMA allocator (slot 1, 2.6x SCS provisioning rule):
+ *  - 40-core G15C: 108 x 4 MiB = 432 MiB (110592 seeded 4 KiB pages)
+ *  - <=18-core G15S: 56 x 4 MiB = 224 MiB (57344 seeded 4 KiB pages, fits 2.6x 18-core RT = 55039) */
 #define G15_CP_UMA_POOL_CHUNKS 108u /* Compute: 108 x 4 MiB = 432 MiB (110592 pages) */
+#define G15S_CP_UMA_POOL_CHUNKS 56u /* G15S compute: 56 x 4 MiB = 224 MiB (57344 pages) */
 #define G15_CP_UMA_STATE_BYTES 0x400000u
+_Static_assert(G15S_TPC_CHUNKS <= G15_TPC_CHUNKS &&
+                   G15S_R_UMA_POOL_CHUNKS <= G15_R_UMA_POOL_CHUNKS &&
+                   G15S_CP_UMA_POOL_CHUNKS <= G15_CP_UMA_POOL_CHUNKS,
+               "G15S runtime pool sizing must fit static G15C storage arrays");
 
 /* Client-VM VA placements (every one inside J516c driver range 0 or range 1). */
 #define VA_CPOOL_BASE UINT64_C(0x7050000000)
@@ -561,6 +567,10 @@ struct agxw_g15_job_state {
     uint32_t cur_ctx_id;
     uint32_t ctx_ord_evict;
     uint32_t cluster_ta_mode; /* 0=off, 1=0x200440 (G15), 2=0x280540 (M5) */
+    uint32_t r_uma_pool_chunks;
+    uint32_t cp_uma_pool_chunks;
+    uint32_t tpc_chunks;
+    uint32_t has_ct;
     uint32_t pad_cluster_ta;
 
     /* Per-submit barrier tracking for exact Compute <-> Render & Render <-> Render overlap */
@@ -1056,6 +1066,28 @@ static int check_range(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *ma
 }
 
 /* ---- Geometry, PB/UMA initialization, and work encoders ---------------------------- */
+
+static uint32_t g15_r_uma_pool_chunks(const struct agxw_g17_boot *boot)
+{
+    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_R_UMA_POOL_CHUNKS
+                                                        : G15_R_UMA_POOL_CHUNKS;
+}
+
+static uint32_t g15_cp_uma_pool_chunks(const struct agxw_g17_boot *boot)
+{
+    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_CP_UMA_POOL_CHUNKS
+                                                        : G15_CP_UMA_POOL_CHUNKS;
+}
+
+static uint32_t g15_tpc_chunks(const struct agxw_g17_boot *boot)
+{
+    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_TPC_CHUNKS : G15_TPC_CHUNKS;
+}
+
+static uint32_t g15_has_ct(const struct agxw_g17_boot *boot)
+{
+    return (boot != NULL && boot->config.is_g15c == 2u) ? 0u : 1u;
+}
 
 static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t heap_gva,
                              uint32_t clusters, struct g15_geometry *g)
@@ -2251,15 +2283,16 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
 
 /* ---- Pass/Compute per-use scratch scrubs (NEVER reset allocator/list/PB state) ----- */
 
-static void scrub_render_pass(struct g15_render_unit *ru)
+static void scrub_render_pass(struct g15_render_unit *ru, uint32_t tpc_chunks)
 {
     if (ru->tpc_dirty != 0u)
     {
         uint64_t rem = ru->tpc_dirty;
-        for (uint32_t i = 0; i < G15_TPC_CHUNKS && rem > 0u; i++)
+        for (uint32_t i = 0; i < tpc_chunks && rem > 0u; i++)
         {
             uint64_t n = rem < CHUNK_4M ? rem : CHUNK_4M;
-            memset(ru->tpc[i].memory.cpu, 0, (size_t)n);
+            if (ru->tpc[i].memory.cpu != NULL)
+                memset(ru->tpc[i].memory.cpu, 0, (size_t)n);
             rem -= n;
         }
         ru->tpc_dirty = 0u;
@@ -2278,7 +2311,8 @@ static void scrub_render_pass(struct g15_render_unit *ru)
     if (ru->ct_dirty != 0u)
     {
         uint64_t n = ru->ct_dirty < CHUNK_4M ? ru->ct_dirty : CHUNK_4M;
-        memset(ru->ct.memory.cpu, 0, (size_t)n);
+        if (ru->ct.memory.cpu != NULL)
+            memset(ru->ct.memory.cpu, 0, (size_t)n);
         ru->ct_dirty = 0u;
     }
     ru->was_clustered = 0u;
@@ -2298,7 +2332,7 @@ static void scrub_render_pass(struct g15_render_unit *ru)
 /* Same-VM clean reuse fast scrub (matching Linux g16/slots.rs:673-702):
  * zero only tilemap_dirty + heap_meta + aux/scene_list, preserving tpc_dirty
  * high-water mark for cross-VM or post-recovery full scrub. */
-static void scrub_render_pass_fast(struct g15_render_unit *ru)
+static void scrub_render_pass_fast(struct g15_render_unit *ru, uint32_t tpc_chunks)
 {
     if (ru->tilemap_dirty != 0u)
     {
@@ -2314,7 +2348,8 @@ static void scrub_render_pass_fast(struct g15_render_unit *ru)
     if (ru->ct_dirty != 0u)
     {
         uint64_t n = ru->ct_dirty < CHUNK_4M ? ru->ct_dirty : CHUNK_4M;
-        memset(ru->ct.memory.cpu, 0, (size_t)n);
+        if (ru->ct.memory.cpu != NULL)
+            memset(ru->ct.memory.cpu, 0, (size_t)n);
         ru->ct_dirty = 0u;
     }
     if (ru->was_clustered != 0u)
@@ -2324,10 +2359,11 @@ static void scrub_render_pass_fast(struct g15_render_unit *ru)
         if (ru->tpc_dirty != 0u)
         {
             uint64_t rem = ru->tpc_dirty;
-            for (uint32_t i = 0; i < G15_TPC_CHUNKS && rem > 0u; i++)
+            for (uint32_t i = 0; i < tpc_chunks && rem > 0u; i++)
             {
                 uint64_t n = rem < CHUNK_4M ? rem : CHUNK_4M;
-                memset(ru->tpc[i].memory.cpu, 0, (size_t)n);
+                if (ru->tpc[i].memory.cpu != NULL)
+                    memset(ru->tpc[i].memory.cpu, 0, (size_t)n);
                 rem -= n;
             }
             ru->tpc_dirty = 0u;
@@ -2541,7 +2577,7 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
                                 : ((j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES);
     if (G15_UMA_BASE_SEEDS + g15_scs_extra_pages(rt[0].scs.pages, active_cores) +
             g15_scs_extra_pages(rt[1].scs.pages, active_cores) >
-        (uint64_t)G15_R_UMA_POOL_CHUNKS * UINT64_C(1024))
+        (uint64_t)g15_r_uma_pool_chunks(j->boot) * UINT64_C(1024))
     {
         if (refusal != NULL)
         {
@@ -2569,7 +2605,8 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
     }
     compute_geometry(&cmd, VA_HEAP_META(0),
                      (j->boot != NULL && j->boot->config.is_g15c == 2u) ? 2u : 4u, &geo);
-    if (geo.tpc_bytes > G15_TPC_BYTES || geo.tilemap_bytes > G15_TILEMAP_BYTES)
+    if (geo.tpc_bytes > (uint64_t)g15_tpc_chunks(j->boot) * CHUNK_4M ||
+        geo.tilemap_bytes > G15_TILEMAP_BYTES)
     {
         if (refusal != NULL)
         {
@@ -2712,7 +2749,7 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
                       &rt.ift) != 0 ||
         g15_parse_scratch(cmd.scs_layout, &rt.scs) != 0 ||
         G15_UMA_BASE_SEEDS + g15_scs_extra_pages(rt.scs.pages, active_cores) >
-            (uint64_t)G15_CP_UMA_POOL_CHUNKS * UINT64_C(1024))
+            (uint64_t)g15_cp_uma_pool_chunks(j->boot) * UINT64_C(1024))
     {
         if (refusal != NULL)
             agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_PARSE,
@@ -2862,6 +2899,10 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     memset(gs, 0, sizeof(*gs));
     gs->self_mem = state_mem;
     gs->binding_generation = 1u;
+    gs->r_uma_pool_chunks = g15_r_uma_pool_chunks(boot);
+    gs->cp_uma_pool_chunks = g15_cp_uma_pool_chunks(boot);
+    gs->tpc_chunks = g15_tpc_chunks(boot);
+    gs->has_ct = g15_has_ct(boot);
     gs->last_render_rt[0] = g15_stage_rt_none();
     gs->last_render_rt[1] = g15_stage_rt_none();
     gs->last_compute_rt = g15_stage_rt_none();
@@ -2940,12 +2981,12 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         return st;
     init_pb_shared(gs, gs->pb_heap[0].va);
 
-    /* 3. Allocate & map shared 128 MiB compute UMA pool + depth-8 compute work slots. */
+    /* 3. Allocate & map shared compute UMA pool + depth-12 compute work slots. */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_STORAGE;
-    for (uint32_t i = 0; i < G15_CP_UMA_POOL_CHUNKS; i++)
+    for (uint32_t i = 0; i < gs->cp_uma_pool_chunks; i++)
     {
         st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_COMPUTE, VA_CPOOL(i), CHUNK_4M,
-                            (i + 1u == G15_CP_UMA_POOL_CHUNKS) ? 1u : 0u, &gs->cp_pool[i]);
+                            (i + 1u == gs->cp_uma_pool_chunks) ? 1u : 0u, &gs->cp_pool[i]);
         if (st != 0)
             return st;
     }
@@ -2957,9 +2998,9 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_SHARED, 0, &gs->cp_counter)) != 0)
         return st;
     init_uma_pool(gs->cp_state.memory.cpu, G15_CP_UMA_STATE_BYTES, gs->cp_list.memory.cpu,
-                  gs->cp_pool[0].va, G15_CP_UMA_POOL_CHUNKS);
+                  gs->cp_pool[0].va, gs->cp_uma_pool_chunks);
     encode_uma_manager(gs->cp_descriptor.mem.cpu, gs->cp_descriptor.va, 1u, gs->cp_state.va,
-                       G15_CP_UMA_STATE_BYTES, G15_CP_UMA_POOL_CHUNKS, gs->cp_list.va,
+                       G15_CP_UMA_STATE_BYTES, gs->cp_uma_pool_chunks, gs->cp_list.va,
                        gs->cp_counter.va, 1u);
 
     for (uint32_t k = 0; k < G15_CP_UNITS; k++)
@@ -2982,12 +3023,12 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         cu->scrubbed = 1u;
     }
 
-    /* 4. Allocate & map shared 64 MiB render UMA pool (slot 33) + depth-4 render pass slots. */
+    /* 4. Allocate & map shared render UMA pool (slot 33) + depth-16 render pass slots. */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_TARGET;
-    for (uint32_t i = 0; i < G15_R_UMA_POOL_CHUNKS; i++)
+    for (uint32_t i = 0; i < gs->r_uma_pool_chunks; i++)
     {
         st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RPOOL(i), CHUNK_4M,
-                            (i + 1u == G15_R_UMA_POOL_CHUNKS) ? 1u : 0u, &gs->r_pool[i]);
+                            (i + 1u == gs->r_uma_pool_chunks) ? 1u : 0u, &gs->r_pool[i]);
         if (st != 0)
             return st;
     }
@@ -2999,9 +3040,9 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->r_submitted_obj)) != 0)
         return st;
     init_uma_pool(gs->r_state.memory.cpu, G15_R_UMA_STATE_BYTES, gs->r_list.memory.cpu,
-                  gs->r_pool[0].va, G15_R_UMA_POOL_CHUNKS);
+                  gs->r_pool[0].va, gs->r_uma_pool_chunks);
     encode_uma_manager(gs->r_descriptor.mem.cpu, gs->r_descriptor.va, 33u, gs->r_state.va,
-                       G15_R_UMA_STATE_BYTES, G15_R_UMA_POOL_CHUNKS, gs->r_list.va,
+                       G15_R_UMA_STATE_BYTES, gs->r_uma_pool_chunks, gs->r_list.va,
                        gs->r_submitted_obj.va, 0u);
 
     uint64_t r_aux_fw = 0u, r_scratch_fw = 0u, r_ta_work_fw = 0u, r_fs_work_fw = 0u;
@@ -3055,10 +3096,10 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         ru->aux_fw = r_aux_fw + (uint64_t)k * PAGE_SIZE;
 
         /* Pass slot */
-        for (uint32_t i = 0; i < G15_TPC_CHUNKS; i++)
+        for (uint32_t i = 0; i < gs->tpc_chunks; i++)
         {
             st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_TPC(k, i), CHUNK_4M,
-                                (i + 1u == G15_TPC_CHUNKS) ? 1u : 0u, &ru->tpc[i]);
+                                (i + 1u == gs->tpc_chunks) ? 1u : 0u, &ru->tpc[i]);
             if (st != 0)
                 return st;
         }
@@ -3069,7 +3110,8 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
             if (st != 0)
                 return st;
         }
-        if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_CT(k), CHUNK_4M, 1u,
+        if (gs->has_ct != 0u &&
+            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_CT(k), CHUNK_4M, 1u,
                                  &ru->ct)) != 0)
             return st;
 
@@ -3082,7 +3124,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         slice_user_obj(&gs->r_scene_user_slab, (uint64_t)k * UINT64_C(0x10000), UINT64_C(0x10000),
                        &ru->scene_user);
 
-        if ((st = map_obj_fw_alias(j, ru->tpc, G15_TPC_CHUNKS, AGXW_G15_PROT_SHARED,
+        if ((st = map_obj_fw_alias(j, ru->tpc, gs->tpc_chunks, AGXW_G15_PROT_SHARED,
                                    &ru->tpc_fw)) != 0)
             return st;
         ru->scratch_fw = r_scratch_fw + (uint64_t)k * UINT64_C(0x10000);
@@ -3481,9 +3523,9 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     if (!ru->clean)
     {
         if (ru->last_ttb0 != job->vm_ttb[0])
-            scrub_render_pass(ru);
+            scrub_render_pass(ru, gs->tpc_chunks);
         else
-            scrub_render_pass_fast(ru);
+            scrub_render_pass_fast(ru, gs->tpc_chunks);
     }
     ru->last_ttb0 = job->vm_ttb[0];
     uint32_t clusters = (job->boot != NULL && job->boot->config.is_g15c == 2u) ? 2u : 4u;
@@ -4299,10 +4341,11 @@ static void g15_job_on_phase1(void *ctx)
             continue;
         struct g15_render_unit *ru = &gs->render[slot->unit];
         uint64_t rem = ru->tpc_dirty;
-        for (uint32_t c = 0u; c < G15_TPC_CHUNKS && rem > 0u; c++)
+        for (uint32_t c = 0u; c < gs->tpc_chunks && rem > 0u; c++)
         {
             uint64_t n = rem < CHUNK_4M ? rem : CHUNK_4M;
-            memset(ru->tpc[c].memory.cpu, 0, (size_t)n);
+            if (ru->tpc[c].memory.cpu != NULL)
+                memset(ru->tpc[c].memory.cpu, 0, (size_t)n);
             rem -= n;
         }
         cleaned = 1;
@@ -4551,9 +4594,9 @@ int agxw_g15_job_recover(struct agxw_g17_job *job)
     {
         uint64_t r_target = (uint64_t)gs->draw_ordinal * 2u;
         init_uma_pool(gs->r_state.memory.cpu, G15_R_UMA_STATE_BYTES, gs->r_list.memory.cpu,
-                      gs->r_pool[0].va, G15_R_UMA_POOL_CHUNKS);
+                      gs->r_pool[0].va, gs->r_uma_pool_chunks);
         encode_uma_manager(gs->r_descriptor.mem.cpu, gs->r_descriptor.va, 33u, gs->r_state.va,
-                           G15_R_UMA_STATE_BYTES, G15_R_UMA_POOL_CHUNKS, gs->r_list.va,
+                           G15_R_UMA_STATE_BYTES, gs->r_uma_pool_chunks, gs->r_list.va,
                            gs->r_submitted_obj.va, 0u);
         put64(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF, r_target);
         put64_v(gs->r_submitted_obj.mem.cpu, 0u, r_target);
@@ -4566,9 +4609,9 @@ int agxw_g15_job_recover(struct agxw_g17_job *job)
     {
         uint64_t cp_target = (uint64_t)gs->compute_ordinal;
         init_uma_pool(gs->cp_state.memory.cpu, G15_CP_UMA_STATE_BYTES, gs->cp_list.memory.cpu,
-                      gs->cp_pool[0].va, G15_CP_UMA_POOL_CHUNKS);
+                      gs->cp_pool[0].va, gs->cp_uma_pool_chunks);
         encode_uma_manager(gs->cp_descriptor.mem.cpu, gs->cp_descriptor.va, 1u, gs->cp_state.va,
-                           G15_CP_UMA_STATE_BYTES, G15_CP_UMA_POOL_CHUNKS, gs->cp_list.va,
+                           G15_CP_UMA_STATE_BYTES, gs->cp_uma_pool_chunks, gs->cp_list.va,
                            gs->cp_counter.va, 1u);
         put64(gs->cp_descriptor.mem.cpu, UMA_COMPLETED_OFF, cp_target);
         put64_v(gs->cp_counter.mem.cpu, 0u, cp_target);
@@ -4578,7 +4621,7 @@ int agxw_g15_job_recover(struct agxw_g17_job *job)
     for (uint32_t k = 0u; k < G15_UNITS; k++)
     {
         gs->render[k].clean = 0u;
-        scrub_render_pass(&gs->render[k]);
+        scrub_render_pass(&gs->render[k], gs->tpc_chunks);
     }
     for (uint32_t k = 0u; k < G15_CP_UNITS; k++)
     {
@@ -4976,7 +5019,7 @@ int agxw_g15_job_scrub(struct agxw_g17_job *job)
         uint64_t tpc_bytes = gs->render[k].tpc_dirty;
         uint64_t tm_bytes = gs->render[k].tilemap_dirty;
         uint64_t ct_bytes = gs->render[k].ct_dirty;
-        scrub_render_pass(&gs->render[k]);
+        scrub_render_pass(&gs->render[k], gs->tpc_chunks);
         scrubbed_bytes += tpc_bytes + tm_bytes + ct_bytes + 0x4000u + 0x4000u + 0x20000u +
                           0x4000u + 0x10000u + SCENE_SIZE + 3u * 0x4000u;
     }

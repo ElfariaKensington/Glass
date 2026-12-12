@@ -1564,6 +1564,7 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
             L"AgxwFaultAddrLo", L"AgxwFaultAddrHi",
             L"AgxwFaultGen",    L"AgxwFaultGeom",
             L"AgxwFaultSlotMeta",
+            L"AgxwJobResult",
         };
         ULONG zero = 0u;
         for (ULONG ci = 0u; ci < RTL_NUMBER_OF(kClearFaultScalars); ci++)
