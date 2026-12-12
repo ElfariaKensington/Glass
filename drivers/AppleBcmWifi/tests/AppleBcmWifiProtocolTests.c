@@ -25,7 +25,7 @@ ReadLe32(const uint8_t *bytes)
  * restated here rather than included. If the two ever diverge the connect
  * builder's own MaxOps check is what refuses, and these tests would show it
  * as a zero return rather than a buffer overrun. */
-#define TEST_CONNECT_MAX_OPS 8u
+#define TEST_CONNECT_MAX_OPS APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS
 
 static uint16_t
 ReadLe16(const uint8_t *bytes)
@@ -37,14 +37,14 @@ static void
 TestOpenSequence(void)
 {
     static const uint8_t ssid[] = "TestNet";
-    struct apple_bcm_wifi_iovar_op ops[8];
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS];
     size_t n = AppleBcmWifiBuildConnectSequence(
         ssid, sizeof(ssid) - 1, NULL, 0, APPLE_BCM_WIFI_SECURITY_OPEN, NULL,
-        0, ops, 8);
+        0, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
 
-    CHECK(n == 6,
-          "open-network sequence is wpaie-clear,infra,auth,wsec,wpa_auth,"
-          "join (6 ops)");
+    CHECK(n == 7,
+          "open-network sequence is wpaie-clear,infra,auth,wsec,mfp=0,wpa_auth,"
+          "join (7 ops)");
     CHECK(ops[0].command == APPLE_BCM_WIFI_C_SET_VAR &&
               strcmp((const char *)ops[0].payload, "wpaie") == 0 &&
               ops[0].payload_length == 6,
@@ -62,13 +62,18 @@ TestOpenSequence(void)
               ReadLe32(ops[3].payload) == 0,
           "op3 SET_WSEC=0 for an open network");
     CHECK(ops[4].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[4].payload, "wpa_auth") == 0 &&
-              ReadLe32(ops[4].payload + strlen("wpa_auth") + 1) ==
-                  APPLE_BCM_WIFI_WPA_AUTH_DISABLED,
-          "op4 wpa_auth iovar disabled for an open network");
+              strcmp((const char *)ops[4].payload, "mfp") == 0 &&
+              ReadLe32(ops[4].payload + strlen("mfp") + 1) ==
+                  APPLE_BCM_WIFI_MFP_NONE,
+          "op4 mfp iovar explicitly cleared to 0 for an open network");
     CHECK(ops[5].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[5].payload, "join") == 0,
-          "op5 is the join iovar");
+              strcmp((const char *)ops[5].payload, "wpa_auth") == 0 &&
+              ReadLe32(ops[5].payload + strlen("wpa_auth") + 1) ==
+                  APPLE_BCM_WIFI_WPA_AUTH_DISABLED,
+          "op5 wpa_auth iovar disabled for an open network");
+    CHECK(ops[6].command == APPLE_BCM_WIFI_C_SET_VAR &&
+              strcmp((const char *)ops[6].payload, "join") == 0,
+          "op6 is the join iovar");
 }
 
 static void
@@ -77,98 +82,74 @@ TestWpa2PskSequence(void)
     static const uint8_t ssid[] = "HomeNetwork";
     static const uint8_t psk[] = "correcthorsebatterystaple";
     static const uint8_t bssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
-    struct apple_bcm_wifi_iovar_op ops[8];
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS];
     size_t n = AppleBcmWifiBuildConnectSequence(
         ssid, sizeof(ssid) - 1, bssid, 1, APPLE_BCM_WIFI_SECURITY_WPA2_PSK,
-        psk, sizeof(psk) - 1, ops, 8);
+        psk, sizeof(psk) - 1, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
 
-    CHECK(n == 8,
-          "wpa2-psk sequence is wpaie-clear,infra,auth,wsec,wpa_auth,"
-          "sup_wpa,pmk,join (8 ops)");
+    CHECK(n == 9,
+          "wpa2-psk sequence is wpaie-clear,infra,auth,wsec,mfp=0,wpa_auth,"
+          "sup_wpa,pmk,join (9 ops)");
     CHECK(ops[3].command == APPLE_BCM_WIFI_C_SET_WSEC &&
               ReadLe32(ops[3].payload) == APPLE_BCM_WIFI_WSEC_AES_ENABLED,
           "op3 SET_WSEC enables AES for WPA2-PSK");
     CHECK(ops[4].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              ReadLe32(ops[4].payload + strlen("wpa_auth") + 1) ==
-                  APPLE_BCM_WIFI_WPA2_AUTH_PSK,
-          "op4 wpa_auth iovar set to WPA2_AUTH_PSK");
+              strcmp((const char *)ops[4].payload, "mfp") == 0 &&
+              ReadLe32(ops[4].payload + strlen("mfp") + 1) ==
+                  APPLE_BCM_WIFI_MFP_NONE,
+          "op4 mfp iovar explicitly cleared to 0 when no RSNE");
     CHECK(ops[5].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[5].payload, "sup_wpa") == 0,
-          "op5 is the sup_wpa iovar (firmware supplicant offload)");
-    /*
-     * THE 262-BYTE PMK STRUCT (corrected 0.73.0.0, audit W4-2).
-     * brcmf_wsec_pmk_le is __le16 key_len + __le16 flags + u8 key[256] +
-     * __le16 opt_len (fwil_types.h:795-801) and brcmf_set_wsec always sends
-     * sizeof(pmk) == 262 (cfg80211.c:1376-1377). 132 was the pre-Asahi
-     * mainline struct; firmware reading 262 bytes off a 132-byte payload
-     * took flags and half the key from whatever followed.
-     */
-    CHECK(ops[6].command == APPLE_BCM_WIFI_C_SET_WSEC_PMK &&
-              ops[6].payload_length == APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE,
-          "op6 is the direct SET_WSEC_PMK command with the 262-byte "
+              ReadLe32(ops[5].payload + strlen("wpa_auth") + 1) ==
+                  APPLE_BCM_WIFI_WPA2_AUTH_PSK,
+          "op5 wpa_auth iovar set to WPA2_AUTH_PSK");
+    CHECK(ops[6].command == APPLE_BCM_WIFI_C_SET_VAR &&
+              strcmp((const char *)ops[6].payload, "sup_wpa") == 0,
+          "op6 is the sup_wpa iovar (firmware supplicant offload)");
+    CHECK(ops[7].command == APPLE_BCM_WIFI_C_SET_WSEC_PMK &&
+              ops[7].payload_length == APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE,
+          "op7 is the direct SET_WSEC_PMK command with the 262-byte "
           "brcmf_wsec_pmk_le layout, not the old 132");
     {
-        uint16_t keyLen = ReadLe16(ops[6].payload + 0);
-        uint16_t flags = ReadLe16(ops[6].payload + 2);
-        uint16_t optLen = ReadLe16(ops[6].payload + 260);
+        uint16_t keyLen = ReadLe16(ops[7].payload + 0);
+        uint16_t flags = ReadLe16(ops[7].payload + 2);
+        uint16_t optLen = ReadLe16(ops[7].payload + 260);
 
         CHECK(keyLen == sizeof(psk) - 1, "PMK key_len matches the PSK length");
         CHECK(flags == 0,
               "PMK flags are 0 -- raw key material, not a passphrase "
               "(brcmf_set_pmk, cfg80211.c:1387-1390)");
-        CHECK(memcmp(ops[6].payload + 4, psk, sizeof(psk) - 1) == 0,
+        CHECK(memcmp(ops[7].payload + 4, psk, sizeof(psk) - 1) == 0,
               "PMK key bytes match the supplied PSK at +4");
         CHECK(optLen == 0, "opt_len at +260 is zero -- no optional TLVs");
     }
-    CHECK(ops[7].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[7].payload, "join") == 0,
-          "op7 is the join iovar");
+    CHECK(ops[8].command == APPLE_BCM_WIFI_C_SET_VAR &&
+              strcmp((const char *)ops[8].payload, "join") == 0,
+          "op8 is the join iovar");
     {
         size_t joinNameLen = strlen("join") + 1;
-        const uint8_t *body = ops[7].payload + joinNameLen;
+        const uint8_t *body = ops[8].payload + joinNameLen;
         uint32_t ssidLen = ReadLe32(body);
         CHECK(ssidLen == sizeof(ssid) - 1, "join SSID length encoded");
         CHECK(memcmp(body + 4, ssid, sizeof(ssid) - 1) == 0,
               "join SSID bytes encoded");
-        /* CORRECTED 0.32.0.0. This assertion used to read
-         *     body + 4 + 32 + 1 + 16   == 53
-         * which is the offset the OLD, DEFECTIVE builder wrote the BSSID to:
-         * it omitted brcmf_join_scan_params_le's 3-byte PAD. The test agreed
-         * with the code and both were wrong together, which is precisely how
-         * a positional-layout bug survives a test suite. The correct offset
-         * is 36 (ssid_le) + 20 (scan_le) == 56, and TestExtendedJoinLayout()
-         * now pins every field rather than just this one. */
         CHECK(memcmp(body + 56, bssid, 6) == 0,
               "join BSSID bytes encoded at the assoc_params offset (56)");
     }
 }
 
-/*
- * ==========================================================================
- * SAE, THE WCC (APPLE) WAY (corrected 0.73.0.0, audit W4-2).
- * ==========================================================================
- *
- * The pre-0.73 sequence sent the "sae_password" iovar with auth=0 and no
- * sup_wpa. "sae_password" is the CYW vendor delivery (cyw/core.c); Apple
- * firmware is WCC, whose delivery is BRCMF_C_SET_WSEC_PMK with
- * flags=BRCMF_WSEC_PASSPHRASE (wcc/core.c:16-21) -- plus auth=3
- * (cfg80211.c:1641-1644) and sup_wpa=1 (cfg80211.c:2284-2289), without
- * which the firmware supplicant that is supposed to run the SAE exchange
- * is never armed.
- */
 static void
 TestWpa3SaeSequenceWcc(void)
 {
     static const uint8_t ssid[] = "SecureNet";
     static const uint8_t psk[] = "a-strong-sae-password";
-    struct apple_bcm_wifi_iovar_op ops[8];
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS];
     size_t n = AppleBcmWifiBuildConnectSequence(
         ssid, sizeof(ssid) - 1, NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA3_SAE,
-        psk, sizeof(psk) - 1, ops, 8);
+        psk, sizeof(psk) - 1, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
 
-    CHECK(n == 8,
-          "wpa3-sae/wcc sequence is infra,auth,wsec,wpa_auth,sup_wpa,"
-          "wpaie-clear,pmk,join (8 ops)");
+    CHECK(n == 9,
+          "wpa3-sae/wcc sequence is infra,auth,wsec,mfp=0,wpa_auth,sup_wpa,"
+          "wpaie-clear,pmk,join (9 ops)");
     CHECK(ops[0].command == APPLE_BCM_WIFI_C_SET_INFRA,
           "op0 SET_INFRA (no early wpaie op for IE-less SAE -- the SAE "
           "branch's own clear already says it)");
@@ -181,31 +162,36 @@ TestWpa3SaeSequenceWcc(void)
               ReadLe32(ops[2].payload) == APPLE_BCM_WIFI_WSEC_AES_ENABLED,
           "op2 SET_WSEC=AES");
     CHECK(ops[3].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              ReadLe32(ops[3].payload + strlen("wpa_auth") + 1) ==
-                  APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK,
-          "op3 wpa_auth iovar set to WPA3_AUTH_SAE_PSK");
+              strcmp((const char *)ops[3].payload, "mfp") == 0 &&
+              ReadLe32(ops[3].payload + strlen("mfp") + 1) ==
+                  APPLE_BCM_WIFI_MFP_NONE,
+          "op3 mfp iovar explicitly cleared to 0 when no RSNE");
     CHECK(ops[4].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[4].payload, "sup_wpa") == 0 &&
-              ReadLe32(ops[4].payload + 8) == 1u,
-          "op4 sup_wpa=1 -- the FIRMWARE supplicant runs the SAE exchange");
+              ReadLe32(ops[4].payload + strlen("wpa_auth") + 1) ==
+                  APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK,
+          "op4 wpa_auth iovar set to WPA3_AUTH_SAE_PSK");
     CHECK(ops[5].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[5].payload, "wpaie") == 0 &&
-              ops[5].payload_length == 6,
-          "op5 clears wpaie before the password (cfg80211.c:2302: 'clean up "
+              strcmp((const char *)ops[5].payload, "sup_wpa") == 0 &&
+              ReadLe32(ops[5].payload + 8) == 1u,
+          "op5 sup_wpa=1 -- the FIRMWARE supplicant runs the SAE exchange");
+    CHECK(ops[6].command == APPLE_BCM_WIFI_C_SET_VAR &&
+              strcmp((const char *)ops[6].payload, "wpaie") == 0 &&
+              ops[6].payload_length == 6,
+          "op6 clears wpaie before the password (cfg80211.c:2302: 'clean up "
           "user-space RSNE')");
-    CHECK(ops[6].command == APPLE_BCM_WIFI_C_SET_WSEC_PMK &&
-              ops[6].payload_length == APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE,
-          "op6 delivers the password as SET_WSEC_PMK -- the wcc vendor "
+    CHECK(ops[7].command == APPLE_BCM_WIFI_C_SET_WSEC_PMK &&
+              ops[7].payload_length == APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE,
+          "op7 delivers the password as SET_WSEC_PMK -- the wcc vendor "
           "path, NOT the sae_password iovar");
-    CHECK(ReadLe16(ops[6].payload + 0) == sizeof(psk) - 1,
+    CHECK(ReadLe16(ops[7].payload + 0) == sizeof(psk) - 1,
           "SAE key_len is the password length in octets");
-    CHECK(ReadLe16(ops[6].payload + 2) == APPLE_BCM_WIFI_WSEC_PASSPHRASE,
+    CHECK(ReadLe16(ops[7].payload + 2) == APPLE_BCM_WIFI_WSEC_PASSPHRASE,
           "SAE flags = BRCMF_WSEC_PASSPHRASE (wcc/core.c:19-20)");
-    CHECK(memcmp(ops[6].payload + 4, psk, sizeof(psk) - 1) == 0,
+    CHECK(memcmp(ops[7].payload + 4, psk, sizeof(psk) - 1) == 0,
           "SAE password bytes at +4");
-    CHECK(ops[7].command == APPLE_BCM_WIFI_C_SET_VAR &&
-              strcmp((const char *)ops[7].payload, "join") == 0,
-          "op7 is the join iovar");
+    CHECK(ops[8].command == APPLE_BCM_WIFI_C_SET_VAR &&
+              strcmp((const char *)ops[8].payload, "join") == 0,
+          "op8 is the join iovar");
 }
 
 /* The cyw delivery survives BEHIND THE VENDOR SELECTOR only: same sequence,
@@ -228,7 +214,7 @@ TestWpa3SaeSequenceCyw(void)
         ssid, sizeof(ssid) - 1, NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA3_SAE,
         psk, sizeof(psk) - 1, &options, ops,
         APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
-    CHECK(n == 8, "the cyw SAE sequence builds with the same op count");
+    CHECK(n == 9, "the cyw SAE sequence builds with the same op count");
 
     for (i = 0; i < n; i++) {
         CHECK(ops[i].command != APPLE_BCM_WIFI_C_SET_WSEC_PMK,
@@ -254,26 +240,26 @@ TestRejectsOverlongInputs(void)
 {
     uint8_t bigSsid[64];
     uint8_t bigPsk[300];
-    struct apple_bcm_wifi_iovar_op ops[8];
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS];
 
     memset(bigSsid, 'a', sizeof(bigSsid));
     memset(bigPsk, 'b', sizeof(bigPsk));
 
     CHECK(AppleBcmWifiBuildConnectSequence(bigSsid, sizeof(bigSsid), NULL, 0,
                                            APPLE_BCM_WIFI_SECURITY_OPEN, NULL,
-                                           0, ops, 8) == 0,
+                                           0, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS) == 0,
           "an over-length SSID is rejected");
     CHECK(AppleBcmWifiBuildConnectSequence(
               bigSsid, 4, NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA2_PSK, bigPsk,
-              128, ops, 8) == 0,
+              128, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS) == 0,
           "a PSK past the 64-byte PSK bound is rejected");
     CHECK(AppleBcmWifiBuildConnectSequence(
               bigSsid, 4, NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA3_SAE, bigPsk,
-              257, ops, 8) == 0,
+              257, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS) == 0,
           "an SAE password past the 256-byte struct bound is rejected");
     CHECK(AppleBcmWifiBuildConnectSequence(
               bigSsid, 4, NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA3_SAE, bigPsk,
-              256, ops, 8) != 0,
+              256, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS) != 0,
           "a 256-byte SAE password fills the struct exactly and is accepted");
     CHECK(AppleBcmWifiBuildConnectSequence(bigSsid, 4, NULL, 0,
                                            APPLE_BCM_WIFI_SECURITY_OPEN, NULL,
@@ -999,6 +985,7 @@ TestConnectSequenceRsnIeAndMfp(void)
             221, 8, 0x00, 0x50, 0xf2, 0x01, 0x01, 0x00, 0x00, 0x00,
         };
         int sawMfp = 0;
+        uint32_t mfpVal = 99u;
 
         options.ie = wpaIe;
         options.ie_length = sizeof(wpaIe);
@@ -1009,9 +996,13 @@ TestConnectSequenceRsnIeAndMfp(void)
         CHECK(count != 0, "a WPA1-vendor-IE sequence builds");
         for (i = 0; i < count; i++)
             if (ops[i].command == APPLE_BCM_WIFI_C_SET_VAR &&
-                strcmp((const char *)ops[i].payload, "mfp") == 0)
+                strcmp((const char *)ops[i].payload, "mfp") == 0) {
                 sawMfp = 1;
-        CHECK(sawMfp == 0, "a non-RSN IE yields no mfp op");
+                mfpVal = ReadLe32(ops[i].payload + strlen("mfp") + 1);
+            }
+        CHECK(sawMfp == 1 && mfpVal == APPLE_BCM_WIFI_MFP_NONE,
+              "a non-RSN IE explicitly clears mfp=0 so firmware cannot stay "
+              "stuck at a prior association's MFP setting");
     }
 }
 
@@ -1519,60 +1510,109 @@ TestEventMaskExtOp(void)
 }
 
 static void
-TestCountryIovarCodec(void)
+TestMixedModeTkipGroupRsneAndKeyOp(void)
 {
-    struct apple_bcm_wifi_iovar_op op;
-    struct apple_bcm_wifi_country parsed;
-    static const uint8_t expectedDe[20] = {
-        'c', 'o', 'u', 'n', 't', 'r', 'y', 0,
-        'D', 'E', 0,   0,
-        0,   0,   0,   0,
-        'D', 'E', 0,   0,
+    /* Mixed WPA/WPA2 2.4 GHz RSNE: group cipher TKIP (00-0F-AC:02),
+     * pairwise cipher CCMP (00-0F-AC:04), AKM PSK (00-0F-AC:02). */
+    static const uint8_t mixed_rsne[] = {
+        0x30, 0x14, 0x01, 0x00,
+        0x00, 0x0f, 0xac, 0x02,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+        0x00, 0x00
     };
-    static const uint8_t expectedJpNeg1[20] = {
-        'c', 'o', 'u', 'n', 't', 'r', 'y', 0,
-        'J', 'P', 0,   0,
-        0xff, 0xff, 0xff, 0xff,
-        'J', 'P', 0,   0,
-    };
+    static const uint8_t ssid[] = "MixedModeTest";
+    static const uint8_t bssid[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t tkip_gtk[32];
+    uint8_t generated_ie[APPLE_BCM_WIFI_PSK_IE_MAX_BYTES];
+    struct apple_bcm_wifi_psk_suites psk;
+    size_t ie_length;
+    static const uint8_t rsc[6] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    struct apple_bcm_wifi_connect_options opts;
+    struct apple_bcm_wifi_iovar_op ops[TEST_CONNECT_MAX_OPS];
+    struct apple_bcm_wifi_iovar_op key_op;
+    size_t count;
+    size_t i;
+    int saw_mixed_wsec = 0;
 
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "DE", 0) == 1,
-          "DE rev=0 builds cleanly");
-    CHECK(op.command == APPLE_BCM_WIFI_C_SET_VAR,
-          "country op uses C_SET_VAR");
-    CHECK(op.payload_length == sizeof(expectedDe),
-          "country SET payload is 8B name + 12B brcmf_fil_country_le");
-    CHECK(memcmp(op.payload, expectedDe, sizeof(expectedDe)) == 0,
-          "DE rev=0 wire layout matches brcmf_fil_country_le");
+    CHECK(!AppleBcmWifiParsePskIe(mixed_rsne, sizeof(mixed_rsne) - 1u,
+                                  &psk),
+          "a truncated RSNE does not drive PSK suite selection");
+    CHECK(AppleBcmWifiParsePskIe(mixed_rsne, sizeof(mixed_rsne), &psk) &&
+              !psk.wpa1 && psk.group == APPLE_BCM_WIFI_WSEC_TKIP_ENABLED &&
+              psk.pairwise == APPLE_BCM_WIFI_WSEC_AES_ENABLED,
+          "mixed-mode RSNE selects AES pairwise and TKIP group");
+    ie_length = AppleBcmWifiBuildPskIe(&psk, APPLE_BCM_WIFI_MFP_NONE,
+                                      generated_ie, sizeof(generated_ie));
+    CHECK(ie_length == sizeof(mixed_rsne) &&
+              memcmp(generated_ie, mixed_rsne, ie_length) == 0,
+          "fallback RSNE describes the same mixed-mode association");
+    ie_length = AppleBcmWifiBuildPskIe(&psk, APPLE_BCM_WIFI_MFP_CAPABLE,
+                                      generated_ie, sizeof(generated_ie));
+    CHECK(ie_length == 28u &&
+              AppleBcmWifiDeriveMfpFromIe(generated_ie, ie_length) ==
+                  APPLE_BCM_WIFI_MFP_CAPABLE &&
+              ReadLe16(generated_ie + 22u) == 0u,
+          "MFP fallback RSNE includes an empty PMKID list before BIP");
 
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "JP", -1) == 1,
-          "JP rev=-1 builds cleanly");
-    CHECK(memcmp(op.payload, expectedJpNeg1, sizeof(expectedJpNeg1)) == 0,
-          "JP rev=-1 encodes little-endian 0xffffffff");
+    memset(&opts, 0, sizeof(opts));
+    opts.join_version = 1u;
+    opts.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
+    opts.ie = generated_ie;
+    opts.ie_length = AppleBcmWifiBuildPskIe(&psk, APPLE_BCM_WIFI_MFP_NONE,
+                                           generated_ie, sizeof(generated_ie));
 
-    /* Invalid / placeholder / lowercase / NULL must all be refused. */
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "00", 0) == 0, "00 refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "XX", 0) == 0, "XX refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "XZ", 0) == 0, "XZ refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "ZZ", 0) == 0, "ZZ refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, "de", 0) == 0, "lowercase refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(NULL, "US", 0) == 0, "NULL op refused");
-    CHECK(AppleBcmWifiBuildCountrySetOp(&op, NULL, 0) == 0, "NULL alpha2 refused");
+    count = AppleBcmWifiBuildConnectSequenceEx(
+        ssid, sizeof(ssid) - 1u, bssid, 1,
+        APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &opts, ops,
+        TEST_CONNECT_MAX_OPS);
+    CHECK(count != 0u, "mixed-mode TKIP+CCMP RSNE connect sequence builds");
+    for (i = 0; i < count; i++) {
+        if (ops[i].command == APPLE_BCM_WIFI_C_SET_WSEC) {
+            CHECK(ReadLe32(&ops[i].payload[0]) ==
+                      (APPLE_BCM_WIFI_WSEC_TKIP_ENABLED |
+                       APPLE_BCM_WIFI_WSEC_AES_ENABLED),
+                  "mixed-mode RSNE enables both TKIP and AES in wsec");
+            saw_mixed_wsec = 1;
+        }
+    }
+    CHECK(saw_mixed_wsec == 1, "mixed-mode connect emits SET_WSEC");
 
-    /* Reply parsing: valid 12B reply and truncated < 12B refusal. */
-    CHECK(AppleBcmWifiParseCountryReply(expectedJpNeg1 + 8, 12u, &parsed) == 1,
-          "12B country reply parses");
-    CHECK(parsed.country_abbrev[0] == 'J' && parsed.country_abbrev[1] == 'P' &&
-              parsed.country_abbrev[2] == '\0' && parsed.country_abbrev[3] == '\0',
-          "parsed country_abbrev matches JP");
-    CHECK(parsed.ccode[0] == 'J' && parsed.ccode[1] == 'P' &&
-              parsed.ccode[2] == '\0' && parsed.ccode[3] == '\0',
-          "parsed ccode matches JP");
-    CHECK(parsed.rev == -1, "parsed negative rev=-1");
-    CHECK(AppleBcmWifiParseCountryReply(expectedJpNeg1 + 8, 11u, &parsed) == 0,
-          "truncated 11B country reply refused");
-    CHECK(AppleBcmWifiParseCountryReply(NULL, 12u, &parsed) == 0,
-          "NULL reply buffer refused");
+    psk.wpa1 = 1u;
+    psk.pairwise = APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
+    opts.ie_length = AppleBcmWifiBuildPskIe(&psk, APPLE_BCM_WIFI_MFP_NONE,
+                                           generated_ie, sizeof(generated_ie));
+    CHECK(opts.ie_length == 24u && generated_ie[0] == 221u &&
+              AppleBcmWifiParsePskIe(generated_ie, opts.ie_length, &psk) &&
+              psk.wpa1 && psk.pairwise == APPLE_BCM_WIFI_WSEC_TKIP_ENABLED,
+          "WPA1 fallback uses a WPA vendor IE with the negotiated TKIP suite");
+    count = AppleBcmWifiBuildConnectSequenceEx(
+        ssid, sizeof(ssid) - 1u, bssid, 1,
+        APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &opts, ops,
+        TEST_CONNECT_MAX_OPS);
+    for (i = 0; i < count; ++i)
+        if (ops[i].command == APPLE_BCM_WIFI_C_SET_VAR &&
+            strcmp((const char *)ops[i].payload, "wpa_auth") == 0)
+            break;
+    CHECK(i < count &&
+              ReadLe32(ops[i].payload + sizeof("wpa_auth")) ==
+                  APPLE_BCM_WIFI_WPA_AUTH_PSK,
+          "WPA1 association configures firmware for WPA-PSK");
+
+
+    for (i = 0; i < sizeof(tkip_gtk); i++)
+        tkip_gtk[i] = (uint8_t)(0x10u + i);
+    CHECK(AppleBcmWifiBuildAddCipherKeyOp(
+              1u, tkip_gtk, sizeof(tkip_gtk), APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP,
+              APPLE_BCM_WIFI_KEY_GROUP, NULL, rsc, sizeof(rsc), &key_op) == 1,
+          "32-byte TKIP GTK builds wsec_key op");
+    CHECK(ReadLe32(key_op.payload + 9u + 4u) == 32u,
+          "TKIP GTK length is 32 bytes");
+    CHECK(ReadLe32(key_op.payload + 9u + 112u) ==
+              APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP,
+          "TKIP GTK algo is CRYPTO_ALGO_TKIP");
+    CHECK(memcmp(key_op.payload + 9u + 8u, tkip_gtk, 32u) == 0,
+          "TKIP GTK preserves 16B temporal key + 8B STA RX MIC + 8B STA TX MIC");
 }
 
 
@@ -1602,7 +1642,42 @@ main(void)
     TestChanspecListParse();
     TestEventMaskOp();
     TestEventMaskExtOp();
-    TestCountryIovarCodec();
+    TestMixedModeTkipGroupRsneAndKeyOp();
+    {
+        static const uint8_t peer[6] = { 0x84, 0xd8, 0x1b, 0x05, 0x09, 0x08 };
+        static const uint8_t zeroPeer[6] = { 0, 0, 0, 0, 0, 0 };
+        static const uint8_t mcastPeer[6] = { 0x01, 0x00, 0x5e, 0, 0, 1 };
+        struct apple_bcm_wifi_iovar_op delOp;
+        const uint8_t *k;
+
+        CHECK(AppleBcmWifiBuildDeleteCipherKeyOp(
+                  0u, APPLE_BCM_WIFI_KEY_PAIRWISE, peer, &delOp) == 1,
+              "pairwise delete key op builds");
+        k = delOp.payload + strlen("wsec_key") + 1;
+        CHECK(delOp.command == APPLE_BCM_WIFI_C_SET_VAR &&
+                  strcmp((const char *)delOp.payload, "wsec_key") == 0 &&
+                  ReadLe32(k + 0) == 0u && ReadLe32(k + 4) == 0u &&
+                  ReadLe32(k + 112) == APPLE_BCM_WIFI_CRYPTO_ALGO_OFF &&
+                  ReadLe32(k + 116) == 0u && memcmp(k + 156, peer, 6u) == 0,
+              "pairwise delete key encodes len=0, algo=OFF, flags=0, peer MAC");
+        CHECK(AppleBcmWifiBuildDeleteCipherKeyOp(
+                  2u, APPLE_BCM_WIFI_KEY_GROUP, NULL, &delOp) == 1,
+              "group delete key op builds");
+        k = delOp.payload + strlen("wsec_key") + 1;
+        CHECK(ReadLe32(k + 0) == 2u && ReadLe32(k + 4) == 0u &&
+                  ReadLe32(k + 112) == APPLE_BCM_WIFI_CRYPTO_ALGO_OFF &&
+                  ReadLe32(k + 116) == APPLE_BCM_WIFI_PRIMARY_KEY,
+              "group delete key encodes index=2, len=0, algo=OFF, PRIMARY_KEY");
+        CHECK(AppleBcmWifiBuildDeleteCipherKeyOp(
+                  0u, APPLE_BCM_WIFI_KEY_PAIRWISE, zeroPeer, &delOp) == 0,
+              "pairwise delete rejects all-zero peer MAC");
+        CHECK(AppleBcmWifiBuildDeleteCipherKeyOp(
+                  0u, APPLE_BCM_WIFI_KEY_PAIRWISE, mcastPeer, &delOp) == 0,
+              "pairwise delete rejects multicast peer MAC");
+        CHECK(AppleBcmWifiBuildDeleteCipherKeyOp(
+                  6u, APPLE_BCM_WIFI_KEY_GROUP, NULL, &delOp) == 0,
+              "delete rejects out-of-range key index");
+    }
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

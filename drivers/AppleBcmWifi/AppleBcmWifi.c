@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifi.h"
-#include "../AppleWifiCommon/WifiCountryWin.h"
 
 #include <string.h>
 
@@ -100,6 +99,23 @@ AppleBcmWifiIsSyntheticTransport(WDFDEVICE Device)
     return NT_SUCCESS(status) && value == 1;
 }
 
+static BOOLEAN
+AppleBcmWifiIsDartBypass(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"DartBypass");
+    WDFKEY key;
+    ULONG value = 0;
+    NTSTATUS status;
+
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    status = WdfRegistryQueryULong(key, &valueName, &value);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(status) && value != 0;
+}
+
 /*
  * Read the exact-machine Wi-Fi address captured from Apple's ADT. Apple board
  * NVRAM does not contain macaddr=, so cur_etheraddr is merely a fresh random
@@ -133,66 +149,6 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
         return FALSE;
     }
     return TRUE;
-}
-
-static BOOLEAN
-AppleBcmWifiResolveInitialCountry(WDFDEVICE Device, char Alpha2Out[2],
-                                  enum apple_wifi_country_source *SourceOut,
-                                  BOOLEAN *PinnedOut)
-{
-    DECLARE_CONST_UNICODE_STRING(countryName, APPLE_BCM_WIFI_REG_COUNTRY);
-    WDFKEY key = NULL;
-    BOOLEAN present = FALSE;
-
-    if (SourceOut != NULL)
-        *SourceOut = APPLE_WIFI_COUNTRY_SRC_NONE;
-    if (PinnedOut != NULL)
-        *PinnedOut = FALSE;
-
-    /* 1. Explicit per-device WifiCountry override (REG_SZ or REG_BINARY). */
-    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
-                                            KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
-                                            &key))) {
-        BOOLEAN ok = AppleWifiWinQueryCountryValue(key, &countryName, Alpha2Out,
-                                                   &present);
-        WdfRegistryClose(key);
-        if (ok) {
-            if (SourceOut != NULL)
-                *SourceOut = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
-            if (PinnedOut != NULL)
-                *PinnedOut = TRUE;
-            return TRUE;
-        }
-        if (present) {
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                     "device WifiCountry registry value is invalid; ignoring "
-                     "and falling back to Windows region / 802.11d\n");
-        }
-    }
-
-    /* 2. Explicit service Parameters WifiCountry override (alongside
-     *    ProvisionedMacAddress). */
-    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
-            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        BOOLEAN ok = AppleWifiWinQueryCountryValue(key, &countryName, Alpha2Out,
-                                                   &present);
-        WdfRegistryClose(key);
-        if (ok) {
-            if (SourceOut != NULL)
-                *SourceOut = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
-            if (PinnedOut != NULL)
-                *PinnedOut = TRUE;
-            return TRUE;
-        }
-        if (present) {
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                     "service WifiCountry registry value is invalid; ignoring "
-                     "and falling back to Windows region / 802.11d\n");
-        }
-    }
-
-    /* 3. Windows system Geo (Name / Nation) or LocaleName region subtag. */
-    return AppleWifiWinReadSystemCountry(Alpha2Out, SourceOut);
 }
 
 /* ==========================================================================
@@ -473,10 +429,6 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         (uint64_t)Context->Bar2Physical.QuadPart;
     Context->StartTelemetry.bar0_length = Context->Bar0Length;
     Context->StartTelemetry.bar2_length = Context->Bar2Length;
-    /* v76: BAR accesses the gate refused after D0Exit. Interlocked on the
-     * context because the refusal can happen at DISPATCH_LEVEL. */
-    Context->StartTelemetry.hw_gate_refusals =
-        (uint32_t)ReadAcquire(&Context->HwBarGateRefusals);
     Context->StartTelemetry.chip_id = Context->ChipCommonId;
     Context->StartTelemetry.window_readback_mismatches =
         (uint32_t)Context->Hardware.WindowReadbackMismatches;
@@ -586,28 +538,6 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "(0x%08lx)\n",
                 status);
     }
-    {
-        DECLARE_CONST_UNICODE_STRING(countryVal, L"ActiveCountry");
-        DECLARE_CONST_UNICODE_STRING(sourceVal, L"ActiveCountrySource");
-        DECLARE_CONST_UNICODE_STRING(revVal, L"ActiveCountryRev");
-        WCHAR countryStr[3];
-
-        if (Context->ActiveCountryValid) {
-            countryStr[0] = (WCHAR)(UCHAR)Context->ActiveCountry[0];
-            countryStr[1] = (WCHAR)(UCHAR)Context->ActiveCountry[1];
-            countryStr[2] = L'\0';
-        } else {
-            countryStr[0] = L'X';
-            countryStr[1] = L'Z';
-            countryStr[2] = L'\0';
-        }
-        (VOID)WdfRegistryAssignValue(key, &countryVal, REG_SZ,
-                                     sizeof(countryStr), countryStr);
-        (VOID)WdfRegistryAssignULong(key, &sourceVal,
-                                     (ULONG)Context->ActiveCountrySource);
-        (VOID)WdfRegistryAssignULong(key, &revVal,
-                                     (ULONG)Context->ActiveCountryRev);
-    }
 
     /*
      * ==================================================================
@@ -698,42 +628,6 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         if (rawHandle != NULL)
             (VOID)ZwFlushKey(rawHandle);
     }
-    WdfRegistryClose(key);
-}
-
-VOID
-AppleBcmWifiPublishCountryState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    DECLARE_CONST_UNICODE_STRING(countryVal, L"ActiveCountry");
-    DECLARE_CONST_UNICODE_STRING(sourceVal, L"ActiveCountrySource");
-    DECLARE_CONST_UNICODE_STRING(revVal, L"ActiveCountryRev");
-    WDFKEY key = NULL;
-    WCHAR countryStr[3];
-
-    if (Context == NULL || Context->Device == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
-                                             PLUGPLAY_REGKEY_DRIVER,
-                                             KEY_SET_VALUE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return;
-
-    if (Context->ActiveCountryValid) {
-        countryStr[0] = (WCHAR)(UCHAR)Context->ActiveCountry[0];
-        countryStr[1] = (WCHAR)(UCHAR)Context->ActiveCountry[1];
-        countryStr[2] = L'\0';
-    } else {
-        countryStr[0] = L'X';
-        countryStr[1] = L'Z';
-        countryStr[2] = L'\0';
-    }
-    (VOID)WdfRegistryAssignValue(key, &countryVal, REG_SZ,
-                                 sizeof(countryStr), countryStr);
-    (VOID)WdfRegistryAssignULong(key, &sourceVal,
-                                 (ULONG)Context->ActiveCountrySource);
-    (VOID)WdfRegistryAssignULong(key, &revVal,
-                                 (ULONG)Context->ActiveCountryRev);
     WdfRegistryClose(key);
 }
 
@@ -1481,6 +1375,14 @@ AppleBcmWifiAcquireDartClient(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if (!NT_SUCCESS(status))
         return status;
 
+    if (AppleBcmWifiIsDartBypass(Context->Device) &&
+        (Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387) {
+        AppleBcmDartClientSetBypassTarget(
+            &Context->DartClient, APPLE_BCM_DART_T6000_APCIE0_PA,
+            APPLE_T6000_DART_WIFI_SID,
+            (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000);
+    }
+
     status = AppleBcmDartClientAcquire(&Context->DartClient,
                                        NTASI_DART_CLIENT_WIFI_RID,
                                        NTASI_DART_CLIENT_SID,
@@ -1632,6 +1534,8 @@ AppleBcmWifiReadDriverDword(WDFDEVICE Device, PCUNICODE_STRING Name,
     return value;
 }
 
+static EVT_WDF_WORKITEM AppleBcmWifiEvtPollWorkItem;
+
 static VOID
 AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                             WDFDEVICE Device)
@@ -1696,9 +1600,6 @@ AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&timerConfig, &attributes, &Context->PollTimer);
     if (!NT_SUCCESS(status)) {
-        /* Non-fatal, exactly as in Bluetooth: the bounded IOCTL waits still
-         * poll, so bring-up completes; only unsolicited completions lose
-         * their drain, and that is logged rather than fatal. */
         Context->PollTimer = NULL;
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                 "poll timer creation failed (0x%08lx); unsolicited "
@@ -1706,38 +1607,43 @@ AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "while an IOCTL wait is polling\n",
                 status);
     }
+
+    /* High-resolution adaptive polling (500 us active / 1 ms warm / 32 ms idle)
+     * backed by EX_TIMER_HIGH_RESOLUTION + a PASSIVE_LEVEL WDFWORKITEM so
+     * datapath throughput is not capped by Windows' 15.6 ms system clock tick. */
+    {
+        WDF_WORKITEM_CONFIG workConfig;
+        WDF_OBJECT_ATTRIBUTES workAttrs;
+
+        WDF_WORKITEM_CONFIG_INIT(&workConfig, AppleBcmWifiEvtPollWorkItem);
+        workConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&workAttrs);
+        workAttrs.ParentObject = Device;
+        if (!NT_SUCCESS(WdfWorkItemCreate(&workConfig, &workAttrs,
+                                          &Context->PollWorkItem))) {
+            Context->PollWorkItem = NULL;
+        }
+    }
 }
 
 static VOID
-AppleBcmWifiStartPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    if (Context->PollTimer == NULL)
-        return;
-    Context->PollStopping = FALSE;
-    (VOID)WdfTimerStart(Context->PollTimer,
-                        WDF_REL_TIMEOUT_IN_MS(Context->PollIntervalMs));
-    WIFI_LOG(DPFLTR_INFO_LEVEL,
-            "completion-ring poll started at %lu ms\n",
-            Context->PollIntervalMs);
-}
-
-/* PASSIVE_LEVEL only (WdfTimerStop with wait). Idempotent. */
-static VOID
-AppleBcmWifiStopPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    if (Context->PollTimer == NULL)
-        return;
-    /* Order matters: the flag stops the callback's re-arm, then the stop
-     * waits out a callback already running. */
-    Context->PollStopping = TRUE;
-    (VOID)WdfTimerStop(Context->PollTimer, TRUE);
-}
-
-VOID
-AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
+AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
+                                _In_opt_ PVOID CallbackContext)
 {
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
-        AppleBcmWifiGetContext(WdfTimerGetParentObject(Timer));
+        (PAPPLE_BCM_WIFI_DEVICE_CONTEXT)CallbackContext;
+
+    UNREFERENCED_PARAMETER(Timer);
+    if (context == NULL || context->PollStopping)
+        return;
+    if (context->PollWorkItem != NULL)
+        WdfWorkItemEnqueue(context->PollWorkItem);
+}
+
+static VOID
+AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
+                        BOOLEAN UseHighRes)
+{
     ULONG interval;
     ULONG processed;
     LONG claimed;
@@ -1755,13 +1661,6 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
      */
     AppleBcmWifiServicePendingPeer(context);
 
-    /*
-     * Persist the WDI command trace (v52) at PASSIVE. EvtWifiDeviceSendCommand
-     * runs up to DISPATCH_LEVEL, so the dispatch only updates the in-memory
-     * counters/ledger and sets WdiTraceDirty; this passive timer is where they
-     * reach the registry, so a stalled WiFiCx bring-up names the offending
-     * command on the next telemetry read.
-     */
     if (InterlockedExchange(&context->WdiTraceDirty, 0) != 0)
         AppleBcmWifiPublishTelemetry(context, TRUE,
                                      APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH);
@@ -1779,6 +1678,7 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
     if (context->PollIdleIntervalMs != 0 &&
         claimed > context->PollLastInterruptsClaimed) {
         context->PollLastInterruptsClaimed = claimed;
+        context->PollNoMsiMsgStreak = 0;
         if (!context->PollTimerBackedOff) {
             context->PollTimerBackedOff = TRUE;
             WIFI_LOG(DPFLTR_INFO_LEVEL,
@@ -1788,16 +1688,105 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
                     context->PollIdleIntervalMs);
         }
     } else if (processed != 0 && context->PollTimerBackedOff) {
-        context->PollTimerBackedOff = FALSE;
-        WIFI_LOG(DPFLTR_INFO_LEVEL,
-                "poll drained %lu messages with no new MSI (%ld claimed); "
-                "restoring active poll interval %lu ms\n",
-                processed, claimed, context->PollIntervalMs);
+        /* A single race where the safety timer drains a packet microseconds
+         * ahead of an active MSI DPC must not undo MSI back-off and drop us
+         * into 500 us polling. Require 8 consecutive non-empty polls with no
+         * new MSI before declaring interrupts silent. */
+        if (++context->PollNoMsiMsgStreak >= 8u) {
+            context->PollTimerBackedOff = FALSE;
+            context->PollNoMsiMsgStreak = 0;
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "poll drained %lu messages with no new MSI (%ld claimed); "
+                    "restoring active poll interval %lu ms\n",
+                    processed, claimed, context->PollIntervalMs);
+        }
+    } else if (processed == 0) {
+        context->PollNoMsiMsgStreak = 0;
     }
     interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
                                            : context->PollIntervalMs;
-    if (!context->PollStopping)
-        (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(interval));
+    if (context->PollStopping)
+        return;
+
+    if (UseHighRes && context->HighResPollTimer != NULL) {
+        LONGLONG dueTime;
+        if (context->PollTimerBackedOff) {
+            /* MSI is actively servicing completions; stay on the idle safety
+             * cadence so the poll work item never fights the DPC or triggers
+             * continuous backplane window moves. */
+            dueTime = -((LONGLONG)interval * 10000LL);
+        } else if (processed > 0) {
+            (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
+            dueTime = -5000LL; /* 500 us while packets are flowing */
+        } else {
+            LONG streak = InterlockedIncrement(&context->PollIdleStreak);
+            if (streak <= 50)
+                dueTime = -10000LL; /* 1 ms warm tail for ~50 ms */
+            else
+                dueTime = -((LONGLONG)interval * 10000LL);
+        }
+        (VOID)ExSetTimer(context->HighResPollTimer, dueTime, 0, NULL);
+    } else if (context->PollTimer != NULL) {
+        (VOID)WdfTimerStart(context->PollTimer, WDF_REL_TIMEOUT_IN_MS(interval));
+    }
+}
+
+static VOID
+AppleBcmWifiEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetContext(WdfWorkItemGetParentObject(WorkItem));
+
+    AppleBcmWifiRunPollTick(context, TRUE);
+}
+
+static VOID
+AppleBcmWifiStartPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    Context->PollStopping = FALSE;
+    (VOID)InterlockedExchange(&Context->PollIdleStreak, 0);
+    if (Context->PollWorkItem != NULL) {
+        if (Context->HighResPollTimer == NULL) {
+            Context->HighResPollTimer = ExAllocateTimer(
+                AppleBcmWifiHighResPollCallback, Context,
+                EX_TIMER_HIGH_RESOLUTION);
+        }
+        if (Context->HighResPollTimer != NULL) {
+            (VOID)ExSetTimer(Context->HighResPollTimer, -10000LL, 0, NULL);
+            WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+                    "completion-ring adaptive high-res poll started (0.5ms active / 32ms idle)\n");
+            return;
+        }
+    }
+    if (Context->PollTimer == NULL)
+        return;
+    (VOID)WdfTimerStart(Context->PollTimer,
+                        WDF_REL_TIMEOUT_IN_MS(Context->PollIntervalMs));
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+            "completion-ring poll started at %lu ms\n",
+            Context->PollIntervalMs);
+}
+
+/* PASSIVE_LEVEL only. Idempotent. */
+static VOID
+AppleBcmWifiStopPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    Context->PollStopping = TRUE;
+    if (Context->HighResPollTimer != NULL)
+        (VOID)ExCancelTimer(Context->HighResPollTimer, NULL);
+    if (Context->PollWorkItem != NULL)
+        WdfWorkItemFlush(Context->PollWorkItem);
+    if (Context->PollTimer != NULL)
+        (VOID)WdfTimerStop(Context->PollTimer, TRUE);
+}
+
+VOID
+AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetContext(WdfTimerGetParentObject(Timer));
+
+    AppleBcmWifiRunPollTick(context, FALSE);
 }
 
 /* ==========================================================================
@@ -1849,6 +1838,7 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     callbacks.EvtDevicePrepareHardware = AppleBcmWifiEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleBcmWifiEvtReleaseHardware;
     callbacks.EvtDeviceD0Entry = AppleBcmWifiEvtD0Entry;
+    callbacks.EvtDeviceD0Exit = AppleBcmWifiEvtD0Exit;
     /*
      * The interrupt-dependent half of bring-up lives here and nowhere else.
      * KMDF connects a device's interrupts AFTER EvtDevicePrepareHardware and
@@ -1862,14 +1852,6 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      */
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
-    /*
-     * The last callback in which the function is guaranteed to decode its
-     * BARs (0.149.0.0). Without it the poll timer, WDI command waits and the
-     * release quiesce all ran on into D3hot, where a BAR read is a guest-
-     * killing external abort -- MEASURED three times on the J514s, once at
-     * Start -> Shut down. See AppleBcmWifiEvtD0Exit.
-     */
-    callbacks.EvtDeviceD0Exit = AppleBcmWifiEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                              APPLE_BCM_WIFI_DEVICE_CONTEXT);
@@ -1883,8 +1865,8 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
     context = AppleBcmWifiGetContext(device);
     RtlZeroMemory(context, sizeof(*context));
-    ExInitializeRundownProtection(&context->HwRundown);
     context->Device = device;
+    ExInitializePushLock(&context->BackplaneWindowLock);
     context->SyntheticDevice = AppleBcmWifiIsSyntheticTransport(device);
     AppleBcmWifiInitTelemetry(context);
 
@@ -1985,17 +1967,6 @@ AppleBcmWifiEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     context->StartTelemetry.prepare_hardware_count++;
     context->StartTelemetry.start_generation =
         AppleBcmWifiBumpStartGeneration();
-    /*
-     * A start powers the function up before this callback runs, so the BAR
-     * gate a previous D0Exit closed reopens here -- the attach path below
-     * touches BAR0 long before D0Entry. The per-start quiesce record starts
-     * empty: ReleaseHardware must not mistake the LAST start's D0Exit
-     * receipt for this one's.
-     */
-    if (AppleBcmWifiHwReopenBarGate(context))
-        context->StartTelemetry.d0_gate_reopen_count++;
-    context->QuiesceSiteThisStart = 0;
-    context->FirmwareStoppedByD0Exit = FALSE;
     context->StartTelemetry.teardown_stage =
         (uint32_t)APPLE_BCM_WIFI_TEARDOWN_NONE;
     context->StartTelemetry.teardown_flags = 0;
@@ -2251,20 +2222,32 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->Bar2Length = bar2Descriptor->u.Memory.Length;
     Context->Bar0Physical = bar0Descriptor->u.Memory.Start;
     Context->Bar2Physical = bar2Descriptor->u.Memory.Start;
-    Context->Bar0 = MmMapIoSpaceEx(bar0Descriptor->u.Memory.Start,
-                                   Context->Bar0Length,
-                                   PAGE_READWRITE | PAGE_NOCACHE);
-    if (Context->Bar0 == NULL) {
-        WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s", "MmMapIoSpaceEx(BAR0) failed\n");
-        Context->Bar0Length = 0;
-        Context->Bar2Length = 0;
-        AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_BAR_MAPPED,
-                             STATUS_INSUFFICIENT_RESOURCES);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    /*
+     * On T8103 (DartBypass=1), apcie hardware-rejects Device-nGnRnE writes to
+     * PCIe BAR space and requires Device-nGnRE posted writes. Mapping BAR0/BAR2
+     * with PAGE_WRITECOMBINE (Normal-NC) combines with Aura's Stage-2
+     * Device-nGnRE attribute without triggering SErrors. Keep PAGE_NOCACHE on
+     * platforms that use AppleDart.sys.
+     */
+    {
+        ULONG barProtect = PAGE_READWRITE |
+                           (AppleBcmWifiIsDartBypass(Context->Device)
+                                ? PAGE_WRITECOMBINE
+                                : PAGE_NOCACHE);
+
+        Context->Bar0 = MmMapIoSpaceEx(bar0Descriptor->u.Memory.Start,
+                                       Context->Bar0Length, barProtect);
+        if (Context->Bar0 == NULL) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s", "MmMapIoSpaceEx(BAR0) failed\n");
+            Context->Bar0Length = 0;
+            Context->Bar2Length = 0;
+            AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_BAR_MAPPED,
+                                 STATUS_INSUFFICIENT_RESOURCES);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Context->Bar2 = MmMapIoSpaceEx(bar2Descriptor->u.Memory.Start,
+                                       Context->Bar2Length, barProtect);
     }
-    Context->Bar2 = MmMapIoSpaceEx(bar2Descriptor->u.Memory.Start,
-                                   Context->Bar2Length,
-                                   PAGE_READWRITE | PAGE_NOCACHE);
     if (Context->Bar2 == NULL) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s", "MmMapIoSpaceEx(BAR2) failed\n");
         MmUnmapIoSpace(Context->Bar0, Context->Bar0Length);
@@ -2448,29 +2431,11 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
     NTSTATUS status;
 
-    /*
-     * The function is in D0 again: reopen the BAR gate a previous D0Exit
-     * closed, BEFORE any early return, so every path out of here leaves the
-     * gate matching the power state.
-     */
-    if (AppleBcmWifiHwReopenBarGate(context))
-        context->StartTelemetry.d0_gate_reopen_count++;
-
     if (context->SyntheticDevice)
         return STATUS_SUCCESS;
     if (!context->InterruptPhaseEligible)
         return STATUS_SUCCESS;
     if (context->InterruptPhaseComplete) {
-        if (context->FirmwareStoppedByD0Exit) {
-            /* D0Exit quiesced the firmware on the way down (sleep,
-             * hibernate, Fast Startup); D0EntryPostInterruptsEnabled asks
-             * for a restart. Nothing to do to the device here. */
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                     "D0 re-entry after a sleep/hibernate D0Exit: the "
-                     "firmware was quiesced on the way down; a device restart "
-                     "will be requested\n");
-            return STATUS_SUCCESS;
-        }
         WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
                  "D0 re-entry without ReleaseHardware: preserving the live "
                  "firmware instead of repeating the non-idempotent attach "
@@ -2502,23 +2467,29 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     if (!NT_SUCCESS(status)) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                  "native attach reset in D0Entry failed (0x%08lx)\n", status);
-        /*
-         * A failed D0Entry gets no D0Exit, and the function is powered down
-         * before ReleaseHardware. This is the last moment it decodes: stop
-         * and quiesce in place, then close the gate (0.149.0.0).
-         */
-        AppleBcmWifiHwStop(context);
-        AppleBcmWifiHwQuiesceForRelease(
-            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_ENTRY_FAILED);
-        AppleBcmWifiHwCloseBarGate(context);
-        AppleBcmWifiPublishTelemetry(context, TRUE,
-                                     APPLE_BCM_WIFI_PUBLISH_SITE_D0_ENTRY_ATTACH);
         return status;
     }
 
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
              "D0 hardware ready: native attach reset and post-reset RAM "
              "discovery completed before interrupt connect\n");
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
+
+    if (context->SyntheticDevice || TargetState == WdfPowerDeviceD0)
+        return STATUS_SUCCESS;
+
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+             "D0 exit (target=%lu): stopping poll timer and quiescing hardware\n",
+             (ULONG)TargetState);
+    AppleBcmWifiStopPollTimer(context);
+    AppleBcmWifiHwStop(context);
+    AppleBcmWifiHwQuiesceForRelease(context);
     return STATUS_SUCCESS;
 }
 
@@ -2731,49 +2702,24 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         }
     }
 
-    /*
-     * DOWNLOAD TXCAP (jura.txcb) AND FACTORY CALIBRATION (wifi-calibration-msf.bin)
-     * BLOBS BEFORE BRCMF_C_UP, mirroring brcmf_c_preinit_dcmds() (common.c:369-381).
-     * Both roles are already hash-verified by AppleBcmWifiLoadManifest().
-     */
+    /* Download Apple TX power/cap blob (txcapload) if staged in manifest. */
     {
         const struct apple_bcm_wifi_manifest_file *txcapFile =
             AppleBcmWifiManifestGetFile(&Context->Manifest,
                                         APPLE_BCM_WIFI_ROLE_WIFI_TXCAP);
-        PUCHAR blob = NULL;
-        ULONG blobLen = 0;
-        uint32_t pushed = 0;
-        uint32_t fwSt = 0xdeadbeefu;
-        NTSTATUS st =
-            AppleBcmWifiLoadVerifiedBlob(txcapFile, &blob, &blobLen);
-        if (NT_SUCCESS(st)) {
-            st = AppleBcmWifiHwDownloadBlob(Context, "txcapload",
-                                            "txcapload_status", blob,
-                                            (uint32_t)blobLen, &pushed, &fwSt);
-            ExFreePoolWithTag(blob, APPLE_BCM_WIFI_POOL_TAG);
+        PUCHAR txcap = NULL;
+        ULONG txcapLength = 0;
+        if (txcapFile != NULL &&
+            NT_SUCCESS(AppleBcmWifiLoadVerifiedBlob(txcapFile, &txcap,
+                                                    &txcapLength))) {
+            uint32_t pushed = 0;
+            NTSTATUS txcapStatus = AppleBcmWifiHwDownloadTxcap(
+                Context, txcap, (uint32_t)txcapLength, &pushed);
+            ExFreePoolWithTag(txcap, APPLE_BCM_WIFI_POOL_TAG);
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "txcap blob download: status=0x%08lx bytes=%lu\n",
+                    txcapStatus, (ULONG)pushed);
         }
-        WIFI_LOG(DPFLTR_INFO_LEVEL,
-                 "TxCap blob download: status=0x%08lx bytes=%lu fw_status=0x%08lx\n",
-                 (ULONG)st, (ULONG)pushed, (ULONG)fwSt);
-    }
-    {
-        const struct apple_bcm_wifi_manifest_file *calFile =
-            AppleBcmWifiManifestGetFile(
-                &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF);
-        PUCHAR blob = NULL;
-        ULONG blobLen = 0;
-        uint32_t pushed = 0;
-        uint32_t fwSt = 0xdeadbeefu;
-        NTSTATUS st = AppleBcmWifiLoadVerifiedBlob(calFile, &blob, &blobLen);
-        if (NT_SUCCESS(st)) {
-            st = AppleBcmWifiHwDownloadBlob(Context, "calload",
-                                            "calload_status", blob,
-                                            (uint32_t)blobLen, &pushed, &fwSt);
-            ExFreePoolWithTag(blob, APPLE_BCM_WIFI_POOL_TAG);
-        }
-        WIFI_LOG(DPFLTR_INFO_LEVEL,
-                 "Calibration blob download: status=0x%08lx bytes=%lu fw_status=0x%08lx\n",
-                 (ULONG)st, (ULONG)pushed, (ULONG)fwSt);
     }
 
     /*
@@ -2838,24 +2784,20 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s", "radio is up\n");
 
-    /* Disable 802.11 power save (BRCMF_C_SET_PM = PM_OFF) so DHCP/TCP traffic
-     * does not stall waiting on DTIM/ListenInterval beacons. Do NOT send
-     * "roam_off" here -- Apple BCM4388 tokara firmware wedges on DOT11_RESET
-     * when roam_off=1 is set; firmware roams are handled cleanly in the event
-     * path via unsolicited WDI_INDICATION_DISASSOCIATION + stray DISASSOC. */
-    {
+    if ((Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387) {
+        AppleBcmWifiHwConfigureDongle(Context);
+    } else {
+        /* Disable 802.11 power save (BRCMF_C_SET_PM = PM_OFF) so DHCP/TCP traffic
+         * does not stall waiting on DTIM/ListenInterval beacons. Do NOT send
+         * "roam_off" here -- Apple BCM4388 tokara firmware wedges on DOT11_RESET
+         * when roam_off=1 is set; firmware roams are handled cleanly in the event
+         * path via unsolicited WDI_INDICATION_DISASSOCIATION + stray DISASSOC. */
         uint32_t pmOff = 0u;
-        uint32_t one = 1u;
         NTSTATUS pmStatus = AppleBcmWifiHwIoctl(
             Context, APPLE_BCM_WIFI_C_SET_PM, &pmOff, sizeof(pmOff), NULL, 0,
             NULL);
         WIFI_LOG(DPFLTR_INFO_LEVEL, "BRCMF_C_SET_PM(PM_OFF) status=0x%08lx\n",
                  (ULONG)pmStatus);
-        /* Match brcmfmac common.c:454 & cfg80211.c:9631: enable TX beamforming
-         * and frameburst mode. */
-        (VOID)AppleBcmWifiHwSetIovarU32(Context, "txbf", 1u);
-        (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_FAKEFRAG, &one,
-                                  sizeof(one), NULL, 0, NULL);
     }
 
     /*
@@ -2871,72 +2813,7 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * proven, and a devnode with no published bands is diagnosable from
      * the v50 record where a failed start is not.
      */
-    /*
-     * APPLY INTERNATIONAL REGULATORY COUNTRY BEFORE CAPABILITY PUBLICATION.
-     *
-     * Apple board NVRAM leaves firmware at ccode=XZ/0 (worldwide safe floor)
-     * after clmload. Resolve country from:
-     *   1. Explicit WifiCountry (device or service Parameters key, pinned)
-     *   2. Windows system Geo (Name / Nation) or LocaleName (unpinned, may be
-     *      refined by 802.11d beacon consensus after scans)
-     *   3. Firmware default XZ + 802.11d beacon adoption
-     *
-     * When unpinned, snapshot the chip-measured world/XZ chanspecs first so
-     * WiFiCx's static channel-to-frequency map keeps international channels
-     * (e.g. EU ch 12-13) usable if 802.11d changes the firmware country later.
-     * Non-fatal: a refused country leaves firmware's existing CLM table intact.
-     */
-    {
-        struct apple_bcm_wifi_country fwCountry;
-        struct apple_bcm_wifi_radio_caps *baselineCaps = NULL;
-        char desiredCountry[2] = { 0, 0 };
-        enum apple_wifi_country_source countrySource =
-            APPLE_WIFI_COUNTRY_SRC_NONE;
-        BOOLEAN countryPinned = FALSE;
-
-        if (NT_SUCCESS(AppleBcmWifiHwGetCountry(Context, &fwCountry))) {
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                     "initial firmware country: abbrev=%.3s ccode=%.3s rev=%ld\n",
-                     fwCountry.country_abbrev, fwCountry.ccode,
-                     (long)fwCountry.rev);
-            if (AppleWifiCountryIsValid(fwCountry.country_abbrev)) {
-                Context->ActiveCountry[0] = fwCountry.country_abbrev[0];
-                Context->ActiveCountry[1] = fwCountry.country_abbrev[1];
-                Context->ActiveCountryValid = TRUE;
-                Context->ActiveCountrySource = APPLE_WIFI_COUNTRY_SRC_FIRMWARE;
-                Context->ActiveCountryRev = fwCountry.rev;
-            }
-        }
-
-        if (AppleBcmWifiResolveInitialCountry(Context->Device, desiredCountry,
-                                              &countrySource, &countryPinned)) {
-            Context->CountryPinned = countryPinned;
-            if (!countryPinned) {
-                baselineCaps = (struct apple_bcm_wifi_radio_caps *)
-                    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*baselineCaps),
-                                    APPLE_BCM_WIFI_POOL_TAG);
-                if (baselineCaps != NULL &&
-                    !NT_SUCCESS(AppleBcmWifiHwQueryRadioCapabilities(
-                        Context, baselineCaps))) {
-                    ExFreePoolWithTag(baselineCaps, APPLE_BCM_WIFI_POOL_TAG);
-                    baselineCaps = NULL;
-                }
-            }
-            if (NT_SUCCESS(AppleBcmWifiHwSetCountry(Context, desiredCountry))) {
-                Context->ActiveCountrySource = countrySource;
-            }
-        } else {
-            WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
-                     "no WifiCountry or Windows Geo resolved; starting in "
-                     "firmware world domain (802.11d auto-adoption enabled)\n");
-        }
-
-        AppleBcmWifiWdiPublishRadioCapabilitiesWithBaseline(Context,
-                                                            baselineCaps);
-        if (baselineCaps != NULL) {
-            ExFreePoolWithTag(baselineCaps, APPLE_BCM_WIFI_POOL_TAG);
-        }
-    }
+    AppleBcmWifiWdiPublishRadioCapabilities(Context);
 
     Context->FirmwareReady = TRUE;
     return STATUS_SUCCESS;
@@ -2961,24 +2838,6 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
         return STATUS_SUCCESS;
     }
     if (context->InterruptPhaseComplete) {
-        if (context->FirmwareStoppedByD0Exit) {
-            /*
-             * Back from a sleep or hibernate (a Fast Startup boot is one).
-             * D0Exit stopped the rings and reset function 0 on the way down,
-             * and the function lost power or was reset since, so the
-             * firmware this start booted is gone. The interrupt phase is not
-             * idempotent and cannot be re-run in place; a restart takes the
-             * device through ReleaseHardware -> PrepareHardware -> a fresh
-             * attach, which is the path a devnode restart exercises on every
-             * bench cycle. Until then every command refuses cleanly
-             * (FirmwareRunning is FALSE) and nothing reads TCM.
-             */
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                     "D0 re-entry after a sleep/hibernate D0Exit: requesting "
-                     "a device restart to boot the firmware again\n");
-            WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
-            return STATUS_SUCCESS;
-        }
         /*
          * A D0 exit/entry cycle without an intervening ReleaseHardware. The
          * firmware is already resident and the rings are already live, so
@@ -2989,10 +2848,6 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                 "D0 re-entry without ReleaseHardware: the interrupt-dependent "
                 "phase has already run and is not idempotent, so it is being "
                 "skipped. This driver does not support D3 for this device\n");
-        /* D0Exit stopped the poll timer without stopping the firmware (the
-         * hibernation-path target): resume polling the live rings. */
-        if (context->Hardware.FirmwareRunning)
-            AppleBcmWifiStartPollTimer(context);
         return STATUS_SUCCESS;
     }
 
@@ -3005,18 +2860,7 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
 
     if (!NT_SUCCESS(status)) {
         AppleBcmWifiStopPollTimer(context);
-        /*
-         * Quiesce in place while the function still decodes (0.149.0.0):
-         * whether or not the framework runs D0Exit after this failure, it
-         * powers the function down before ReleaseHardware. The drain comes
-         * first so no WDI command is mid-wait when the rings stop; the gate
-         * then closes, and a D0Exit that does follow plans no device access.
-         */
-        AppleBcmWifiHwDrainAccessors(context);
         AppleBcmWifiHwStop(context);
-        AppleBcmWifiHwQuiesceForRelease(
-            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
-        AppleBcmWifiHwCloseBarGate(context);
         context->StartTelemetry.terminal_status = (int32_t)status;
         AppleBcmWifiPublishTelemetry(context, TRUE,
                                      APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED);
@@ -3025,113 +2869,6 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
     AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_COMPLETE, status);
     AppleBcmWifiPublishTelemetry(context, TRUE,
                                  APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_COMPLETE);
-    return STATUS_SUCCESS;
-}
-
-/*
- * The portable plan is written against these values; a WDK whose enum moved
- * would silently turn "D3Final" into something else.
- */
-C_ASSERT(WdfPowerDeviceInvalid == APPLE_BCM_WIFI_WDF_POWER_DEVICE_INVALID);
-C_ASSERT(WdfPowerDeviceD0 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D0);
-C_ASSERT(WdfPowerDeviceD1 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D1);
-C_ASSERT(WdfPowerDeviceD2 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D2);
-C_ASSERT(WdfPowerDeviceD3 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3);
-C_ASSERT(WdfPowerDeviceD3Final == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL);
-C_ASSERT(WdfPowerDevicePrepareForHibernation ==
-         APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION);
-
-/*
- * LEAVING D0 (0.149.0.0).
- *
- * MEASURED on the J514s, three times, the same instruction: a PASSIVE_LEVEL
- * TCM read through the BAR0 backplane window (TcmBackplaneCopyOut ->
- * HwRead32) took a synchronous external abort, ESR 0x92000410, and killed
- * the guest -- about 200 s and 271 s into boots whose Wi-Fi never associated,
- * and 448 s into a boot during Start -> Shut down with Fast Startup on.
- *
- * KMDF takes a device out of D0 as: this callback -> the Dx IRP, where
- * pci.sys puts the function in D3hot -> (for a stop or remove only)
- * ReleaseHardware. In D3hot a BAR read is an Unsupported Request, and this
- * root complex turns that into an abort. Before this callback existed nothing
- * stopped the 32 ms poll timer, a WDI work item's IOCTL wait, or the console
- * dump on an IOCTL timeout before the function stopped decoding -- and on a
- * sleep or hibernate there is no ReleaseHardware at all, so nothing EVER
- * stopped them. This is the last point at which the function is guaranteed
- * to decode, so everything that needs the device runs here, in the order
- * AppleBcmWifiPlanD0Exit() pins:
- *
- *   1. stop the poll timer (waits out a running tick)
- *   2. drain: mark closing, wait for every HwRundown holder to leave
- *   3. HwStop: mask and ack the mailbox, mark the rings dead
- *   4. the scoped F0 SSRESET quiesce, behind a config-space D0 proof -- so
- *      the firmware stops mastering before ReleaseHardware hands the DART
- *      back (the documented 0.69 order, now run while it is still safe)
- *   5. close the BAR gate
- *
- * Steps 3-4 are skipped for a synthetic device, for a gate a failed D0 entry
- * already closed, and for the hibernation-path target (never this device).
- * Returns STATUS_SUCCESS always: a D0Exit failure only makes the framework
- * mark the device failed, and the gate is closed either way.
- */
-NTSTATUS
-AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
-{
-    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
-    uint32_t plan;
-    uint32_t steps = 0;
-
-    plan = AppleBcmWifiPlanD0Exit(
-        (uint32_t)TargetState, context->SyntheticDevice ? 1 : 0,
-        AppleBcmWifiHwBarGateIsClosed(context) ? 1 : 0);
-
-    context->StartTelemetry.d0_exit_count++;
-    context->StartTelemetry.d0_exit_target_state = (uint32_t)TargetState;
-    context->StartTelemetry.d0_exit_plan = plan;
-    context->StartTelemetry.d0_exit_steps = 0;
-    context->StartTelemetry.d0_exit_pnp_state =
-        (uint32_t)WdfDeviceGetDevicePnpState(Device);
-    context->StartTelemetry.d0_exit_power_policy_state =
-        (uint32_t)WdfDeviceGetDevicePowerPolicyState(Device);
-    context->StartTelemetry.d0_exit_uptime_100ns =
-        (uint64_t)KeQueryInterruptTime();
-
-    WIFI_LOG(DPFLTR_INFO_LEVEL,
-             "D0Exit: target %d, plan 0x%03lx, pnp state 0x%lx, power "
-             "policy state 0x%lx\n",
-             (int)TargetState, (ULONG)plan,
-             (ULONG)context->StartTelemetry.d0_exit_pnp_state,
-             (ULONG)context->StartTelemetry.d0_exit_power_policy_state);
-
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_STOP_POLL) != 0) {
-        AppleBcmWifiStopPollTimer(context);
-        steps |= APPLE_BCM_WIFI_D0_EXIT_STOP_POLL;
-    }
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_DRAIN) != 0) {
-        AppleBcmWifiHwDrainAccessors(context);
-        steps |= APPLE_BCM_WIFI_D0_EXIT_DRAIN;
-    }
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_HW_STOP) != 0) {
-        AppleBcmWifiHwStop(context);
-        steps |= APPLE_BCM_WIFI_D0_EXIT_HW_STOP;
-    }
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_QUIESCE) != 0) {
-        AppleBcmWifiHwQuiesceForRelease(context,
-                                        APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT);
-        steps |= APPLE_BCM_WIFI_D0_EXIT_QUIESCE;
-    }
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY) != 0)
-        context->FirmwareStoppedByD0Exit = TRUE;
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE) != 0) {
-        AppleBcmWifiHwCloseBarGate(context);
-        steps |= APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
-    }
-
-    context->StartTelemetry.d0_exit_steps = steps;
-    /* Flushed: on a shutdown or a failed restart this may be the last record
-     * the device ever writes. */
-    AppleBcmWifiPublishTelemetry(context, TRUE,
-                                 APPLE_BCM_WIFI_PUBLISH_SITE_D0_EXIT);
     return STATUS_SUCCESS;
 }
 
@@ -3178,37 +2915,16 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
                                  APPLE_BCM_WIFI_TEARDOWN_RELEASE_ENTERED);
 
     if (!context->SyntheticDevice) {
-        BOOLEAN gateClosed = AppleBcmWifiHwBarGateIsClosed(context);
-
         /*
          * The poll timer first: its callback touches the rings and (on the
          * backplane backend) the config-space window, and both are about to
          * be torn down. Stop-with-wait is legal here (PASSIVE_LEVEL) and
-         * PollStopping closes the callback's re-arm race. Normally D0Exit
-         * stopped it already; stopping twice is harmless.
+         * PollStopping closes the callback's re-arm race.
          */
         AppleBcmWifiStopPollTimer(context);
-        /*
-         * THE FUNCTION IS ALREADY IN D3HOT HERE (0.149.0.0). KMDF runs
-         * D0Exit, then sends the Dx IRP, and only then calls this callback,
-         * so with the gate closed every BAR read below would be the external
-         * abort MEASURED on the J514s. D0Exit already stopped the rings and
-         * quiesced the firmware while the function still decoded; this path
-         * keeps that receipt and makes no device access. The gate is open
-         * only when no D0Exit ran -- PrepareHardware failed and the function
-         * never left D0 -- and then the quiesce below runs here, behind its
-         * own config-space proof of D0.
-         */
-        context->StartTelemetry.release_gate_state = 0;
-        if (gateClosed) {
-            context->StartTelemetry.release_gate_state |=
-                APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_ON_ENTRY;
-            if (context->QuiesceSiteThisStart != 0)
-                context->StartTelemetry.release_gate_state |=
-                    APPLE_BCM_WIFI_RELEASE_GATE_QUIESCED_IN_D0;
-        } else {
-            /* Nothing else may be mid-access while the release runs. */
-            AppleBcmWifiHwDrainAccessors(context);
+        if (context->HighResPollTimer != NULL) {
+            ExDeleteTimer(context->HighResPollTimer, TRUE, TRUE, NULL);
+            context->HighResPollTimer = NULL;
         }
         /*
          * Quiesce the device and hand the DART mappings back BEFORE the BARs
@@ -3236,24 +2952,7 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
          * -- including the second ReleaseHardware call after a failed
          * PrepareHardware, where BAR0 is already unmapped.
          */
-        if (!gateClosed) {
-            AppleBcmWifiHwQuiesceForRelease(
-                context, APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE);
-            context->StartTelemetry.release_gate_state |=
-                APPLE_BCM_WIFI_RELEASE_GATE_OPEN_QUIESCED_HERE;
-        } else if (context->QuiesceSiteThisStart == 0) {
-            /* Gate closed but nothing quiesced in D0 this start: record the
-             * refusal (SKIPPED_NOT_D0, no device access) rather than leave
-             * the receipt looking like the quiesce was never reached. */
-            AppleBcmWifiHwQuiesceForRelease(
-                context, APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE);
-        }
-        /* Firmware quiesced (or refused, recorded) BEFORE the DART handback:
-         * the documented order is unchanged. Close the gate for good before
-         * the BARs are unmapped. */
-        AppleBcmWifiHwCloseBarGate(context);
-        context->StartTelemetry.release_gate_state |=
-            APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_HERE;
+        AppleBcmWifiHwQuiesceForRelease(context);
         AppleBcmWifiSetTeardownStage(
             context, APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED);
         AppleBcmWifiReleaseDartClient(context);
@@ -3533,10 +3232,10 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                          context->MacAddress);
     NetAdapterSetCurrentLinkLayerAddress(adapter, &linkAddress);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&txCapabilities, 1);
-    txCapabilities.FragmentRingNumberOfElementsHint = 512;
+    txCapabilities.FragmentRingNumberOfElementsHint = 1024u;
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(
         &rxCapabilities, APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE, 1);
-    rxCapabilities.FragmentRingNumberOfElementsHint = 512;
+    rxCapabilities.FragmentRingNumberOfElementsHint = 1024u;
     NetAdapterSetDataPathCapabilities(adapter, &txCapabilities,
                                       &rxCapabilities);
 
@@ -3692,29 +3391,12 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     g_AppleBcmWifiDiag.Magic = APPLE_BCM_WIFI_DIAG_MAGIC;
 
     /*
-     * Create the single TX flow ring for the primary interface. brcmfmac keeps
-     * one flow ring per (interface, destination, priority) tuple
-     * (flowring.c); one ring for the primary interface's broadcast tuple is
-     * enough to carry a real datapath, and adding per-destination rings later
-     * is an optimisation rather than a correctness change.
-     *
-     * A failure here is not fatal to the adapter: the radio can still scan and
-     * associate, and RX still works. TX is simply unavailable, which is
-     * reported rather than hidden.
+     * TX flow ring creation is deferred until post-association (in
+     * AppleBcmWifiServicePendingPeer) so the ring is bound to the associated
+     * AP's BSSID rather than pre-association broadcast ff:ff:ff:ff:ff:ff.
+     * BCM4378 firmware drops unicast EAPOL/data frames sent on a pre-assoc
+     * broadcast flowring with WLFC_CTL_PKTFLAG_TOSSED_BYWLC (tx_status=0x3).
      */
-    if (!context->SyntheticDevice) {
-        static const UCHAR broadcast[6] = { 0xff, 0xff, 0xff,
-                                            0xff, 0xff, 0xff };
-        NTSTATUS flowStatus = AppleBcmWifiHwCreateTxFlowRing(
-            context, context->MacAddress, broadcast);
-
-        if (!NT_SUCCESS(flowStatus)) {
-            WIFI_LOG(DPFLTR_ERROR_LEVEL,
-                    "TX flow ring creation failed (0x%08lx); this adapter can "
-                    "receive and associate but cannot transmit\n",
-                    flowStatus);
-        }
-    }
 
     context->StartTelemetry.adapter_state = APPLE_BCM_WIFI_ADAPTER_CREATED;
     context->StartTelemetry.adapter_exposure_status = (int32_t)STATUS_SUCCESS;
@@ -3797,7 +3479,7 @@ AppleBcmWifiSetOperationalMedia(
     (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
 }
 
-static VOID
+VOID
 AppleBcmWifiNotifyRxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     if (Context->RxQueue == NULL)
@@ -3811,25 +3493,33 @@ AppleBcmWifiNotifyRxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     NetRxQueueNotifyMoreReceivedPacketsAvailable(Context->RxQueue);
 }
 
-/* RxStageLock must be held. Drops the NEW incoming frame on full so
- * RxStageTail remains exclusively owned by the consumer (EvtAdvanceRxQueue),
- * enabling single-lock batch dequeuing without per-packet spinlock traffic. */
+VOID
+AppleBcmWifiNotifyTxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context->TxQueue == NULL)
+        return;
+    if (InterlockedCompareExchange(&Context->TxBlocked, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Context->TxNotificationEnabled, 0, 1) != 1)
+        return;
+    NetTxQueueNotifyMoreCompletedPacketsAvailable(Context->TxQueue);
+}
+
+/* RxStageLock must be held. */
 static VOID
 AppleBcmWifiStageReceiveLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                const UCHAR *Frame, ULONG FrameLength)
 {
     LONG head = Context->RxStageHead;
-    LONG tail = InterlockedCompareExchange(&Context->RxStageTail, 0, 0);
     LONG next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
 
-    if (next == tail) {
-        InterlockedIncrement(&Context->RxStageDropped);
-        return;
+    if (next == Context->RxStageTail) {
+        Context->RxStageTail =
+            (Context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+        Context->RxStageDropped++;
     }
     Context->RxStage[head].Length = FrameLength;
     RtlCopyMemory(Context->RxStage[head].Frame, Frame, FrameLength);
-    KeMemoryBarrier();
-    InterlockedExchange(&Context->RxStageHead, next);
+    Context->RxStageHead = next;
     InterlockedIncrement(&Context->RxIndicated);
 }
 
@@ -3919,9 +3609,10 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * which is what a stalled receiver wants; either way the count is what makes
  * the condition visible instead of silent.
  */
-BOOLEAN
-AppleBcmWifiIndicateReceiveDeferred(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                    const UCHAR *Frame, ULONG FrameLength)
+VOID
+AppleBcmWifiIndicateReceiveEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                              const UCHAR *Frame, ULONG FrameLength,
+                              BOOLEAN NotifyNow)
 {
     KIRQL irql;
     BOOLEAN isEapol = FALSE;
@@ -3929,7 +3620,7 @@ AppleBcmWifiIndicateReceiveDeferred(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     if (Context->RxStage == NULL || FrameLength == 0 ||
         FrameLength > APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE)
-        return FALSE;
+        return;
 
     /* v59 EAPOL datapath trace: the mirror of the TX trace. If the AP's M1/M3
      * reach the host, they surface here as ethertype 0x888E with SA = the AP. */
@@ -3972,33 +3663,28 @@ AppleBcmWifiIndicateReceiveDeferred(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                     Context->PendingEapolCount;
         }
         KeReleaseSpinLock(&Context->RxStageLock, irql);
-        return FALSE;
+        return;
     }
     AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
     KeReleaseSpinLock(&Context->RxStageLock, irql);
-    return TRUE;
-}
 
-/*
- * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
- * the queue exists AND the framework has enabled notifications: the
- * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
- * notifications are disabled is a violation. Frames staged while disabled
- * are not lost -- they stay in the FIFO and are flushed by the notify that
- * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
- */
-VOID
-AppleBcmWifiFlushRxNotification(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    AppleBcmWifiNotifyRxAvailable(Context);
+    /*
+     * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
+     * the queue exists AND the framework has enabled notifications: the
+     * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
+     * notifications are disabled is a violation. Frames staged while disabled
+     * are not lost -- they stay in the FIFO and are flushed by the notify that
+     * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
+     */
+    if (NotifyNow)
+        AppleBcmWifiNotifyRxAvailable(Context);
 }
 
 VOID
 AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                             const UCHAR *Frame, ULONG FrameLength)
 {
-    if (AppleBcmWifiIndicateReceiveDeferred(Context, Frame, FrameLength))
-        AppleBcmWifiNotifyRxAvailable(Context);
+    AppleBcmWifiIndicateReceiveEx(Context, Frame, FrameLength, TRUE);
 }
 
 /*
@@ -4034,10 +3720,33 @@ AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 
     op = InterlockedExchange(&Context->PendingPeerOp,
                              APPLE_BCM_WIFI_PEER_OP_NONE);
-    if (op == APPLE_BCM_WIFI_PEER_OP_NONE || Context->Adapter == NULL)
+    if (Context->Adapter == NULL)
         return;
 
     if (op == APPLE_BCM_WIFI_PEER_OP_ADD) {
+        UCHAR peerAddr[6];
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        RtlCopyMemory(peerAddr, Context->PendingPeerAddr, sizeof(peerAddr));
+        KeReleaseSpinLock(&Context->WdiLock, irql);
+
+        if (!Context->SyntheticDevice) {
+            NTSTATUS flowStatus = AppleBcmWifiHwCreateTxFlowRing(
+                Context, Context->MacAddress, peerAddr);
+            if (!NT_SUCCESS(flowStatus)) {
+                WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                        "post-association TX flow ring creation failed (0x%08lx)\n",
+                        flowStatus);
+            }
+            /* Disable MPC & 802.11 power save (PM_OFF) and enable full A-MPDU
+             * window once associated on BCM4387 so high-throughput 5 GHz TCP
+             * and VPN streams do not stall on sleep/PS-Poll cycles. */
+            if ((Context->ChipCommonId & 0xffffu) ==
+                APPLE_BCM_WIFI_CHIP_ID_4387) {
+                AppleBcmWifiHwSetConnectedProfile(Context, TRUE);
+            }
+        }
         Context->StartTelemetry.connect_step_mask |=
             APPLE_BCM_WIFI_CSTEP_SERVICE_PEER;
         Context->StartTelemetry.peer_add_skipped++;
@@ -4045,8 +3754,28 @@ AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         /* Association frame collection requires PASSIVE_LEVEL. */
         AppleBcmWifiWdiCompleteConnect(Context, TRUE);
     } else if (op == APPLE_BCM_WIFI_PEER_OP_REMOVE) {
+        if (!Context->SyntheticDevice) {
+            (VOID)AppleBcmWifiHwDeleteTxFlowRing(Context);
+            if ((Context->ChipCommonId & 0xffffu) ==
+                APPLE_BCM_WIFI_CHIP_ID_4387) {
+                AppleBcmWifiHwSetConnectedProfile(Context, FALSE);
+            }
+        }
         Context->StartTelemetry.peer_remove_skipped++;
         Context->PeerActive = FALSE;
+    }
+
+    if (!Context->SyntheticDevice && Context->LinkUp &&
+        (InterlockedExchange(&Context->TxFlowRecreatePending, 0) != 0 ||
+         AppleBcmWifiHwCheckTxFlowStalled(Context))) {
+        UCHAR peerAddr[6];
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Context->WdiLock, &irql);
+        RtlCopyMemory(peerAddr, Context->Wdi.ConnectBssid, sizeof(peerAddr));
+        KeReleaseSpinLock(&Context->WdiLock, irql);
+        (VOID)AppleBcmWifiHwCreateTxFlowRing(Context, Context->MacAddress,
+                                             peerAddr);
     }
 }
 
@@ -4238,7 +3967,16 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             if (Event->data != NULL)
                 AppleBcmWifiWdiIndicateScanResult(Context, Event->data,
                                                   Event->data_length);
+        } else if (Event->status == 9u) {
+            return;
         } else {
+            if (Event->data != NULL && Event->data_length >= 10u) {
+                uint16_t syncId =
+                    (uint16_t)((uint16_t)Event->data[8] |
+                               ((uint16_t)Event->data[9] << 8));
+                if (syncId != (uint16_t)Context->Wdi.ScanSyncId)
+                    return;
+            }
             AppleBcmWifiWdiCompleteScan(
                 Context, Event->status == APPLE_BCM_WIFI_E_STATUS_SUCCESS);
         }
@@ -4305,7 +4043,6 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                   Context->Wdi.ConnectBssid);
     } else {
         Context->LinkUp = FALSE;
-        AppleBcmWifiHwDetachUnicastFlowRing(Context);
         AppleBcmWifiSetOperationalMedia(
             Context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageDisconnect, FALSE);
@@ -4496,7 +4233,7 @@ AppleBcmWifiEvtStopTxQueue(NETPACKETQUEUE PacketQueue)
         AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
 
     InterlockedExchange(&context->TxNotificationEnabled, 0);
-    InterlockedExchange(&context->TxBackpressured, 0);
+    InterlockedExchange(&context->TxBlocked, 0);
     context->StartTelemetry.tx_queue_stop_count++;
 }
 
@@ -4509,25 +4246,8 @@ AppleBcmWifiEvtStopRxQueue(NETPACKETQUEUE PacketQueue)
     context->StartTelemetry.rx_queue_stop_count++;
 }
 
-/*
- * TX notification gate. MANDATORY for the same reason as the RX gate.
- * AppleBcmWifiEvtAdvanceTxQueue transmits AND releases every packet in the same
- * pass -- there is no deferred TX-status completion in this driver, so there is
- * never asynchronous "more completed packets" work to announce and no
- * NetTxQueueNotifyMoreCompletedPacketsAvailable call is warranted. The callback
- * still must exist; it only records the state. Runs at PASSIVE_LEVEL.
- */
-VOID
-AppleBcmWifiNotifyTxSpaceAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    if (Context == NULL || Context->TxQueue == NULL)
-        return;
-    if (InterlockedCompareExchange(&Context->TxNotificationEnabled, 0, 0) == 0)
-        return;
-    if (InterlockedExchange(&Context->TxBackpressured, 0) != 0)
-        NetTxQueueNotifyMoreCompletedPacketsAvailable(Context->TxQueue);
-}
-
+/* Only a blocked producer needs a wakeup. Recheck resources after arming
+ * in case TX_STATUS ran between the last advance and this callback. */
 VOID NTAPI
 AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
                                      BOOLEAN NotificationEnabled)
@@ -4537,17 +4257,11 @@ AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     InterlockedExchange(&context->TxNotificationEnabled,
                         NotificationEnabled ? 1 : 0);
-    if (!NotificationEnabled)
-        return;
-
-    /* If EvtAdvanceTxQueue left unsubmitted packets due to TX flow-ring
-     * backpressure, wake NetAdapterCx immediately if space has already opened
-     * up (Dekker re-check against TX_STATUS completions). */
-    if (InterlockedCompareExchange(&context->TxBackpressured, 0, 0) != 0 &&
-        AppleBcmWifiHwHasTxSpace(context)) {
-        if (InterlockedExchange(&context->TxBackpressured, 0) != 0)
-            NetTxQueueNotifyMoreCompletedPacketsAvailable(PacketQueue);
-    }
+    if (NotificationEnabled &&
+        InterlockedCompareExchange(&context->TxBlocked, 0, 0) != 0 &&
+        AppleBcmWifiHwTxHasSpace(context) &&
+        AppleBcmWifiHwGetTxBuffer(context) != NULL)
+        AppleBcmWifiNotifyTxAvailable(context);
 }
 
 /*
@@ -4728,10 +4442,13 @@ AppleBcmWifiPrepareTxPacket(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * closely as Windows permits: Linux DMA-maps the skb payload; our private DART
  * domain requires one payload copy, but no intermediate frame or memmove.
  *
- * When the TX flow ring is temporarily full, stop advancing BeginIndex/NextIndex
- * at the first unsubmitted packet instead of dropping it, and signal
- * TxBackpressured so TX_STATUS completions wake NetAdapterCx via
- * NetTxQueueNotifyMoreCompletedPacketsAvailable() once slots free up.
+ * Every packet is released back to the OS in the same pass, whether it was
+ * transmitted or not: NetAdapterCx requires BeginIndex to reach EndIndex, and
+ * holding packets for a later TX-status completion would need an ownership
+ * scheme the flow ring does not provide (the ring gives no per-slot
+ * completion token this driver can map back to a NET_PACKET). Packets that
+ * could not be posted are counted in TxDropped, so backpressure is measurable
+ * rather than invisible.
  */
 VOID NTAPI
 AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
@@ -4742,54 +4459,77 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
     ULONG index;
-    ULONG nextFragIndex = fragmentRing->BeginIndex;
-    ULONG batchSubmitted = 0;
-    BOOLEAN backpressured = FALSE;
+
+    ULONG submittedInBatch = 0;
 
     /* v61: proof the OS is polling this queue at all. */
+    InterlockedExchange(&context->TxBlocked, 0);
     context->StartTelemetry.dp_tx_advance_calls++;
 
-    for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
-         index = NetRingIncrementIndex(packetRing, index)) {
-        NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
-        ULONG preparedLength;
+    {
+        BOOLEAN ringFull = FALSE;
+        ULONG fragBegin = fragmentRing->BeginIndex;
 
-        if (packet->Ignore != 0)
-            continue;
+        for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
+             index = NetRingIncrementIndex(packetRing, index)) {
+            NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
+            ULONG preparedLength;
 
-        if (!AppleBcmWifiPrepareTxPacket(context, fragmentRing, packet,
-                                         &preparedLength)) {
-            InterlockedIncrement(&context->TxDropped);
-        } else if (!AppleBcmWifiHwSubmitPreparedTransmitEx(context,
-                                                           preparedLength,
-                                                           FALSE)) {
-            /* TX flow ring is temporarily full. Pause here without dropping
-             * the packet; TX_STATUS completions will wake NetAdapterCx once
-             * slots free up. */
-            nextFragIndex = packet->FragmentIndex;
-            InterlockedExchange(&context->TxBackpressured, 1);
-            backpressured = TRUE;
-            break;
+            if (packet->Ignore != 0) {
+                fragBegin = (packet->FragmentIndex + packet->FragmentCount) &
+                            fragmentRing->ElementIndexMask;
+                continue;
+            }
+
+            /* Real NetAdapterCx TX backpressure: when the 512-slot firmware TX
+             * flow ring is full during a TCP/VPN burst, stop advancing here so
+             * the OS queues remaining packets until TX_STATUS frees slots,
+             * instead of silently dropping packets and collapsing TCP cwnd. */
+            if (!AppleBcmWifiHwTxHasSpace(context)) {
+                ringFull = TRUE;
+                break;
+            }
+
+            if (!AppleBcmWifiPrepareTxPacket(context, fragmentRing, packet,
+                                             &preparedLength)) {
+                if (context->Hardware.TxPoolVirtual != NULL &&
+                    context->Hardware.TxFlowRing.Live &&
+                    context->Hardware.FirmwareRunning &&
+                    AppleBcmWifiHwGetTxBuffer(context) == NULL) {
+                    ringFull = TRUE;
+                    break;
+                }
+                InterlockedIncrement(&context->TxDropped);
+            } else if (!AppleBcmWifiHwSubmitPreparedTransmitEx(
+                           context, preparedLength, FALSE)) {
+                InterlockedIncrement(&context->TxDropped);
+            } else {
+                InterlockedIncrement(&context->TxSubmitted);
+                submittedInBatch++;
+            }
+            fragBegin = (packet->FragmentIndex + packet->FragmentCount) &
+                        fragmentRing->ElementIndexMask;
+        }
+
+        if (submittedInBatch != 0)
+            AppleBcmWifiHwFlushTxDoorbell(context);
+
+        if (ringFull) {
+            InterlockedExchange(&context->TxBlocked, 1);
+            packetRing->BeginIndex = index;
+            fragmentRing->BeginIndex = fragBegin;
         } else {
-            InterlockedIncrement(&context->TxSubmitted);
-            batchSubmitted++;
+            packetRing->BeginIndex = packetRing->EndIndex;
+            fragmentRing->BeginIndex = fragmentRing->EndIndex;
         }
     }
 
-    if (batchSubmitted != 0)
-        AppleBcmWifiHwRingDoorbell(context);
-
-    if (backpressured) {
-        packetRing->BeginIndex = index;
-        packetRing->NextIndex = index;
-        fragmentRing->BeginIndex = nextFragIndex;
-        fragmentRing->NextIndex = nextFragIndex;
-    } else {
-        InterlockedExchange(&context->TxBackpressured, 0);
-        packetRing->BeginIndex = packetRing->EndIndex;
-        packetRing->NextIndex = packetRing->EndIndex;
-        fragmentRing->BeginIndex = fragmentRing->EndIndex;
-        fragmentRing->NextIndex = fragmentRing->EndIndex;
+    /* Kick the adaptive high-res poll loop immediately on TX only when MSI
+     * is not active (not backed off) and the poll had backed off to idle. */
+    if (!context->PollStopping && !context->PollTimerBackedOff &&
+        context->PollWorkItem != NULL && context->PollIdleStreak >= 10) {
+        (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
+        WdfWorkItemEnqueue(context->PollWorkItem);
     }
 }
 
@@ -4841,24 +4581,37 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
     context->StartTelemetry.rx_fragment_begin_before = fragmentRing->BeginIndex;
     context->StartTelemetry.rx_fragment_end_before = fragmentRing->EndIndex;
 
+    /* Snapshot [tail, head) under RxStageLock once per advance call. Because
+     * only EvtAdvanceRxQueue advances RxStageTail and the DPC never overwrites
+     * slots at or ahead of RxStageTail, we can translate the entire batch
+     * lock-free and publish the new RxStageTail once at the end. */
     {
-        LONG tail = InterlockedCompareExchange(&context->RxStageTail, 0, 0);
-        LONG head = InterlockedCompareExchange(&context->RxStageHead, 0, 0);
+        KIRQL irql;
+        LONG tail;
+        LONG head;
+        LONG consumedTail;
+        ULONG batchDropped = 0;
 
-        KeMemoryBarrier();
-        while (tail != head && packetIndex != packetRing->EndIndex &&
+        KeAcquireSpinLock(&context->RxStageLock, &irql);
+        tail = context->RxStageTail;
+        head = context->RxStageHead;
+        KeReleaseSpinLock(&context->RxStageLock, irql);
+        consumedTail = tail;
+
+        while (consumedTail != head &&
+               packetIndex != packetRing->EndIndex &&
                fragmentIndex != fragmentRing->EndIndex) {
             NET_PACKET *packet;
             NET_FRAGMENT *fragment;
             NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress;
-            ULONG length = context->RxStage[tail].Length;
+            ULONG length = context->RxStage[consumedTail].Length;
 
             fragment = NetRingGetFragmentAtIndex(fragmentRing, fragmentIndex);
             virtualAddress = NetExtensionGetFragmentVirtualAddress(
                 &context->RxVirtualAddressExtension, fragmentIndex);
             if (virtualAddress == NULL || length > fragment->Capacity) {
-                tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-                InterlockedIncrement(&context->RxStageDropped);
+                consumedTail = (consumedTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+                batchDropped++;
                 continue;
             }
 
@@ -4866,11 +4619,12 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
                 ULONG nativeLength = 0;
 
                 if (!AppleBcmWifiEthernetToNativeWifi(
-                        context, context->RxStage[tail].Frame, length,
+                        context, context->RxStage[consumedTail].Frame, length,
                         (PUCHAR)virtualAddress->VirtualAddress,
                         (ULONG)fragment->Capacity, &nativeLength)) {
-                    tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-                    InterlockedIncrement(&context->RxStageDropped);
+                    consumedTail =
+                        (consumedTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+                    batchDropped++;
                     context->StartTelemetry.rx_native_translate_failed++;
                     continue;
                 }
@@ -4888,6 +4642,7 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
             packet->FragmentIndex = fragmentIndex;
             packet->FragmentCount = 1;
             packet->Scratch = 1;
+            /* HeaderLength zero asks NetAdapterCx to parse the MAC and SNAP headers. */
             packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
             packet->Layout.Layer2HeaderLength = 0;
             context->StartTelemetry.rx_last_layout_layer2_type =
@@ -4897,12 +4652,18 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
             context->StartTelemetry.rx_packets_offered++;
             offered++;
 
-            tail = (tail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+            consumedTail = (consumedTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
             packetIndex = NetRingIncrementIndex(packetRing, packetIndex);
             fragmentIndex = NetRingIncrementIndex(fragmentRing, fragmentIndex);
         }
-        KeMemoryBarrier();
-        InterlockedExchange(&context->RxStageTail, tail);
+
+        if (consumedTail != tail || batchDropped != 0) {
+            KeMemoryBarrier();
+            KeAcquireSpinLock(&context->RxStageLock, &irql);
+            context->RxStageTail = consumedTail;
+            context->RxStageDropped += batchDropped;
+            KeReleaseSpinLock(&context->RxStageLock, irql);
+        }
     }
 
     /* Hand the filled receive buffers back to the OS by advancing BeginIndex
@@ -4944,7 +4705,8 @@ AppleBcmWifiEvtCancelTxQueue(NETPACKETQUEUE PacketQueue)
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
 
-    InterlockedExchange(&context->TxBackpressured, 0);
+    InterlockedExchange(&context->TxBlocked, 0);
+    InterlockedExchange(&context->TxNotificationEnabled, 0);
     packetRing->BeginIndex = packetRing->EndIndex;
     packetRing->NextIndex = packetRing->EndIndex;
     fragmentRing->BeginIndex = fragmentRing->EndIndex;

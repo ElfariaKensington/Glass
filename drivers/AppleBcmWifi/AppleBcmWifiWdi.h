@@ -142,12 +142,6 @@ typedef enum _APPLE_BCM_WIFI_ASSOC_RESULT_STATE {
 /* Best-effort PASSIVE-level firmware DISASSOC after an unsolicited firmware
  * roam moves the radio onto a different BSSID behind WiFiCx's back. */
 #define APPLE_BCM_WIFI_WORK_FW_DISASSOC 0xFE02u
-/* Deferred PASSIVE-level post-association link setup (PM_OFF + unicast TX flow
- * ring) for open networks whose LINK-up event completes at DISPATCH_LEVEL. */
-#define APPLE_BCM_WIFI_WORK_CONFIGURE_LINK 0xFE03u
-/* Deferred PASSIVE-level 802.11d regulatory country update queued after a scan
- * completes while disconnected and unpinned. */
-#define APPLE_BCM_WIFI_WORK_APPLY_COUNTRY 0xFE04u
 
 enum apple_bcm_wifi_unsolicited_disconnect_reason {
     APPLE_BCM_WIFI_UNSOLICITED_LINK_LOST = 0,
@@ -253,6 +247,9 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     uint8_t ConnectSsid[32];
     uint8_t ConnectSsidLength;
     uint8_t ConnectSecurity; /* enum apple_bcm_wifi_security */
+    uint32_t ConnectAuthAlgo;       /* WDI_AUTH_ALGORITHM negotiated for assoc result */
+    uint32_t ConnectUnicastCipher;  /* WDI_CIPHER_ALGORITHM negotiated for assoc result */
+    uint32_t ConnectMulticastCipher;/* WDI_CIPHER_ALGORITHM negotiated for assoc result */
     /* The "mfp" value the connect sequence programmed
      * (APPLE_BCM_WIFI_MFP_*), recorded so the association result can
      * report the ACTUAL management-frame-protection negotiation
@@ -288,6 +285,12 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * (1=2.4, 2=5, 5=6 GHz); 0 means the connect carried no channel info. */
     uint32_t ConnectChannelNumber;
     uint32_t ConnectBandId;
+    uint16_t ConnectChanspec;
+    uint16_t ScanChanspecNext;
+    struct {
+        uint8_t Bssid[6];
+        uint16_t Chanspec;
+    } ScanChanspecCache[32];
 
     /*
      * Link-speed nonce (0.113.0.0). WiFiCx's LINK_STATE_CHANGE handler raises
@@ -301,6 +304,8 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * nonce is folded into the reported speed so every LINK_STATE_CHANGE
      * carries a distinct value and the speed-change gate always fires. */
     uint32_t LinkStateSpeedNonce;
+    uint8_t LastLinkQuality;
+    uint8_t HasLastLinkQuality;
 
     /*
      * The WiFiCx-assigned port id for this adapter (0.118.0.0), cached from
@@ -325,20 +330,14 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * 0x9a7e0). Without that frame no NDIS_STATUS_DOT11_ASSOCIATION_
      * COMPLETION is ever raised and WlanSvc never leaves "associating".
      *
-     * ConnectReqIes caches the AssociationRequestVendorIE run the OS itself
-     * put in the connect task (the IEs it wants in the association request,
-     * RSNE included) -- the fallback body when firmware cannot report the
-     * real frames. AssocReq/RespFrame hold the frame BODIES handed to the
-     * association result: 802.11 fixed fields + IEs, IEs preferably from the
-     * firmware's own assoc_req_ies/assoc_resp_ies iovars (the exact frames
-     * on the air, brcmfmac brcmf_get_assoc_ies()). Single-writer: written on
-     * the connect path (handler) and consumed by the same connect's
-     * completion; 512 matches brcmfmac's WL_ASSOC_INFO_MAX.
+     * ConnectSecurityIe caches the security element selected for this task.
+     * AssocReq/RespFrame are the 802.11 fixed fields and IEs from firmware,
+     * with ConnectSecurityIe used to reconstruct the request when needed.
      */
-    uint16_t ConnectReqIesLength;
+    uint16_t ConnectSecurityIeLength;
     uint16_t AssocReqFrameLength;
     uint16_t AssocRespFrameLength;
-    uint8_t ConnectReqIes[256];
+    uint8_t ConnectSecurityIe[257];
     uint8_t AssocReqFrame[4u + 512u];
     uint8_t AssocRespFrame[6u + 512u];
 
@@ -386,9 +385,6 @@ NTSTATUS AppleBcmWifiWdiInitialize(
  */
 VOID AppleBcmWifiWdiPublishRadioCapabilities(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-VOID AppleBcmWifiWdiPublishRadioCapabilitiesWithBaseline(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
-    const struct apple_bcm_wifi_radio_caps *BaselineCaps);
 
 /* The whole of EvtWifiDeviceSendCommand. */
 VOID AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request);
