@@ -3200,24 +3200,8 @@ typedef struct _AGXW_ADAPTER {
      * between the clear and the wait. */
     KEVENT PriorEventRetirementEvent;
 
-    /* --- AgxwDirectFlushPolicy: the AttrIndex-2 coherency experiment -------
-     * 0 (absent, the shipped default) cleans every direct page named by the
-     * declared read set, exactly as today. 1 skips ONLY that clean, still
-     * counting the pages, so a boot can measure what the whole-device advisory
-     * flush actually costs and whether anything breaks without it.
-     *
-     * The question this exists to settle is not answerable from the source:
-     * AppleAgxWddmCaps.c asserts AttrIndex 2 is not a coherent cache domain
-     * (CacheCoherentMemorySupported = 0), ZEROCOPY-DESIGN.md asserts AGX
-     * shared mappings are IO-coherent with CPU caches, and Linux runs the same
-     * silicon with bo_sync_for_device registered as a no-op. The driver's own
-     * firmware ring is CPU-cached and GPU AttrIndex 2 with nothing but a memory
-     * barrier, and every successful submit reads it coherently.
-     *
-     * Shadow copies, attachment retention, writeback publication and the
-     * per-page USC and plan syncs are all untouched by this knob: it isolates
-     * the whole-device advisory read set and nothing else. Never flip the
-     * default on reasoning alone -- only on a measured boot. */
+    /* -1 selects the hardware default after identification. An explicit
+     * 0 forces publication, 1 allows skipping direct write-back cleans. */
     volatile LONG TunableDirectFlushPolicy;
 
     /* --- v107 batched direct-page cache maintenance window ----------------
@@ -4299,7 +4283,22 @@ typedef struct _AGXW_ADAPTER {
     /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
     ULONG NonPrimaryCpuVisibleShadowCount;
     ULONG NonPrimaryCpuVisibleShadowPad;
+    /* G13 GPU-authoritative shadow pages (AgxwAllocationShadowGpuAuthoritative):
+     * source gathers skipped after bind, and shadow write-backs to still-mapped
+     * source PFNs when VidMm consumes them again. */
+    volatile LONG64 AllocationShadowGpuAuthCopyInSkips;
+    volatile LONG64 AllocationShadowGpuAuthPublishes;
+    KSPIN_LOCK DisplayVsyncTimerLock;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+/* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
+ * here, after handoff, so cold start and retained restart agree. */
+static __forceinline BOOLEAN AgxwSkipDirectFlush(PAGXW_ADAPTER Adapter)
+{
+    LONG policy = InterlockedCompareExchange(&Adapter->TunableDirectFlushPolicy, 0, 0);
+    return policy < 0 ? Adapter->Identity.gpu_generation != AGXW_T6000_GPU_GENERATION
+                      : policy != 0;
+}
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
 {
@@ -4719,8 +4718,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
  * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
  * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
- * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c040u,
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad;
+ * -> 0x5c050 (+0x10) for AllocationShadowGpuAuth* (G13 stale-shadow fix);
+ * -> 0x5c058 (+0x08) for DisplayVsyncTimerLock. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c058u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
@@ -5523,6 +5524,11 @@ NTSTATUS AgxwG17InitializeLocalPool(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwMemoryPagingTransferLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
+/* Pair under DeviceLock across the write phase of an aperture fill. */
+NTSTATUS AgxwMemoryPagingMergeFillLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE Handle,
+    uint64_t Offset, uint64_t Size, BOOLEAN ToSource,
+    _Out_opt_ BOOLEAN *Found);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
 NTSTATUS AgxwMemoryPagingFillLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -6013,6 +6019,12 @@ NTSTATUS AgxwValidateAllocationShadowReferenceForSubmissionLocked(
  * -- and had no callers left once the per-reference token path landed. Deleted
  * rather than left dormant: they were one accidental call away from
  * reintroducing a cost the tree already knows is fatal. */
+BOOLEAN AgxwShadowGateAborted(
+    _In_opt_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwTryAcquireAllocationShadowSubmission(
+    _Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwWakeAllocationShadowWaiters(
+    _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwAcquireAllocationShadowSubmission(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwReleaseAllocationShadowSubmission(
@@ -6153,6 +6165,7 @@ VOID AgxwDereferenceDisplayAllocation(
  * released with the other adapter-lifetime windows. Defined in Submit.c where
  * the buffer types are visible. */
 VOID AgxwSubmitScratchProvision(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwSubmitResolutionInvalidateLocked(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwSubmitScratchRelease(_Inout_ PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwDisplaySeedScanoutPagesLocked(
@@ -6741,6 +6754,12 @@ NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress,
     _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalExLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut,
+    _Out_opt_ BOOLEAN *IsCanonicalDirectScanoutOut,
+    _Out_opt_ SIZE_T *PageIndexOut);
 VOID AgxwReleasePrimaryWriteAllocationLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ PAGXW_ALLOCATION Allocation,
@@ -6756,6 +6775,13 @@ NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalExLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress,
+    _Out_opt_ BOOLEAN *IsCanonicalDirectScanoutOut,
+    _Out_opt_ PAGXW_ALLOCATION *AllocationOut,
+    _Out_opt_ SIZE_T *PageIndexOut);
 NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
@@ -6925,6 +6951,8 @@ int AgxwQueueCompletionNotificationBeginLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ struct agxw_completion_store *CompletionStore,
     _Out_ struct agxw_completion_notification *Notification);
+BOOLEAN AgxwQueueHasPendingCompletionOutcomeLocked(
+    _In_ PAGXW_ADAPTER Adapter);
 int AgxwQueueCompletionNotificationCommitLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ struct agxw_completion_store *CompletionStore,

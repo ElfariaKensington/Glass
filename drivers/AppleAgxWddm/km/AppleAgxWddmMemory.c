@@ -54,6 +54,47 @@ BOOLEAN AgxwAllocationOwnsCanonicalBacking(
            (Allocation->DirectScanout || Allocation->ScanoutDonor);
 }
 
+/* T6000/G13 v6 Honeykrisp sends no GPU write set for non-primary memory: the
+ * attachment hints are AGX3/G18G-only and the v6 primary-write set is kept
+ * for primaries only. So no G13 shadow page is ever marked gpu_dirty, and the
+ * next submit's read-set sync gathered VidMm's 4 KiB pages over completed GPU
+ * output. A GPU-only allocation has no CPU writer (no Lock), so after the
+ * bind-time gather its native shadow holds the authoritative bytes. Without
+ * this, shared DComp/XAML surfaces that spilled to the aperture reverted to
+ * old contents (an atlas icon slot showing old "User" text, black boxes,
+ * missing card headers). Kept separate from gpu_dirty: a dirty page refuses
+ * unbind, and this state must not. */
+BOOLEAN AgxwAllocationShadowGpuAuthoritative(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    const struct ntasi_agx_bo_shadow_page *Page)
+{
+    return Adapter != NULL && Allocation != NULL && Page != NULL &&
+           AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13 &&
+           Allocation->Plan.cpu_visible == 0u &&
+           Allocation->Plan.primary == 0u &&
+           !AgxwAllocationOwnsCanonicalBacking(Allocation) &&
+           Page->bound != 0u &&
+           Page->source_count == NTASI_AGX_BO_SHADOW_MAX_SUBPAGES &&
+           Page->cpu_authoritative == 0u;
+}
+
+/* A GPU-authoritative shadow may be written back only while VidMm still maps
+ * the exact source PFNs to this allocation; a recycled PFN must never be
+ * written (0x133). DeviceLock is held. */
+BOOLEAN AgxwAllocationShadowCanPublishLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+{
+    return Record != NULL && Record->Allocation == Allocation &&
+           Record->Alias.Mdl != NULL &&
+           AgxwAllocationShadowGpuAuthoritative(
+               Adapter, Allocation, &Record->Page) &&
+           AgxwAllocationSourcePagesMapped(
+               Adapter, Allocation, Record->Page.source_pa) &&
+           AgxwMemorySourceAliasMatches(
+               &Record->Alias, Record->Page.source_pa);
+}
+
 static BOOLEAN AgxwResourceValid(const AGXW_RESOURCE *Resource,
                                   const PAGXW_ADAPTER Adapter)
 {
@@ -574,6 +615,7 @@ typedef struct _AGXW_LEAF_TRANSACTION_PAGE {
     BOOLEAN Valid;
     BOOLEAN WasBound;
     BOOLEAN OldDirty;
+    BOOLEAN OldGpuAuth;
     BOOLEAN SharedAliasExisting;
     BOOLEAN ReadOnly;
     PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord;
@@ -827,9 +869,11 @@ NTSTATUS AgxwAcquireBackingPool(
             agxw_backing_pool_v1_partition_local(
                 &header,
                 header.chip_id == AGXW_T6000_CHIP_ID
-                    ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
-                           ? header.data_size - UINT64_C(0x20000000)
-                           : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
+                    ? (header.data_size >= UINT64_C(0x80000000)
+                           ? header.data_size - UINT64_C(0x40000000)
+                           : (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
+                                  ? header.data_size - UINT64_C(0x20000000)
+                                  : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE))
                     : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
                 AGXW_BACKING_POOL_DONOR_RESERVE_PAGES,
                 &partition) != AGXW_BACKING_POOL_OK ||
@@ -857,9 +901,11 @@ NTSTATUS AgxwAcquireBackingPool(
     result = agxw_backing_pool_v1_partition_local(
         &header,
         header.chip_id == AGXW_T6000_CHIP_ID
-            ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
-                   ? header.data_size - UINT64_C(0x20000000)
-                   : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
+            ? (header.data_size >= UINT64_C(0x80000000)
+                   ? header.data_size - UINT64_C(0x40000000)
+                   : (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
+                          ? header.data_size - UINT64_C(0x20000000)
+                          : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE))
             : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
         AGXW_BACKING_POOL_DONOR_RESERVE_PAGES, &partition);
     if (result != AGXW_BACKING_POOL_OK ||
@@ -1557,6 +1603,12 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             }
             plan->WasBound = page->bound != 0u;
             plan->OldDirty = page->gpu_dirty != 0u;
+            /* A G13 GPU-only shadow holds the newest bytes; publish it to the
+             * old source before the binding retires. Phase 2 drops this for
+             * an exact REPLAY and proves the PFNs are still ours otherwise. */
+            plan->OldGpuAuth = !plan->OldDirty &&
+                AgxwAllocationShadowGpuAuthoritative(
+                    Adapter, allocation, page);
         }
         if (!plan->Valid || direct) {
             plan->Action = AGXW_LEAF_TRANSACTION_DIRECT;
@@ -1613,6 +1665,14 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
 
         if (plan->Action == AGXW_LEAF_TRANSACTION_REPLAY)
             continue;
+        if (plan->OldGpuAuth) {
+            /* Publish only to PFNs VidMm still maps to this allocation; a
+             * detached source has already been consumed (TRANSFER published
+             * it) and must never be written again. */
+            plan->OldGpuAuth = AgxwAllocationShadowCanPublishLocked(
+                Adapter, allocation, plan->OldRecord);
+            plan->OldDirty = plan->OldGpuAuth;
+        }
         status = AgxwLeafTransactionValidateOldBindingLocked(Adapter, plan);
         if (!NT_SUCCESS(status))
             goto fail;
@@ -1666,7 +1726,7 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             goto fail;
         }
         if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
-             source[0].read_only != 0u) &&
+             (AgxwUsesAgx3Backend(Adapter) && source[0].read_only != 0u)) &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(
                 &plan->PreparedRecord->Page) !=
                 NTASI_AGX_BO_BACKING_OK) {
@@ -2028,7 +2088,7 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
             uint8_t old_auth = page->cpu_authoritative;
             uint8_t new_auth =
                 ((plan->DriverProtection & AGXW_VAPROT_USC) != 0u ||
-                 plan->ReadOnly) ? 1u : 0u;
+                 (AgxwUsesAgx3Backend(adapter) && plan->ReadOnly)) ? 1u : 0u;
             page->cpu_authoritative = new_auth;
             if (old_auth == 0u && new_auth != 0u)
                 AgxwCpuAuthShadowAddLocked(
@@ -2046,9 +2106,14 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                  * ownership bit directly makes commit mechanically no-fail;
                  * calling the validating portable transition here would
                  * reintroduce a fallible operation after publication starts. */
-                page->gpu_dirty = 0u;
-                (VOID)InterlockedDecrement(
-                    &adapter->AllocationShadowDirtyPages);
+                if (page->gpu_dirty != 0u) {
+                    page->gpu_dirty = 0u;
+                    (VOID)InterlockedDecrement(
+                        &adapter->AllocationShadowDirtyPages);
+                }
+                if (plan->OldGpuAuth)
+                    (VOID)InterlockedIncrement64(
+                        &adapter->AllocationShadowGpuAuthPublishes);
             }
             AgxwMemoryShadowLookupRemoveCommittedLocked(
                 adapter, old_record);
@@ -2432,6 +2497,12 @@ static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
         return FALSE;
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
         return FALSE;
+    if (AgxwAllocationShadowGpuAuthoritative(
+            Adapter, Allocation, &record->Page)) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowGpuAuthCopyInSkips);
+        return FALSE;
+    }
     if (!AgxwMemorySourceAliasMatches(&record->Alias, record->Page.source_pa))
         return FALSE;
     backing = AgxwMemoryShadowBackingAt(Allocation, PageIndex);
@@ -3801,8 +3872,7 @@ NTSTATUS AgxwReadRetentionSnapshotStagePublicationRangeLocked(
                 }
             }
         } else if (page->cache_class == AGXW_DIRECT_CACHE_WRITEBACK) {
-            status = InterlockedCompareExchange(
-                         &Adapter->TunableDirectFlushPolicy, 0, 0) != 0
+            status = AgxwSkipDirectFlush(Adapter)
                          ? STATUS_SUCCESS
                          : AgxwDirectFlushRunAdd(
                                Adapter, FlushRun, page->physical);
@@ -4186,10 +4256,12 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalExLocked(
     PAGXW_ADAPTER Adapter,
     uint64_t PhysicalAddress,
-    PAGXW_ALLOCATION *AllocationOut)
+    PAGXW_ALLOCATION *AllocationOut,
+    BOOLEAN *IsCanonicalDirectScanoutOut,
+    SIZE_T *PageIndexOut)
 {
     AGXW_ALLOCATION *allocation = NULL;
     SIZE_T page_index = 0u;
@@ -4198,6 +4270,10 @@ NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
 
     if (AllocationOut != NULL)
         *AllocationOut = NULL;
+    if (IsCanonicalDirectScanoutOut != NULL)
+        *IsCanonicalDirectScanoutOut = FALSE;
+    if (PageIndexOut != NULL)
+        *PageIndexOut = 0u;
     if (Adapter == NULL || AllocationOut == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
@@ -4219,7 +4295,24 @@ NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
         return STATUS_INTEGER_OVERFLOW;
     }
     *AllocationOut = allocation;
+    if (IsCanonicalDirectScanoutOut != NULL) {
+        *IsCanonicalDirectScanoutOut =
+            (AgxwAllocationOwnsCanonicalBacking(allocation) &&
+             allocation->Plan.cpu_visible == 0u) ? TRUE : FALSE;
+    }
+    if (PageIndexOut != NULL)
+        *PageIndexOut = page_index;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    uint64_t PhysicalAddress,
+    PAGXW_ALLOCATION *AllocationOut)
+{
+    return AgxwRetainPrimaryWriteAllocationByPhysicalExLocked(
+        Adapter, PhysicalAddress, AllocationOut, NULL, NULL);
 }
 
 _Use_decl_annotations_
@@ -4700,6 +4793,45 @@ NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
 
 
 _Use_decl_annotations_
+BOOLEAN AgxwShadowGateAborted(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->Stopping)
+        return TRUE;
+    return InterlockedCompareExchange(&Adapter->PagingPoisoned, 0, 0) != 0 ||
+           InterlockedCompareExchange(&Adapter->CompletionPoisoned, 0, 0) != 0 ||
+           InterlockedCompareExchange(&Adapter->MailboxQuiescing, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwTryAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || AgxwShadowGateAborted(Adapter))
+        return FALSE;
+    if (InterlockedCompareExchange(
+            &Adapter->AllocationShadowSubmissionOwned, 1, 0) != 0)
+        return FALSE;
+    /* Clear the SynchronizationEvent while we are the sole owner so a later
+     * blocking waiter sleeps until our matching release signals it. */
+    (VOID)KeResetEvent(&Adapter->AllocationShadowSubmissionEvent);
+    (VOID)InterlockedIncrement(&Adapter->AllocationShadowGateAcquireCount);
+    if (InterlockedCompareExchange(
+            &Adapter->AllocationShadowGateHighWater, 0, 0) < 1) {
+        (VOID)InterlockedExchange(
+            &Adapter->AllocationShadowGateHighWater, 1);
+    }
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AgxwWakeAllocationShadowWaiters(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    (VOID)KeSetEvent(
+        &Adapter->AllocationShadowSubmissionEvent, IO_NO_INCREMENT, FALSE);
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
 {
     LARGE_INTEGER timeout;
@@ -4711,7 +4843,11 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
     }
     timeout.QuadPart = AGXW_ALLOCATION_SHADOW_WAIT_100NS;
     for (;;) {
-        if (Adapter->Stopping) {
+        if (AgxwShadowGateAborted(Adapter)) {
+            /* Cascade-wake any concurrent waiters on this SynchronizationEvent
+             * so TDR/stop drains transient owners immediately instead of
+             * stalling until the 15 s gate timeout expires. */
+            AgxwWakeAllocationShadowWaiters(Adapter);
             return STATUS_DEVICE_REMOVED;
         }
         if (KeReadStateEvent(
@@ -4724,6 +4860,10 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
             KernelMode, FALSE, &timeout);
         if (!NT_SUCCESS(status)) {
             return status;
+        }
+        if (AgxwShadowGateAborted(Adapter)) {
+            AgxwWakeAllocationShadowWaiters(Adapter);
+            return STATUS_DEVICE_REMOVED;
         }
         if (InterlockedCompareExchange(
                 &Adapter->AllocationShadowSubmissionOwned, 1, 0) == 0) {
@@ -4764,6 +4904,13 @@ VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
         (VOID)KeSetEvent(
             &Adapter->AllocationShadowSubmissionEvent, IO_NO_INCREMENT,
             FALSE);
+        if (!AgxwShadowGateAborted(Adapter) &&
+            (InterlockedCompareExchange(
+                 &Adapter->PreemptHeldSubmitCount, 0, 0) > 0 ||
+             InterlockedCompareExchange(
+                 &Adapter->FenceDependencyPendingCount, 0, 0) > 0)) {
+            (void)AgxwCompletionKickSchedulerWorker(Adapter);
+        }
     }
 }
 
@@ -7005,6 +7152,22 @@ NTSTATUS AgxwDescribeAllocation(
     return status;
 }
 
+/* The runtime can destroy the resource as soon as DestroyAllocation
+ * returns, including when backing retirement must be retried later. */
+static VOID AgxwDetachAllocationResourceLocked(
+    PAGXW_ADAPTER adapter, AGXW_ALLOCATION *allocation)
+{
+    AGXW_RESOURCE *resource = allocation->Resource;
+
+    if (resource != NULL && AgxwResourceValid(resource, adapter)) {
+        if (resource->Allocation == allocation)
+            resource->Allocation = NULL;
+        if (resource->SecondAllocation == allocation)
+            resource->SecondAllocation = NULL;
+    }
+    allocation->Resource = NULL;
+}
+
 _Use_decl_annotations_
 /* Retire one allocation's backing under DeviceLock.
  *
@@ -7088,17 +7251,8 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
     (VOID)InterlockedExchangeAdd(
         &adapter->AllocationFallbackCapacity,
         -(LONG)allocation->ShadowPageCount);
-    if (allocation->Resource != NULL &&
-        AgxwResourceValid(allocation->Resource, adapter) &&
-        allocation->Resource->Allocation == allocation) {
-        allocation->Resource->Allocation = NULL;
-    } else if (allocation->Resource != NULL &&
-               AgxwResourceValid(allocation->Resource, adapter) &&
-               allocation->Resource->SecondAllocation == allocation) {
-        allocation->Resource->SecondAllocation = NULL;
-    }
+    AgxwDetachAllocationResourceLocked(adapter, allocation);
     allocation->Magic = 0;
-    allocation->Resource = NULL;
     allocation->Next = NULL;
     return STATUS_SUCCESS;
 }
@@ -7119,8 +7273,8 @@ static BOOLEAN AgxwAllocationQuiescentLocked(const AGXW_ALLOCATION *allocation)
 
 /* Reclaim allocations whose destroy was deferred and whose last reference has
  * since dropped. Runs the retirement under DeviceLock, finishes each teardown
- * outside it, and stops at the first entry that cannot retire so a permanently
- * wedged record cannot spin this loop. */
+ * outside it. A failed validation leaves the list intact. Skip that entry
+ * and stop when a complete pass makes no progress. */
 VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -7144,8 +7298,8 @@ VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
             if (NT_SUCCESS(AgxwRetireAllocationBackingLocked(
                     Adapter, candidate))) {
                 victim = candidate;
+                break;
             }
-            break;
         }
         if (victim != NULL) {
             (VOID)InterlockedDecrement(
@@ -7261,16 +7415,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                     &allocation->DisplayReferenceCount, 0, 0) != 0) {
                 request_display_reap = TRUE;
             }
-            if (allocation->Resource != NULL &&
-                AgxwResourceValid(allocation->Resource, adapter) &&
-                allocation->Resource->Allocation == allocation) {
-                allocation->Resource->Allocation = NULL;
-            } else if (allocation->Resource != NULL &&
-                       AgxwResourceValid(allocation->Resource, adapter) &&
-                       allocation->Resource->SecondAllocation == allocation) {
-                allocation->Resource->SecondAllocation = NULL;
-            }
-            allocation->Resource = NULL;
+            AgxwDetachAllocationResourceLocked(adapter, allocation);
             AgxwMemoryUnlock(adapter);
             if (request_display_reap) {
                 (VOID)InterlockedExchange(
@@ -7298,6 +7443,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
             }
+            AgxwDetachAllocationResourceLocked(adapter, allocation);
             if (InterlockedCompareExchange(
                     &allocation->DisplayReferenceCount, 0, 0) != 0) {
                 request_display_reap = TRUE;

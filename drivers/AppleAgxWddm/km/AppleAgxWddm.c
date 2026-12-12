@@ -2770,6 +2770,7 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
         &adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    AgxwWakeAllocationShadowWaiters(adapter);
 
     if (failClosedRetry)
         return AgxwFinishFailClosedPnpStop(adapter);
@@ -3079,12 +3080,12 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
     if (Adapter->DisplayVsyncTimer != NULL)
         (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
     if (WaitVsyncWorker) {
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncRundownCompleted, 1, 0) == 0)
+            ExWaitForRundownProtectionRelease(&Adapter->DisplayVsyncRundown);
         vsyncTimer = Adapter->DisplayVsyncTimer;
         Adapter->DisplayVsyncTimer = NULL;
         if (vsyncTimer != NULL)
             (VOID)ExDeleteTimer(vsyncTimer, TRUE, TRUE, NULL);
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncRundownCompleted, 1, 0) == 0)
-            ExWaitForRundownProtectionRelease(&Adapter->DisplayVsyncRundown);
     }
     AppleDisplayLibraryQuiesceChildConnect(&Adapter->Display);
     if (InterlockedExchange(&Adapter->DisplayScanoutCallbackRegistered, 0) != 0 &&
@@ -4163,6 +4164,10 @@ static NTSTATUS AgxwPrepareInPlaceTdrBoundary(PAGXW_ADAPTER Adapter)
     AgxwNoteFirmwareDown(Adapter);
     Adapter->FirmwareState.recovery_required = 1u;
     KeMemoryBarrier();
+    /* Any submit/paging thread parked on the shadow writeback gate holds
+     * SubmissionPublicationInFlight while waiting. Wake it now that poison and
+     * MailboxQuiescing are visible so transient owners unwind before TDR polls. */
+    AgxwWakeAllocationShadowWaiters(Adapter);
 
     /* A worker or publication that crossed its entry gate before poison owns
      * memory the halted-boundary callback must retire.  Wait only on bounded,
@@ -4426,6 +4431,7 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
     (VOID)InterlockedExchange(&Adapter->LifecycleOwnerMask, 0);
     (VOID)InterlockedExchange(&Adapter->LifecycleOwnerPolls, 0);
     KeMemoryBarrier();
+    AgxwWakeAllocationShadowWaiters(Adapter);
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return FALSE;
@@ -4513,6 +4519,7 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
      * Neither software owner may turn a proven hardware stop into VIDEO_TDR_
      * FAILURE: retain all completion/backing ledgers, leave every producer
      * poisoned, and defer logical abandonment until those owners unwind. */
+    AgxwWakeAllocationShadowWaiters(Adapter);
     for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
         ownerMask = AgxwTdrTransientOwnerMask(Adapter);
         if (ownerMask == 0u) {
@@ -5302,6 +5309,7 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
     if (AgxwTdrUsesG17Handler(adapter))
         return AgxwG17RenderTimeout(adapter, FALSE);
     if (adapter != NULL) {
+        (void)InterlockedIncrement64(&adapter->SubmitResolutionScratchEpoch);
         /* Persist callback entry before any firmware/MMIO/locking work.  The
          * distinct stage plus PENDING status makes a crash inside recovery
          * distinguishable from both the previous boot's record and a helper
@@ -5374,77 +5382,114 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
 }
 
 _Use_decl_annotations_
-/*
- * Full GPU restart after a fail-stop: rebuild the initdata graph, restart the
- * ASC CPU, and re-boot the firmware.
- *
- * WHY THIS EXISTS. Recovery here used to end at fail-stop and return
- * STATUS_DEVICE_HARDWARE_ERROR, and failing DxgkDdiRestartFromTimeout is a
- * guaranteed 0x116 bugcheck -- so EVERY unrecoverable timeout took the whole
- * machine down. Measured on J414s: the firmware never reports halted
- * (halted_at_entry=0 after poll_count=100000), so the halt/resume handshake
- * that AgxwTryInPlaceTdrRecovery depends on can never start, and the fail-stop
- * path was therefore reached on every single TDR.
- *
- * Asahi Linux does NOT solve this either -- its recovery is the same
- * halt/resume handshake (gpu.rs `fn recover`), it waits only 100 ms, and when
- * the firmware will not halt it logs "Cannot recover" and wedges. What saves
- * Asahi is that Linux survives a dead GPU; Windows does not survive a failed
- * RestartFromTimeout.
- *
- * These three steps do not need the firmware to cooperate: the ASC has already
- * been physically stopped, so this boots it again from scratch. All three
- * functions already existed, fully implemented, with ZERO callers -- along
- * with the stage constants below, which were likewise never emitted. The
- * ordering is fixed by their own preconditions:
- *
- *   RebuildRetainedGraph   requires AscCpuStarted == FALSE  (ASC stopped)
- *   RestartAscCpuRetained  requires AscCpuStarted == FALSE, TdrDmaQuiesced
- *   RestartFirmwareRetained requires AscCpuStarted == TRUE  (ASC running)
- *
- * Each records its stage first, so a failure is attributable from the
- * persisted diagnostics rather than needing a live debugger: the last stage
- * observed in tdr_recovery_stage names the step that refused.
- *
- * Every step self-checks its preconditions and returns
- * STATUS_INVALID_DEVICE_STATE rather than acting on a state it does not own,
- * so attempting this is safe even when the adapter is too far gone; the caller
- * falls back to the previous fail-stop error in that case.
- */
+/* Restart only after verified STOP and complete logical abandonment. Keep
+ * scheduler admission closed through the fresh firmware and queue handoff.
+ * A START readback alone cannot prove the ASC has booted a new epoch. */
 static NTSTATUS AgxwTryFullGpuRestart(PAGXW_ADAPTER Adapter)
 {
     NTSTATUS status;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
+    if (!Adapter->Started || !Adapter->HardwarePrepared ||
+        Adapter->Stopping || Adapter->PnpRetainedStop ||
+        Adapter->AscCpuStarted || Adapter->FirmwareBooted ||
+        Adapter->InitdataPublished ||
+        InterlockedCompareExchange(&Adapter->AdapterWedged, 0, 0) ||
+        !InterlockedCompareExchange(&Adapter->TdrDmaQuiesced, 0, 0) ||
+        InterlockedCompareExchange(&Adapter->TdrDeferredAbandon, 0, 0) ||
+        InterlockedCompareExchange(&Adapter->AcceptedSubmissionCount, 0, 0) ||
+        InterlockedCompareExchange(&Adapter->SubmissionPublicationInFlight, 0, 0) ||
+        !InterlockedCompareExchange(&Adapter->MailboxQuiescing, 0, 0) ||
+        !(InterlockedCompareExchange(&Adapter->MailboxWorkQueued, 0, 0) &
+          AGXW_MAILBOX_WORK_CLOSED) ||
+        !InterlockedCompareExchange(&Adapter->PagingPoisoned, 0, 0) ||
+        !InterlockedCompareExchange(&Adapter->CompletionPoisoned, 0, 0) ||
+        !InterlockedCompareExchange(&Adapter->MailboxPoisoned, 0, 0) ||
+        !AgxwTdrTransientOwnersIdle(Adapter))
+        return STATUS_INVALID_DEVICE_STATE;
 
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_GRAPH);
+    /* RTKit buffer release takes DeviceLock internally. */
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_PREPARE_RTKIT);
+    status = AgxwPrepareRtkitRetainedRestart(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_GRAPH);
     status = AgxwFirmwareRebuildRetainedGraph(Adapter);
     if (!NT_SUCCESS(status))
         return status;
 
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_QUEUE);
+    status = AgxwQueueRebuildRetainedFirmwareEpochLocked(Adapter);
+    if (NT_SUCCESS(status)) {
+        (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                                  AGXW_TDR_RECOVERY_STAGE_ASC_REPLAY_UAT);
+        status = AgxwReplayRetainedUatEpochLocked(Adapter);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status))
+        return status;
+
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_PROOF);
     status = AgxwRestartAscCpuRetained(Adapter);
     if (!NT_SUCCESS(status))
-        return status;
-
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE);
+        goto fail_closed;
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_WAIT_UAT);
+    status = AgxwWaitForFreshUatFirmwareMagic(Adapter);
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE);
     status = AgxwRestartFirmwareRetained(Adapter);
     if (!NT_SUCCESS(status))
-        return status;
+        goto fail_closed;
 
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_LIVE);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_RESTART_PUBLISH);
+    if (InterlockedCompareExchange(&Adapter->MailboxOverflow, 0, 0) ||
+        InterlockedCompareExchange(&Adapter->MailboxPoisoned, 0, 0) ||
+        Adapter->Stopping || !Adapter->Started) {
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+    } else {
+        status = AgxwQueuePublishRetainedFirmwareEpochLocked(Adapter);
+    }
+    if (NT_SUCCESS(status)) {
+        (void)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
+        (void)InterlockedExchange(&Adapter->CompletionPoisoned, 0);
+        (void)InterlockedExchange(&Adapter->PagingPoisoned, 0);
+        (void)InterlockedIncrement(&Adapter->TdrRecoveryFallbackSuccesses);
+        (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                                  AGXW_TDR_RECOVERY_STAGE_LIVE);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    AgxwMailboxOpen(Adapter);
     return STATUS_SUCCESS;
+
+fail_closed:
+    (void)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    if (Adapter->AscCpuStarted && !NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter))) {
+        (void)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    AgxwNoteFirmwareDown(Adapter);
+    Adapter->FirmwareState.recovery_required = 1u;
+    return status;
 }
 
+_Use_decl_annotations_
 static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
@@ -5527,33 +5572,14 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
         if (NT_SUCCESS(restartStatus)) {
             status = STATUS_SUCCESS;
         } else {
-            /*
-             * WEDGE, DO NOT BUGCHECK.
-             *
-             * Failing this DDI is a guaranteed 0x116 VIDEO_TDR_ERROR: dxgkrnl
-             * takes the whole machine down because ONE adapter could not
-             * recover. That is the wrong trade while GPU hot restart is
-             * unsolved -- and it is unsolved everywhere, not just here: Asahi
-             * Linux has no coprocessor restart for the GPU at all, and seven
-             * restart strategies tried at m1n1 level all fail at the firmware
-             * boot handshake (see the agx_restart_cycle experiment).
-             *
-             * Linux's behaviour in exactly this situation is to log
-             * "Cannot recover" and leave the GPU wedged while the OS keeps
-             * running. Report success so dxgkrnl does the same: the adapter
-             * stays dead, work submitted to it fails, Windows eventually stops
-             * using it and the device node reports a problem -- all of which
-             * are recoverable by the user and, critically, leave the session
-             * ALIVE so the wedge can actually be investigated. Bugchecking
-             * destroys the evidence and costs a reboot per occurrence.
-             *
-             * AdapterWedged is sticky and is published in the persisted
-             * diagnostics, so a wedged adapter is never mistaken for a healthy
-             * one in a later measurement.
-             */
+            /* Keep the existing fail-stop DDI policy, but persist the
+             * restart error instead of replacing it with DDI success. */
             (void)InterlockedExchange(&adapter->AdapterWedged, 1);
             AgxwNoteFirmwareDown(adapter);
-            status = STATUS_SUCCESS;
+            (void)InterlockedExchange(
+                &adapter->TdrRecoveryRestartStatus, (LONG)restartStatus);
+            AgxwPersistTdrPagingDiagnostics(adapter);
+            return STATUS_SUCCESS;
         }
     }
     if (adapter != NULL)

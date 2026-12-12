@@ -4834,6 +4834,14 @@ NTSTATUS AgxwQueueCaptureCompletionProgressLocked(
         (Transaction != NULL &&
          Transaction->state != AGXW_COMPLETION_TRANSACTION_PREPARED))
         return STATUS_INVALID_PARAMETER;
+    /* Routine FLAG completions do not need to flush/read uncached MmNonCached
+     * firmware channel state under exclusive DeviceLock unless full capture
+     * diagnostics (level >= 2) are enabled. Always capture faults/timeouts/stalls. */
+    if (!AgxwDiagnosticsCaptureEnabled(Adapter) &&
+        Transaction != NULL &&
+        Transaction->drain.result.kind == NTASI_AGX_EVENT_FLAG) {
+        return STATUS_SUCCESS;
+    }
 
     if (Transaction != NULL) {
         (void)InterlockedExchange(&Adapter->CompletionEventKind,
@@ -5041,6 +5049,31 @@ int AgxwQueueCompletionNotificationBeginLocked(
         return AGXW_COMPLETION_ERR_POISONED;
     return agxw_completion_notification_begin(
         &state->SubmissionStore, CompletionStore, Notification);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwQueueHasPendingCompletionOutcomeLocked(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_QUEUE_BACKEND_STATE state;
+    uint32_t index;
+
+    if (Adapter == NULL)
+        return FALSE;
+    state = Adapter->QueueBackendState;
+    if (state == NULL || !state->Enabled)
+        return FALSE;
+    /* Only test presence here. Notification begin selects the oldest token
+     * and must see stale generations as errors, not an empty queue. Avoid
+     * copying the sync payload or scanning past the first terminal record. */
+    for (index = 0u; index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; index++) {
+        const struct ntasi_agx_queue_record *record =
+            &state->SubmissionStore.records[index];
+
+        if (record->state == NTASI_AGX_QUEUE_RECORD_RETIRED ||
+            record->state == NTASI_AGX_QUEUE_RECORD_FAILED)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 _Use_decl_annotations_
@@ -6359,23 +6392,42 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalExLocked(
     PAGXW_ADAPTER Adapter,
     PAGXW_SUBMIT_BACKING Backing,
-    uint64_t PhysicalAddress)
+    uint64_t PhysicalAddress,
+    BOOLEAN *IsCanonicalDirectScanoutOut,
+    PAGXW_ALLOCATION *AllocationOut,
+    SIZE_T *PageIndexOut)
 {
     PAGXW_ALLOCATION allocation = NULL;
+    BOOLEAN is_canonical = FALSE;
+    SIZE_T page_index = 0u;
     NTSTATUS status;
     uint32_t index;
 
+    if (IsCanonicalDirectScanoutOut != NULL)
+        *IsCanonicalDirectScanoutOut = FALSE;
+    if (AllocationOut != NULL)
+        *AllocationOut = NULL;
+    if (PageIndexOut != NULL)
+        *PageIndexOut = 0u;
     if (Adapter == NULL || Backing == NULL)
         return STATUS_INVALID_PARAMETER;
-    status = AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
-        Adapter, PhysicalAddress, &allocation);
-    if (status == STATUS_NOT_FOUND || allocation == NULL)
+    status = AgxwRetainPrimaryWriteAllocationByPhysicalExLocked(
+        Adapter, PhysicalAddress, &allocation, &is_canonical, &page_index);
+    if (status == STATUS_NOT_FOUND)
         return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))
         return status;
+    if (allocation == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (IsCanonicalDirectScanoutOut != NULL)
+        *IsCanonicalDirectScanoutOut = is_canonical;
+    if (AllocationOut != NULL)
+        *AllocationOut = allocation;
+    if (PageIndexOut != NULL)
+        *PageIndexOut = page_index;
     for (index = 0u; index < Backing->PrimaryWriteCount; index++) {
         if (Backing->PrimaryWriteAllocations[index] == allocation) {
             AgxwReleasePrimaryWriteAllocationLocked(Adapter, allocation, FALSE);
@@ -6388,6 +6440,16 @@ NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
     }
     Backing->PrimaryWriteAllocations[Backing->PrimaryWriteCount++] = allocation;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_SUBMIT_BACKING Backing,
+    uint64_t PhysicalAddress)
+{
+    return AgxwQueueSubmitBackingRetainPrimaryWritePhysicalExLocked(
+        Adapter, Backing, PhysicalAddress, NULL, NULL, NULL);
 }
 
 _Use_decl_annotations_

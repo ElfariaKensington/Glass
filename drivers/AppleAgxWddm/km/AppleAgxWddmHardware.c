@@ -24,7 +24,6 @@
 #define AGXW_OS_RANGE_POOL_TAG 'CWGA'
 #define AGXW_MAX_OS_PHYSICAL_RANGES 4096u
 #define AGXW_ASC_POLL_LIMIT 200000u
-#define AGXW_ASC_STALE_DRAIN_LIMIT 4096u
 #define AGXW_SGX_START_POKE_OFFSET UINT64_C(0xd14000)
 #define AGXW_SGX_START_POKE_VALUE UINT32_C(0x70001)
 #define AGXW_SGX_ID_VERSION UINT64_C(0xd04000)
@@ -1492,7 +1491,7 @@ static uint32_t AgxwAscMailboxRead32(void *Context, uint32_t Offset)
          * one raw message directly so the synchronous HELLO handshake cannot
          * be converted into 200,000 fabricated EMPTY reads. This path is
          * closed before boot returns and is never available at runtime. */
-        if (InterlockedCompareExchange(
+        if (!adapter->Started && InterlockedCompareExchange(
                 &adapter->MailboxBootPolling, 0, 0) != 0 &&
             AgxwMailboxReceiveRaw(
                 adapter, &adapter->MailboxReplayMessage)) {
@@ -1934,15 +1933,44 @@ static int32_t AgxwReleaseAscCpu(void *Context)
     return 0;
 }
 
+typedef struct {
+    PAGXW_ADAPTER Adapter;
+    volatile ULONG *A2i;
+    volatile ULONG *I2a;
+} AGXW_ASC_RESTART_SYNC;
+
+/* Vector zero owns both RECV registers, including while ASC is stopped.
+ * Require its stale tail to be empty. Publish receive ownership in the same
+ * interrupt exclusion interval as START so the first HELLO cannot be lost. */
+static BOOLEAN AgxwStartRetainedAscSynchronized(PVOID Context)
+{
+    AGXW_ASC_RESTART_SYNC *sync = (AGXW_ASC_RESTART_SYNC *)Context;
+    PAGXW_ADAPTER adapter = sync->Adapter;
+
+    if (adapter->AscCpuStarted ||
+        !InterlockedCompareExchange(&adapter->MailboxQuiescing, 0, 0) ||
+        (READ_REGISTER_ULONG(sync->A2i) & NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u ||
+        (READ_REGISTER_ULONG(sync->I2a) & NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
+        return FALSE;
+    (VOID)InterlockedExchange(&adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    ntasi_asc_cpu_start(&adapter->AscTransport);
+    if (!ntasi_asc_cpu_running(&adapter->AscTransport)) {
+        ntasi_asc_cpu_stop(&adapter->AscTransport);
+        return FALSE;
+    }
+    adapter->AscCpuStarted = TRUE;
+    (VOID)InterlockedExchange(&adapter->MailboxOverflow, 0);
+    (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
+    return TRUE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
 {
-    volatile ULONG *a2i_control;
-    volatile ULONG *i2a_control;
-    volatile ULONG64 *i2a_receive0;
-    volatile ULONG64 *i2a_receive1;
-    uint32_t discarded;
-    int result;
+    AGXW_ASC_RESTART_SYNC sync;
+    BOOLEAN started = FALSE;
+    NTSTATUS status;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
@@ -1955,22 +1983,11 @@ NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
         AgxwSgxStartPoke(Adapter) == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* The verified ASC STOP cleared CPU_CONTROL.START while the outer GPU
-     * power transaction and SGX release poke remained continuously owned.
-     * Rebuild only the host ASC transport and assert START again.  RTKit points
-     * at this stable embedded address and its next boot must observe a fresh
-     * HELLO; no undocumented PMGR GFX/AFR reset is involved. */
-    RtlZeroMemory(&Adapter->AscTransport, sizeof(Adapter->AscTransport));
-    result = ntasi_asc_init_variant(
-        &Adapter->AscTransport, &AgxwAscOps, &ntasi_asc_hw_v4, Adapter,
-        AGXW_ASC_POLL_LIMIT);
-    if (result != NTASI_ASC_OK)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
-        RtlZeroMemory(&Adapter->AscTransport,
-                      sizeof(Adapter->AscTransport));
-        return STATUS_DEVICE_BUSY;
-    }
+    /* Keep the initialized transport intact while the stopped-ASC ISR
+     * still needs its MMIO accessors to deassert the mailbox line. */
+    if (Adapter->AscTransport.hw != &ntasi_asc_hw_v4 ||
+        ntasi_asc_cpu_running(&Adapter->AscTransport))
+        return STATUS_INVALID_DEVICE_STATE;
     Adapter->MailboxReplayActive = FALSE;
     Adapter->MailboxReplayConsumed = FALSE;
     RtlZeroMemory(&Adapter->MailboxReplayMessage,
@@ -1979,54 +1996,18 @@ NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->MailboxRingTail, 0);
     (VOID)InterlockedExchange(&Adapter->ApplicationRingHead, 0);
     (VOID)InterlockedExchange(&Adapter->ApplicationRingTail, 0);
-    (VOID)InterlockedExchange(&Adapter->MailboxOverflow, 0);
-    KeMemoryBarrier();
-
-    /* CPU_CONTROL.START is clear and every AP producer is poisoned.  Prove
-     * that no AP->IOP message survived the old epoch (there is no safe AP-side
-     * operation that can consume that FIFO), then discard the bounded stale
-     * IOP->AP tail while the stopped ASC cannot race us.  Otherwise an old
-     * message could be mistaken for the fresh RTKit HELLO below. */
-    a2i_control = (volatile ULONG *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.a2i_control, sizeof(*a2i_control));
-    i2a_control = (volatile ULONG *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(*i2a_control));
-    i2a_receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*i2a_receive0));
-    i2a_receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*i2a_receive1));
-    if (a2i_control == NULL || i2a_control == NULL ||
-        i2a_receive0 == NULL || i2a_receive1 == NULL)
+    sync.Adapter = Adapter;
+    sync.A2i = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.a2i_control, sizeof(ULONG));
+    sync.I2a = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(ULONG));
+    if (sync.A2i == NULL || sync.I2a == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if ((READ_REGISTER_ULONG(a2i_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
-        return STATUS_DEVICE_BUSY;
-    for (discarded = 0u; discarded < AGXW_ASC_STALE_DRAIN_LIMIT;
-         discarded++) {
-        if ((READ_REGISTER_ULONG(i2a_control) &
-             NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
-            break;
-        (VOID)READ_REGISTER_ULONG64(i2a_receive0);
-        (VOID)READ_REGISTER_ULONG64(i2a_receive1);
-        KeMemoryBarrier();
-    }
-    if ((READ_REGISTER_ULONG(i2a_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u ||
-        (READ_REGISTER_ULONG(a2i_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-
-    (VOID)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_START);
-    KeMemoryBarrier();
-    ntasi_asc_cpu_start(&Adapter->AscTransport);
-    if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
-        ntasi_asc_cpu_stop(&Adapter->AscTransport);
-        return STATUS_DEVICE_HARDWARE_ERROR;
-    }
-    Adapter->AscCpuStarted = TRUE;
-    return STATUS_SUCCESS;
+    status = AgxwSynchronizeDxgkInterrupt(
+        Adapter, AgxwStartRetainedAscSynchronized, &sync, 0u, &started);
+    if (!NT_SUCCESS(status))
+        return status;
+    return started ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 _Use_decl_annotations_

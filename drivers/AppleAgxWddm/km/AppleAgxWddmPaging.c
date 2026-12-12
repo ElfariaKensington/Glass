@@ -3524,6 +3524,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     BOOLEAN past;
     BOOLEAN out_of_phase;
     BOOLEAN overlap = FALSE;
+    BOOLEAN merge_fill = FALSE;
     HANDLE owner;
     LONG left = 0;
     NTSTATUS status;
@@ -3650,6 +3651,20 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         }
     }
 
+    /* For a G13 aperture fill the writer below targets VidMm PFNs. A
+     * bound GPU-only shadow skips the usual submit-time gather. Preserve
+     * bytes outside the fill before the write, then merge the changed PFNs
+     * while the same mappings and allocation are still locked. */
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13 &&
+        op.Resolved && !op.Transfer && !past && !failed && !zero_and_mark &&
+        (live != 0u || established != 0u) &&
+        !AgxwAllocationBackingRevokedLocked(Adapter, Allocation)) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, TRUE, &merge_fill);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
     /* Phase 2: the plan executed. */
     for (page = 0u; page < pages; page++) {
         const uint64_t first = page == 0u ? op.InPage : 0u;
@@ -3689,6 +3704,13 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         (VOID)AgxwMemoryPagingFrameFillLocked(
             Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
             (SIZE_T)first, (SIZE_T)(end - first), 0u, 0u);
+    }
+
+    if (merge_fill && !failed) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, FALSE, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     /* G17: what the end-of-boot read finds, then the mark. */

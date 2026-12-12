@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/25/2026,0.1.874.0
+DriverVer   = 12/12/2026,0.1.909.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3449,9 +3449,6 @@ AppleAgxWddm_UMD    = 13
 [SourceDisksFiles]
 AppleAgxWddm.sys          = 1,,
 AuroraD3D11Triton.dll     = 1,,
-AuroraD3D12.dll           = 1,,
-AuroraD3D12_arm64.dll     = 1,,
-AuroraD3D12_ec.dll        = 1,,
 dxvk_d3d11.dll            = 1,,
 dxvk_dxgi.dll             = 1,,
 vulkan_asahi.dll          = 1,,
@@ -3480,8 +3477,6 @@ AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T6031_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 2
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max GPU"
@@ -3503,8 +3498,6 @@ AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T8142_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
@@ -3561,9 +3554,6 @@ AppleAgxWddm.sys
 ; actually ship may appear here (see [SourceDisksFiles]).
 [AppleAgxWddm_UMD]
 AuroraD3D11Triton.dll,,,0
-AuroraD3D12.dll,,,0
-AuroraD3D12_arm64.dll,,,0
-AuroraD3D12_ec.dll,,,0
 dxvk_d3d11.dll,,,0
 dxvk_dxgi.dll,,,0
 vulkan_asahi.dll,,,0
@@ -3663,8 +3653,10 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ; The two INFs must not diverge on this.
 ;
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D12.dll
+; Keep the D3D10 and D3D11 slots on the same DriverStore package as
+; the Vulkan ICD during PnP upgrades. Slot zero reserves the D3D9 index.
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, "AgxwNoUmd", "AuroraD3D11Triton", "AuroraD3D11Triton"
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, "AgxwNoUmd.dll", "%13%\AuroraD3D11Triton.dll", "%13%\AuroraD3D11Triton.dll"
 HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
 ; Normal FULL mode owns DCP and must use AppleDisplay v3 direct scanout.
 ; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic

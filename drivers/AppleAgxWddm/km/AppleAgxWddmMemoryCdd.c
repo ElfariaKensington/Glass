@@ -2095,6 +2095,74 @@ static NTSTATUS AgxwPagingTransferSideBegin(
     return STATUS_SUCCESS;
 }
 
+/* G13 GPU-authoritative shadows (AgxwAllocationShadowGpuAuthoritative) whose
+ * source PFNs a TRANSFER or VIRTUAL_FILL writes. ToSource publishes each bound page before the
+ * copy and reports whether any exists; !ToSource gathers the merged source
+ * back afterwards. Only PFNs VidMm still maps to this allocation are touched.
+ * DeviceLock is held. */
+static NTSTATUS AgxwPagingTransferGpuAuthPagesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    uint64_t Offset, uint64_t Size, BOOLEAN ToSource, BOOLEAN *Found)
+{
+    SIZE_T page_index;
+    SIZE_T end_page;
+
+    if (Found != NULL)
+        *Found = FALSE;
+    if (Size == 0u || Allocation->FallbackRecords == NULL ||
+        Allocation->ShadowPageCount == 0u ||
+        Offset > UINT64_MAX - Size)
+        return STATUS_SUCCESS;
+    page_index = (SIZE_T)(Offset / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    end_page = (SIZE_T)(1u + (Offset + Size - 1u) / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    if (end_page > Allocation->ShadowPageCount)
+        end_page = Allocation->ShadowPageCount;
+    for (; page_index < end_page; page_index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            AgxwMemoryFallbackAtLocked(Allocation, page_index);
+        NTSTATUS status;
+
+        if (record == NULL || record->State != 2u ||
+            !AgxwAllocationShadowCanPublishLocked(Adapter, Allocation, record))
+            continue;
+        /* A completed GPU-only write deliberately stays dirty. Publish
+         * before a partial restore and gather its merged bytes afterwards.
+         * Never race the producer on a SYSTEM -> APERTURE transfer. */
+        if (ToSource && InterlockedCompareExchange(
+                &Allocation->SubmissionReferenceCount, 0, 0) != 0)
+            return STATUS_DEVICE_BUSY;
+        if (Found != NULL)
+            *Found = TRUE;
+        status = ToSource
+                     ? AgxwMemoryCopyShadowToSourcePageLocked(
+                           Adapter, Allocation, page_index)
+                     : AgxwMemoryCopySourceIntoShadowLocked(
+                           Adapter, &record->Alias, record->Page.source_pa,
+                           &record->Backing);
+        if (!NT_SUCCESS(status)) {
+            (VOID)InterlockedIncrement(&Adapter->AllocationShadowSyncFailures);
+            return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingMergeFillLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Handle, uint64_t Offset,
+    uint64_t Size, BOOLEAN ToSource, BOOLEAN *Found)
+{
+    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(Handle, Adapter);
+
+    if (allocation == NULL)
+        return STATUS_INVALID_HANDLE;
+    if (Offset > allocation->Plan.allocation_size ||
+        Size > allocation->Plan.allocation_size - Offset)
+        return STATUS_INVALID_ADDRESS;
+    return AgxwPagingTransferGpuAuthPagesLocked(
+        Adapter, allocation, Offset, Size, ToSource, Found);
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwMemoryPagingTransferLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
@@ -2105,6 +2173,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
     BOOLEAN local_to_local;
     BOOLEAN reverse_order = FALSE;
     BOOLEAN identical_local = FALSE;
+    BOOLEAN gpu_auth_destination = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (Adapter == NULL || Args == NULL ||
@@ -2219,7 +2288,10 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             PAGXW_ALLOCATION_FALLBACK_RECORD record =
                 AgxwMemoryFallbackAtLocked(allocation, page_index);
 
-            if (record == NULL || record->Page.gpu_dirty == 0u)
+            if (record == NULL ||
+                (record->Page.gpu_dirty == 0u &&
+                 !AgxwAllocationShadowGpuAuthoritative(
+                     Adapter, allocation, &record->Page)))
                 continue;
             status = AgxwMemoryCopyShadowToSourcePageLocked(
                 Adapter, allocation, page_index);
@@ -2229,6 +2301,17 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
                 return status;
             }
         }
+    }
+    /* TRANSFER writes VidMm's aperture pages directly. A still-bound G13
+     * GPU-authoritative shadow of those pages skips later source gathers, so
+     * merge here: publish it first (keeps any bytes outside the range), then
+     * gather the merged page back once the copy is done. */
+    if (Args->Transfer.Destination.SegmentId == AGXW_SEGMENT_APERTURE) {
+        status = AgxwPagingTransferGpuAuthPagesLocked(
+            Adapter, allocation, (uint64_t)Args->Transfer.TransferOffset,
+            (uint64_t)total, TRUE, &gpu_auth_destination);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     if (identical_local) {
@@ -2377,6 +2460,11 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             AgxwCddUnmapSpan(&source_storage, &source_span);
             moved += chunk;
         }
+    }
+    if (NT_SUCCESS(status) && gpu_auth_destination) {
+        status = AgxwPagingTransferGpuAuthPagesLocked(
+            Adapter, allocation, (uint64_t)Args->Transfer.TransferOffset,
+            (uint64_t)total, FALSE, NULL);
     }
     if (NT_SUCCESS(status))
         (VOID)InterlockedAdd64(
@@ -7689,41 +7777,48 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
      * prove the shape fits the fixed batch/source-map budgets, so the small
      * generic path below may still accept it; every operational failure is
      * terminal and never falls back after a partial write. */
-    if (!primary_cpu && source_va_route && !ColorFill && RectCount == 1u) {
-        const RECT *rect = &DestinationRects[0];
-        uint64_t source_row =
-            (uint64_t)((int64_t)rect->top + delta_y);
-        uint64_t source_column =
-            (uint64_t)((int64_t)rect->left + delta_x);
-        uint64_t source_offset =
-            source_row * source_pitch +
-            source_column * sizeof(UINT32);
-        uint64_t destination_offset =
-            (uint64_t)(UINT)rect->top * destination_pitch +
-            (uint64_t)(UINT)rect->left * sizeof(UINT32);
-        SIZE_T row_bytes =
-            (SIZE_T)(rect->right - rect->left) * sizeof(UINT32);
-        UINT row_count = (UINT)(rect->bottom - rect->top);
+    UINT first_pending_rect = 0u;
+    if (!primary_cpu && source_va_route && !ColorFill && RectCount >= 1u) {
+        for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+            const RECT *rect = &DestinationRects[rect_index];
+            uint64_t source_row =
+                (uint64_t)((int64_t)rect->top + delta_y);
+            uint64_t source_column =
+                (uint64_t)((int64_t)rect->left + delta_x);
+            uint64_t source_offset =
+                source_row * source_pitch +
+                source_column * sizeof(UINT32);
+            uint64_t destination_offset =
+                (uint64_t)(UINT)rect->top * destination_pitch +
+                (uint64_t)(UINT)rect->left * sizeof(UINT32);
+            SIZE_T row_bytes =
+                (SIZE_T)(rect->right - rect->left) * sizeof(UINT32);
+            UINT row_count = (UINT)(rect->bottom - rect->top);
 
-        status = destination_fallback
-                     ? AgxwCddCopyFallbackRectFromGpuVaLocked(
-                           Adapter, CopySource, SourceVirtualAddress,
-                           source_offset, source_pitch, source, destination,
-                           destination_offset, destination_pitch,
-                           row_bytes, row_count, &source_va_failure)
-                     : AgxwCddCopyApertureRectFromGpuVaLocked(
-                           Adapter, CopySource, SourceVirtualAddress,
-                           source_offset, source_pitch, source, destination,
-                           destination_aperture, destination_offset,
-                           destination_pitch, row_bytes, row_count,
-                           &source_va_failure);
-        if (NT_SUCCESS(status)) {
+            status = destination_fallback
+                         ? AgxwCddCopyFallbackRectFromGpuVaLocked(
+                               Adapter, CopySource, SourceVirtualAddress,
+                               source_offset, source_pitch, source, destination,
+                               destination_offset, destination_pitch,
+                               row_bytes, row_count, &source_va_failure)
+                         : AgxwCddCopyApertureRectFromGpuVaLocked(
+                               Adapter, CopySource, SourceVirtualAddress,
+                               source_offset, source_pitch, source, destination,
+                               destination_aperture, destination_offset,
+                               destination_pitch, row_bytes, row_count,
+                               &source_va_failure);
+            if (NT_SUCCESS(status))
+                continue;
+            if (status != STATUS_NOT_SUPPORTED)
+                goto exit;
+            first_pending_rect = rect_index;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (rect_index == RectCount) {
             trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
             goto exit;
         }
-        if (status != STATUS_NOT_SUPPORTED)
-            goto exit;
-        status = STATUS_SUCCESS;
     }
     /* Dirty-rectangle compatibility work remains legal only while its entire
      * map count is small. This preflight runs before the first write and
@@ -7732,7 +7827,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     if (!(primary_cpu && ColorFill)) {
         uint32_t row_mappings = 0u;
 
-        for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+        for (rect_index = first_pending_rect; rect_index < RectCount; rect_index++) {
             const RECT *rect = &DestinationRects[rect_index];
             uint64_t rows =
                 (uint64_t)((int64_t)rect->bottom - (int64_t)rect->top);
@@ -7754,7 +7849,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
         if (!NT_SUCCESS(status)) goto exit;
         primary_cpu_started = TRUE;
     }
-    for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+    for (rect_index = first_pending_rect; rect_index < RectCount; rect_index++) {
         const RECT *destination_rect = &DestinationRects[rect_index];
         LONG row;
 

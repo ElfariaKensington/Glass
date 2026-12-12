@@ -118,6 +118,10 @@ struct ntasi_agx_heap {
     uint16_t dva_next[NTASI_AGX_HEAP_MAX_NODES];
     uint16_t dva_previous[NTASI_AGX_HEAP_MAX_NODES];
     uint16_t quarantine_next[NTASI_AGX_HEAP_MAX_NODES];
+    uint64_t gap_before_summary;
+    uint64_t gap_before_words[NTASI_AGX_HEAP_FREE_WORDS];
+    uint64_t block_tail_gap_words[2];
+    uint16_t block_last_node[NTASI_AGX_HEAP_MAX_BLOCKS];
 };
 
 /* Captures the heap-growth boundary before a platform transaction begins.
