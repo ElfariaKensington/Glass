@@ -2104,6 +2104,25 @@ uint32_t agxw_g15_boot_phase(const struct agxw_g17_boot *b)
     return ld32((const uint8_t *)s->init[AGXW_G15_ID_FIRMWARE_DATA].buf.cpu, FWDATA_PHASE);
 }
 
+struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || !b->config.is_g15c)
+        return NULL;
+    if (s->recover_diag.magic != AGXW_G15_RECOVER_DIAG_MAGIC)
+    {
+        memset(&s->recover_diag, 0, sizeof(s->recover_diag));
+        s->recover_diag.magic = AGXW_G15_RECOVER_DIAG_MAGIC;
+        s->recover_diag.version = AGXW_G15_RECOVER_DIAG_VERSION;
+        s->recover_diag.size = (uint32_t)sizeof(s->recover_diag);
+    }
+    s->recover_diag.boot_recoveries_ok = s->recoveries_succeeded;
+    s->recover_diag.boot_recoveries_failed = s->recoveries_failed;
+    s->recover_diag.error_events = s->error_events;
+    s->recover_diag.last_error_word0 = s->last_error_words[0];
+    return &s->recover_diag;
+}
+
 int agxw_g15_boot_has_fault_snapshot(const struct agxw_g17_boot *b)
 {
     const struct agxw_g15_boot_state *s =

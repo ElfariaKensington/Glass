@@ -715,6 +715,9 @@ struct agxw_g17_job {
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) job/PB/unit runtime state
+     * (allocated via ops->allocate when boot->config.is_g14_v27_2 != 0). */
+    void *g14;
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;
@@ -886,6 +889,7 @@ int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const 
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */
 int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
+int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *job);
 /* Read hardware TA (+0x00/+0x08) and Fragment (+0x10/+0x18) timestamps for
  * `generation`'s pipeline slot. Returns 1 on success, 0 if unavailable. */
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,

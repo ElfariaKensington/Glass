@@ -17,6 +17,159 @@
 extern "C" {
 #endif
 
+/*
+ * Same-boot recovery evidence, persisted as registry REG_BINARY
+ * AgxwG15RecoverDiag ('G15R'). One record, rewritten by every
+ * agxw_g15_job_recover() attempt; the counters accumulate for the boot.
+ * fail_step names the step that ended the newest attempt (0 = it succeeded):
+ *   1 precheck (job/boot not running), 2 first phase handshake,
+ *   3 mailbox/ring error while draining, 4 further-halt budget spent,
+ *   5 a further phase handshake, 6 drain window (500 ms) expired,
+ *   7 total recovery budget expired,
+ *   0x11 the KMD's TTBAT retract failed after the core succeeded,
+ *   0x12 the KMD never called the core (fail_status bits: 0 not running,
+ *        1 boot faulted, 2 no job).
+ * drained bits: 0..2 channel idle TA/FS/CP, 3..5 qstate READ == head TA/FS/CP,
+ *   6..8 stamp at target TA/FS/CP (fw or user), 9 phase != 0.
+ */
+#define AGXW_G15_RECOVER_DIAG_MAGIC UINT32_C(0x52353147) /* 'G15R' */
+#define AGXW_G15_RECOVER_DIAG_VERSION 1u
+enum agxw_g15_recover_step {
+    AGXW_G15_RECOVER_OK = 0,
+    AGXW_G15_RECOVER_PRECHECK = 1,
+    AGXW_G15_RECOVER_HANDSHAKE = 2,
+    AGXW_G15_RECOVER_RINGS = 3,
+    AGXW_G15_RECOVER_HALT_BUDGET = 4,
+    AGXW_G15_RECOVER_REHANDSHAKE = 5,
+    AGXW_G15_RECOVER_DRAIN_WINDOW = 6,
+    AGXW_G15_RECOVER_TOTAL_BUDGET = 7,
+    AGXW_G15_RECOVER_KMD_RETRACT = 0x11,
+    AGXW_G15_RECOVER_KMD_PRECHECK = 0x12 /* boot not running/faulted or no job */
+};
+struct agxw_g15_recover_diag {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t attempts;          /* agxw_g15_job_recover calls this boot */
+    uint32_t succeeded;
+    uint32_t failed;
+    uint32_t fail_step;         /* newest attempt: enum agxw_g15_recover_step */
+    int32_t fail_status;        /* newest attempt: boot/job status at that step */
+    uint32_t phase_at_end;      /* FirmwareData phase when the attempt ended */
+    uint32_t further_halts;     /* phase-1 halts answered after the first */
+    uint32_t halt_budget;
+    uint32_t drain_polls;
+    uint32_t entry_order_count; /* WDDM-ordered commands in flight at entry */
+    uint32_t entry_render_inflight;
+    uint32_t entry_compute_inflight;
+    uint32_t drained_bits;      /* see above, sampled when the attempt ended */
+    uint32_t qread[3];          /* TA, FS, CP qstate READ */
+    uint32_t qhead[3];          /* host heads */
+    uint32_t fw_stamp[3];
+    uint32_t user_stamp[3];
+    uint32_t target_stamp[3];
+    uint32_t elapsed_us;        /* whole attempt */
+    uint32_t boot_recoveries_ok;     /* agxw_g15_boot_recover handshakes, boot total */
+    uint32_t boot_recoveries_failed;
+    uint32_t error_events;      /* firmware recovery events (type 0/4/8) this boot */
+    uint32_t last_error_word0;
+    uint32_t context_fault_reports; /* KMD: faults reported to dxgkrnl without reset */
+    uint32_t abandoned_stamp_drains; /* drains accepted idle+consumed with aborted stamps */
+};
+
+/*
+ * Process-teardown and hang evidence, persisted as registry REG_BINARY
+ * AgxwG15HangDiag ('G15H') with the DDI journal (at most once a second while
+ * anything changed, at once on an urgent event, and as a heartbeat while a
+ * G17 fence or a preemption request is outstanding). Every field is a u32
+ * (or i32) so tools/decode-g15-hang-diag.py reads it without a C layout.
+ * Times are milliseconds of interrupt time since boot (KeQueryInterruptTime).
+ * A write_ms that stops advancing while outstanding/preempt_pending are
+ * non-zero means the KMD's completion thread itself is stuck.
+ * poison_bits: 0 PagingPoisoned, 1 CompletionPoisoned, 2 MailboxPoisoned,
+ *   3 G17GpuOff, 4 Lost, 5 boot faulted, 6 boot not running, 7 Stopping,
+ *   8 TimeoutPending.
+ * preempt_blockers (why a pending DMA_PREEMPTED is not yet sent): 0 G17 fences
+ *   outstanding, 1 admission references, 2 boundary not ready, 3 accepted
+ *   submissions, 4 publication in flight, 5 immediate fence queue not empty.
+ */
+#define AGXW_G15_HANG_DIAG_MAGIC UINT32_C(0x48353147) /* 'G15H' */
+#define AGXW_G15_HANG_DIAG_VERSION 1u
+struct agxw_g15_hang_diag {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t writes;              /* registry writes of this record this boot */
+    uint32_t write_ms;            /* heartbeat: when this copy was written */
+    /* DxgkDdiCreateDevice */
+    uint32_t create_device_calls;
+    uint32_t create_device_failures;
+    uint32_t create_device_last_fail_detail; /* AgxwTraceCreateDevice detail (1..8) */
+    int32_t create_device_last_fail_status;
+    uint32_t create_device_last_fail_ms;
+    uint32_t create_device_last_ok_ms;
+    /* DxgkDdiDestroyDevice / DestroyContext / DestroyProcess (adapter counters) */
+    uint32_t destroy_device_entries;
+    uint32_t destroy_device_ok;
+    uint32_t destroy_device_failures;
+    uint32_t destroy_device_last_detail;
+    int32_t destroy_device_last_status;
+    uint32_t destroy_device_last_entry_ms;
+    uint32_t destroy_device_last_exit_ms;
+    uint32_t destroy_busy_at_entry;     /* the device's G17 VM had work in flight or queued */
+    uint32_t destroy_predrain_max_ms;   /* unlocked pre-drain, longest */
+    uint32_t destroy_predrain_expired;  /* pre-drain budget ran out with work still busy */
+    uint32_t destroy_pending_cancelled; /* never-published submits of a departing VM, retired in order */
+    uint32_t destroy_locked_wait_max_ms;/* AgxwG17rVmDestroy's locked wait, longest */
+    uint32_t destroy_not_idle;          /* VmDestroy still busy after its locked wait */
+    uint32_t destroy_ctx_recoveries;    /* ... and a context-only recovery freed it */
+    uint32_t destroy_losses;            /* ... and the adapter was lost instead */
+    uint32_t context_destroy_entries;
+    uint32_t context_destroy_failures;
+    uint32_t process_destroy_entries;
+    uint32_t process_destroy_failures;
+    /* dxgkrnl scheduler */
+    uint32_t preempt_commands;
+    uint32_t preempt_acks;
+    uint32_t preempt_last_fence;
+    uint32_t preempt_enqueue_refused;
+    uint32_t preempt_pending;           /* DMA_PREEMPTED owed at this write */
+    uint32_t preempt_blockers;
+    uint32_t query_engine_status_calls;
+    uint32_t query_engine_last_responsive;
+    uint32_t tdr_resets;                /* DxgkDdiResetFromTimeout into the G17 handler */
+    uint32_t tdr_restarts;              /* DxgkDdiRestartFromTimeout into the G17 handler */
+    uint32_t tdr_last_reset_ms;
+    uint32_t last_completed_fence;      /* adapter LastCompletedFence */
+    uint32_t poison_bits;
+    /* G17 queue at this write (DeviceLock not taken: a torn read is acceptable) */
+    uint32_t outstanding;               /* G17 fences not yet reported */
+    uint32_t inflight_slot;
+    uint32_t active_slot;
+    uint32_t shared_job_owner;
+    uint32_t pending_count;
+    uint32_t head_fence;                /* A9 probe: oldest unreported G17 fence */
+    uint32_t head_slot;
+    uint32_t head_age_ms;
+    int32_t head_last_result;
+    uint32_t head_age_max_ms;           /* oldest any head got this boot */
+    uint32_t head_age_max_fence;
+    uint32_t head_age_max_slot;
+    /* KMD hang hand-off: a head older than hang_handoff_ms with the firmware
+     * not halted is reported FAULTED with ADAPTER_RESET_REQUIRED, so dxgkrnl
+     * runs its TDR path (ResetFromTimeout -> AgxwG17RenderTimeout). */
+    uint32_t hang_handoff_ms;           /* threshold in force (0 = off) */
+    uint32_t hang_handoffs;
+    uint32_t hang_last_fence;
+    uint32_t hang_last_slot;
+    uint32_t hang_last_age_ms;
+    int32_t hang_last_result;
+    uint32_t hang_last_fw_phase;        /* FirmwareData phase at the hand-off */
+    uint32_t hang_last_ms;
+};
+_Static_assert(sizeof(struct agxw_g15_hang_diag) == 252u,
+               "AgxwG15HangDiag layout (tools/decode-g15-hang-diag.py)");
+
 /* G15C 26B123 InitData inventory object IDs (31 objects). */
 enum agxw_g15_init_id {
     AGXW_G15_ID_ROOT = 0,
@@ -126,9 +279,10 @@ struct agxw_g15_boot_state {
     uint8_t log_buffer_sent;
     uint8_t boot_ready;
     uint8_t pad_tail[3];
+    /* Same-boot recovery evidence (AgxwG15RecoverDiag): which step of the
+     * newest agxw_g15_job_recover attempt ended it, and the queue state then. */
+    struct agxw_g15_recover_diag recover_diag;
 };
-
-/* Core boot/lifecycle entrypoints dispatched from agxw_agx3_boot.c when config.is_g15c != 0. */
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
 int agxw_g15_boot_poll(struct agxw_g17_boot *b);
@@ -171,6 +325,8 @@ void agxw_g15_boot_capture_fault_snapshot(struct agxw_g17_boot *b);
 int agxw_g15_boot_drain_recovery_rings(struct agxw_g17_boot *b);
 int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
                           void (*on_phase1)(void *ctx), void *ctx);
+/* NULL unless b is a G15C session; the record lives in the boot state. */
+struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b);
 
 /* Protection classes for agxw_g15_boot_map_fw() */
 #define AGXW_G15_PROT_FW 0u            /* 0x00c000000000044b */

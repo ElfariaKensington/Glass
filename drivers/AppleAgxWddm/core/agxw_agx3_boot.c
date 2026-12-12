@@ -13,6 +13,7 @@
  */
 #include "agxw_agx3_boot.h"
 #include "agxw_g15_boot.h"
+#include "agxw_g14_v27_2_boot.h"
 #include <string.h>
 
 /* ---- ASCWrap v6 (mailbox.c) ---------------------------------------------- */
@@ -1758,6 +1759,8 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t 
 {
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_send_control(b, role, payload);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_send_control(b, role, payload);
     if (!usable(b) || role >= AGXW_G17_ROLES)
         return AGXW_G17_BOOT_ERR_STATE;
     return send(b, role, EP_CONTROL, payload);
@@ -1767,6 +1770,8 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
 {
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_poll(b);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_poll(b);
     if (!usable(b))
         return AGXW_G17_BOOT_ERR_STATE;
     return poll_step(b);
@@ -1777,6 +1782,8 @@ int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
     uint8_t *p;
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_reports_pending(b);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_reports_pending(b);
     if (!usable(b))
         return 0;
     p = private_cpu(b);
@@ -1803,6 +1810,8 @@ int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *b)
     uint8_t *p;
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_reports_need_wake(b);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_reports_need_wake(b);
     if (!usable(b))
         return 0;
     p = private_cpu(b);
@@ -1857,6 +1866,8 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     int status;
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_publish_context(b, ctx, ttb0, ttb1);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_publish_context(b, ctx, ttb0, ttb1);
     if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u ||
         ((ttb0 | ttb1) & TTB_VALID) == 0u || (ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
@@ -1887,6 +1898,8 @@ int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
 
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_replace_context(b, ctx, ttb0, ttb1);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_replace_context(b, ctx, ttb0, ttb1);
     if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     if (!clear && ((ttb0 & ttb1 & TTB_VALID) == 0u || (ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx))
@@ -1914,6 +1927,8 @@ int agxw_g17_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
 
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_redirect_context(b, ctx, ttb0, ttb1);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_redirect_context(b, ctx, ttb0, ttb1);
     if (b == NULL || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     if (usable(b))
@@ -2201,6 +2216,11 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
         agxw_g15_boot_fault(b, status, detail);
         return;
     }
+    if (b->config.is_g14_v27_2 != 0u)
+    {
+        agxw_g14_v27_2_boot_fault(b, status, detail);
+        return;
+    }
     (void)fail(b, status, detail);
     b->faulted = 1;
     cpu_stop_all(b);
@@ -2267,6 +2287,8 @@ int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
 {
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_stop_retained(b);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_stop_retained(b);
     return stop_confirm(b, 0);
 }
 
@@ -2304,6 +2326,8 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
 
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_gpu_off(b, out);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_gpu_off(b, out);
     if (out != NULL)
         memset(out, 0, sizeof(*out));
     if (b == NULL || out == NULL)
@@ -2359,6 +2383,8 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
     if (config != NULL && config->is_g15c != 0u)
         return agxw_g15_boot_run(b, ops, config);
+    if (config != NULL && config->is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_run(b, ops, config);
     if (b == NULL || !ops_complete(ops) || config == NULL)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     if (b->attempted)
@@ -2405,6 +2431,11 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     if (b != NULL && b->config.is_g15c != 0u)
     {
         agxw_g15_boot_read_stopped(b, out);
+        return;
+    }
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+    {
+        agxw_g14_v27_2_boot_read_stopped(b, out);
         return;
     }
     if (out == NULL)
@@ -2507,6 +2538,11 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
         agxw_g15_boot_read_live(b, out);
         return;
     }
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+    {
+        agxw_g14_v27_2_boot_read_live(b, out);
+        return;
+    }
     if (out == NULL)
         return;
     memset(out, 0, sizeof(*out));
@@ -2535,6 +2571,8 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
 
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_set_effort(b, effort);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_set_effort(b, effort);
     if (b == NULL || !b->running || b->faulted || b->powered_off)
         return AGXW_G17_BOOT_ERR_STATE;
     if (effort > AGXW_G17_EFFORT_MAX)
@@ -2566,6 +2604,8 @@ int agxw_g17_boot_read_perf(const struct agxw_g17_boot *b,
 
     if (b != NULL && b->config.is_g15c != 0u)
         return agxw_g15_boot_read_perf(b, out);
+    if (b != NULL && b->config.is_g14_v27_2 != 0u)
+        return agxw_g14_v27_2_boot_read_perf(b, out);
     if (out == NULL)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));

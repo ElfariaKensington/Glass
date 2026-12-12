@@ -231,7 +231,9 @@ struct agxw_g17_boot_config {
     /* 0 = J813 G17, 1 = T6031 G15C, 2 = T6030 G15S single-ASC boot & runtime
      * path (agxw_g15_boot.c / agxw_g15_job.c). */
     uint32_t is_g15c;
-    uint32_t g15c_reserved;
+    /* Nonzero selects J313 T8103 G13G 26B131 (g14_v27_2) single-ASC boot &
+     * runtime path (agxw_g14_v27_2_boot.c / agxw_g14_v27_2_job.c). */
+    uint32_t is_g14_v27_2;
     struct agxw_g17_memory_region g15c_text;
     struct agxw_g17_memory_region g15c_shared_ro;
 };
@@ -530,6 +532,9 @@ struct agxw_g17_boot {
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
      * agxw_g15_boot_run when config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) boot/runtime state (allocated
+     * by agxw_g14_v27_2_boot_run when config.is_g14_v27_2 != 0). */
+    void *g14;
     /* Firmware profile chosen by the admit from the DATA sizes:
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;

@@ -3691,11 +3691,46 @@ int agxw_handle_is_plausible(uint32_t handle);
 #define AGXW_SEGMENT_LOCAL 2u
 #define AGXW_SEGMENT_COUNT 2u
 
-/* Node topology (CONTRACT.md SS5.3): one node, both 3D and compute, because
- * AGX sequences VDM and CDM as sub-queues inside a single command queue via
- * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. */
-#define AGXW_NODE_COUNT 1u
-#define AGXW_NODE_3D 0u
+/* Node topology:
+ *   Node 0: 3D/Compute (AGX VDM + CDM + paging companion)
+ *   Node 1: Video Decode (Apple AVD telemetry / Task Manager engine)
+ *   Node 2: Video Encode (Apple AVE telemetry / Task Manager engine)
+ *   Node 3: Copy (DMA / copy telemetry / Task Manager engine)
+ *   Node 4: Video Processing (color/scale/post-proc telemetry / Task Manager engine) */
+#define AGXW_NODE_COUNT            5u
+#define AGXW_NODE_3D               0u
+#define AGXW_NODE_VIDEO_DECODE     1u
+#define AGXW_NODE_VIDEO_ENCODE     2u
+#define AGXW_NODE_COPY             3u
+#define AGXW_NODE_VIDEO_PROCESSING 4u
+
+/* Video node DMA private data carried in SubmitCommandVirtual/SubmitCommand
+ * pDmaBufferPrivateData for Nodes 1 & 2. */
+#define AGXW_VIDEO_DMA_MAGIC    0x56444D41u /* 'AMDV', little-endian */
+#define AGXW_VIDEO_DMA_VERSION  1u
+#define AGXW_VIDEO_DMA_OP_NOOP  0u
+#define AGXW_VIDEO_DMA_OP_BEGIN 1u
+
+struct agxw_video_dma_private {
+    uint32_t magic;       /* AGXW_VIDEO_DMA_MAGIC */
+    uint32_t version;     /* AGXW_VIDEO_DMA_VERSION */
+    uint32_t op;          /* AGXW_VIDEO_DMA_OP_* */
+    uint32_t timeout_ms;  /* clamped to [50, 1500] ms */
+    uint64_t tag;         /* caller token matched by AGXW_ESC_VIDEO_COMPLETE */
+};
+
+_Static_assert(offsetof(struct agxw_video_dma_private, magic) == 0,
+               "video_dma.magic");
+_Static_assert(offsetof(struct agxw_video_dma_private, version) == 4,
+               "video_dma.version");
+_Static_assert(offsetof(struct agxw_video_dma_private, op) == 8,
+               "video_dma.op");
+_Static_assert(offsetof(struct agxw_video_dma_private, timeout_ms) == 12,
+               "video_dma.timeout_ms");
+_Static_assert(offsetof(struct agxw_video_dma_private, tag) == 16,
+               "video_dma.tag");
+_Static_assert(sizeof(struct agxw_video_dma_private) == 24,
+               "sizeof video_dma_private");
 
 /* -------------------------------------------------------------------------
  * Submission -- D3DKMT_SUBMITCOMMAND.
@@ -3974,8 +4009,24 @@ enum agxw_escape_op {
     AGXW_ESC_QUERY_ALLOCATION = 4, /* payload: struct agxw_allocation_info */
     AGXW_ESC_G13_PRESENT_FB = 5,
     AGXW_ESC_G13_PERF = 6,
-    AGXW_ESC_OP_COUNT = 7
+    AGXW_ESC_VIDEO_COMPLETE = 7, /* payload: struct agxw_video_complete */
+    AGXW_ESC_OP_COUNT = 8
 };
+
+struct agxw_video_complete {
+    uint32_t node_ordinal; /* 1..AGXW_NODE_COUNT-1 (Decode/Encode/Copy/VideoProc) */
+    uint32_t flags;        /* MBZ */
+    uint64_t tag;          /* matches agxw_video_dma_private::tag */
+};
+
+_Static_assert(offsetof(struct agxw_video_complete, node_ordinal) == 0,
+               "video_complete.node_ordinal");
+_Static_assert(offsetof(struct agxw_video_complete, flags) == 4,
+               "video_complete.flags");
+_Static_assert(offsetof(struct agxw_video_complete, tag) == 8,
+               "video_complete.tag");
+_Static_assert(sizeof(struct agxw_video_complete) == 16,
+               "sizeof video_complete");
 
 struct agxw_g13_perf_info {
     uint32_t valid;
@@ -4115,6 +4166,10 @@ struct agxw_va_layout {
 #define AGXW_J516C_DRIVER_END    UINT64_C(0x1080000000)
 #define AGXW_J516C_DRIVER2_START UINT64_C(0x7000000000)
 #define AGXW_J516C_DRIVER2_END   UINT64_C(0x7100000000)
+/* J313 (T8103, M1 G13G, 26B131): 39-bit IAS / 40-bit OAS unified driver range
+ * (1.5 GiB, 32 MiB leaf aligned, inside Mesa's top-of-VA kernel reservation). */
+#define AGXW_J313_DRIVER_START   UINT64_C(0x7f80000000)
+#define AGXW_J313_DRIVER_END     UINT64_C(0x7fe0000000)
 
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
@@ -4420,6 +4475,10 @@ agxw_submit_private_fence_dependencies(
  * Writes *out_required_payload on success. Returns 0 or -1. */
 int agxw_escape_validate(const struct agxw_escape_header *escape,
                          uint32_t blob_size, uint32_t *out_required_payload);
+
+/* Validate an AGXW_ESC_VIDEO_COMPLETE payload: node_ordinal in
+ * [1, AGXW_NODE_COUNT), flags == 0, tag != 0. Returns 0 or -1. */
+int agxw_video_complete_validate(const struct agxw_video_complete *req);
 
 /* Convert a WDDM 4 KiB-page-counted range within an allocation into the UAT
  * 16 KiB page range it addresses. Returns 0 on success and writes both

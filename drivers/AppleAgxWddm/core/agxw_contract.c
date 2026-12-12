@@ -1094,6 +1094,9 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     case AGXW_ESC_G13_PERF:
         required = (uint32_t)sizeof(struct agxw_g13_perf_info);
         break;
+    case AGXW_ESC_VIDEO_COMPLETE:
+        required = (uint32_t)sizeof(struct agxw_video_complete);
+        break;
     default:
         return -1;
     }
@@ -1107,6 +1110,18 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     }
 
     *out_required_payload = required;
+    return 0;
+}
+
+int agxw_video_complete_validate(const struct agxw_video_complete *req)
+{
+    if (req == NULL) {
+        return -1;
+    }
+    if (req->node_ordinal < 1u || req->node_ordinal >= AGXW_NODE_COUNT ||
+        req->flags != 0u || req->tag == 0u) {
+        return -1;
+    }
     return 0;
 }
 

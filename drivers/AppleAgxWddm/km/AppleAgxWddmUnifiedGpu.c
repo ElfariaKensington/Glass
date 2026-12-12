@@ -23,6 +23,7 @@
 #include <ntstrsafe.h>
 #include "agxw_agx3_boot.h"
 #include "agxw_g15_boot.h"
+#include "agxw_g14_v27_2_boot.h"
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
@@ -142,6 +143,11 @@ static const uint64_t AgxwG15sWindowBase[2] = {
     AGXW_G15S_SGX_BASE, AGXW_G15S_ASC_BASE};
 static const uint64_t AgxwG15sWindowSize[2] = {
     AGXW_G15S_SGX_SIZE, AGXW_G15S_ASC_SIZE};
+static const uint64_t AgxwG14V27WindowBase[3] = {
+    G14V27_SGX_BASE, G14V27_ASC_BASE, G14V27_PMGR_BASE};
+static const uint64_t AgxwG14V27WindowSize[3] = {
+    G14V27_SGX_SIZE, G14V27_ASC_SIZE, G14V27_PMGR_SIZE};
+static uint64_t g_AgxwG17PaLimit = (UINT64_C(1) << 42) - 1u;
 
 /* ---- Memory ------------------------------------------------------------------ */
 
@@ -155,7 +161,7 @@ static PUCHAR AgxwG17AllocateContiguous(SIZE_T Size, BOOLEAN WriteCombined,
 
     *Physical = 0;
     low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+    high.QuadPart = (LONGLONG)g_AgxwG17PaLimit;
     boundary.QuadPart = 0;
     base = (PUCHAR)MmAllocateContiguousNodeMemory(
         Size + AGXW_G17_ALIGN, low, high, boundary,
@@ -335,7 +341,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
              * well as completions. Always wake the completion DPC immediately,
              * and coalesce duplicate ring-service wakes once the ring already has
              * pending wakes so periodic statistics never overflow G17IrqRings[0]. */
-            if (!in_boot && AgxwIsJ516cUnifiedOwner(Adapter) &&
+            if (!in_boot && AgxwIsSingleAscUnifiedOwner(Adapter) &&
                 Role == AGXW_G17_ROLE_GFX && ep == 0x20u &&
                 low == UINT64_C(0x0042000000000000))
             {
@@ -359,6 +365,12 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                 {
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].Low = low;
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].High = high;
+                    /* Stamp G17LastIrqQpc BEFORE advancing ring->Tail so any
+                     * consumer that pops this entry sees the stamp and clears
+                     * it if drained within an already-running service pass. */
+                    if (!in_boot && Role == AGXW_G17_ROLE_GFX)
+                        (VOID)InterlockedCompareExchange64(
+                            &Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
                     __dsb(_ARM64_BARRIER_SY);
                     (VOID)InterlockedExchange(&ring->Tail, (LONG)next);
                 }
@@ -508,7 +520,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
      * GPU ASC), drain both GPU roles when J813InterruptCount >= 2. On J516c
      * (single GPU ASC), MessageNumber 1 is DCP IRQ 993 (already drained above),
      * so never drain AGXW_G17_ROLE_GFX1. */
-    if (!AgxwIsJ516cUnifiedOwner(Adapter) && MessageNumber == 1u)
+    if (!AgxwIsSingleAscUnifiedOwner(Adapter) && MessageNumber == 1u)
     {
         BOOLEAN c1, c0;
         if (diag)
@@ -532,7 +544,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
         c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
-        if (!AgxwIsJ516cUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
+        if (!AgxwIsSingleAscUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
         {
             if (diag)
                 (VOID)InterlockedExchange(
@@ -551,8 +563,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
             (VOID)InterlockedExchange(
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (4u << 8) | ((ULONG)depth & 0xffu)));
-        if (gfx_claimed)
-            (VOID)InterlockedCompareExchange64(&Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
+        AGXW_UNUSED(gfx_claimed);
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
         if (diag)
             (VOID)InterlockedExchange(
@@ -755,8 +766,8 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
         needSync = TRUE;
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
-                                         : Adapter->J813InterruptCount >= 3u)
+    if (AgxwIsSingleAscUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
+                                             : Adapter->J813InterruptCount >= 3u)
     {
         AppleDisplayDirectIrqSilence();
         needSync = TRUE;
@@ -1019,7 +1030,7 @@ static int32_t AgxwG17UatWrite(void *Context, const struct agxw_kernel_uat_page 
         return -1;
     dst = (volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
     *dst = Value;
-    if (p != NULL && p->config.is_g15c != 0u)
+    if (p != NULL && (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u))
         AgxwCleanDcachePoc((const VOID *)dst, sizeof(uint64_t));
     return 0;
 }
@@ -1105,16 +1116,21 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
 {
     if (P->resources.count != AGXW_G17_RESOURCES)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (P->config.is_g15c != 0u)
+    if (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u)
     {
-        const uint64_t *expectedBase = (P->config.is_g15c == 2u) ? AgxwG15sWindowBase : AgxwG15cWindowBase;
-        const uint64_t *expectedSize = (P->config.is_g15c == 2u) ? AgxwG15sWindowSize : AgxwG15cWindowSize;
+        const uint64_t *wb = P->config.is_g14_v27_2 != 0u
+                                 ? AgxwG14V27WindowBase
+                                 : ((P->config.is_g15c == 2u) ? AgxwG15sWindowBase
+                                                              : AgxwG15cWindowBase);
+        const uint64_t *ws = P->config.is_g14_v27_2 != 0u
+                                 ? AgxwG14V27WindowSize
+                                 : ((P->config.is_g15c == 2u) ? AgxwG15sWindowSize
+                                                              : AgxwG15cWindowSize);
         for (uint32_t w = 0; w < 2u; w++)
-            if (P->resources.base[w] != expectedBase[w] ||
-                P->resources.size[w] != expectedSize[w])
+            if (P->resources.base[w] != wb[w] || P->resources.size[w] != ws[w])
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
-        /* J516c _CRS indices 2..8: handoff, ttbs, pagetables, shared_l2, text,
-         * data, shared_ro. */
+        /* Single-ASC unified _CRS indices 2..8: handoff, ttbs, pagetables,
+         * shared_l2, text, data, shared_ro (positional parity J516c & J313). */
         P->config.regions[AGXW_G17_REGION_HANDOFF].physical = P->resources.base[2];
         P->config.regions[AGXW_G17_REGION_HANDOFF].size = P->resources.size[2];
         P->config.regions[AGXW_G17_REGION_TTBS].physical = P->resources.base[3];
@@ -1209,8 +1225,18 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
 
     for (uint32_t w = 0; w < win_count; w++)
     {
-        uint64_t base = (P->config.is_g15c == 2u) ? AgxwG15sWindowBase[w] : (P->config.is_g15c != 0u ? AgxwG15cWindowBase[w] : AgxwG17WindowBase[w]);
-        uint64_t size = (P->config.is_g15c == 2u) ? AgxwG15sWindowSize[w] : (P->config.is_g15c != 0u ? AgxwG15cWindowSize[w] : AgxwG17WindowSize[w]);
+        uint64_t base = P->config.is_g14_v27_2 != 0u
+                            ? AgxwG14V27WindowBase[w]
+                            : ((P->config.is_g15c == 2u)
+                                   ? AgxwG15sWindowBase[w]
+                                   : (P->config.is_g15c != 0u ? AgxwG15cWindowBase[w]
+                                                              : AgxwG17WindowBase[w]));
+        uint64_t size = P->config.is_g14_v27_2 != 0u
+                            ? AgxwG14V27WindowSize[w]
+                            : ((P->config.is_g15c == 2u)
+                                   ? AgxwG15sWindowSize[w]
+                                   : (P->config.is_g15c != 0u ? AgxwG15cWindowSize[w]
+                                                              : AgxwG17WindowSize[w]));
         pa.QuadPart = (LONGLONG)base;
         P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)size,
                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -1218,15 +1244,19 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             return STATUS_INSUFFICIENT_RESOURCES;
         P->window_lengths[w] = (SIZE_T)size;
     }
-    /* Linux maps handoff/ttbs/pagetables write-back cacheable and does no
-     * cache maintenance: the UAT walker is coherent. DATA is never mapped. */
+    /* Map handoff/ttbs/pagetables/shared_l2: WB cacheable on coherent G17/G15C,
+     * Write-Combine on non-coherent J313 (T8103) so CPU reads of firmware-written
+     * HANDOFF_MAGIC_FW and PAGETABLES L1[2] never hit stale cache lines. */
     for (uint32_t r = AGXW_G17_REGION_HANDOFF; r <= AGXW_G17_REGION_SHARED_L2; r++)
     {
         struct agxw_g17_memory_region *g = &P->config.regions[r];
         if (g->size == 0u || g->size > (16u << 20))
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         pa.QuadPart = (LONGLONG)g->physical;
-        g->cpu = (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size, PAGE_READWRITE);
+        g->cpu = (P->config.is_g14_v27_2 != 0u)
+                     ? (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size,
+                                                 PAGE_READWRITE | PAGE_WRITECOMBINE)
+                     : (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size, PAGE_READWRITE);
         if (g->cpu == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1239,14 +1269,16 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         PAGE_READONLY | PAGE_NOCACHE);
     if (P->gfx_data_view == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (P->config.is_g15c != 0u && P->config.g15c_shared_ro.physical != 0u &&
+    if ((P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u) &&
+        P->config.g15c_shared_ro.physical != 0u &&
         P->config.g15c_shared_ro.size != 0u && P->config.g15c_shared_ro.size <= (16u << 20))
     {
         pa.QuadPart = (LONGLONG)P->config.g15c_shared_ro.physical;
         P->config.g15c_shared_ro.cpu = (uint8_t *)MmMapIoSpaceEx(
             pa, (SIZE_T)P->config.g15c_shared_ro.size, PAGE_READONLY | PAGE_NOCACHE);
     }
-    if (P->config.is_g15c == 0u && (P->job_armed || P->pmc_floor != 0u))
+    if (P->config.is_g15c == 0u && P->config.is_g14_v27_2 == 0u &&
+        (P->job_armed || P->pmc_floor != 0u))
     {
         /* Inside Aura's /arm-io passthrough (0x210000000..0x600000000). */
         pa.QuadPart = (LONGLONG)AGXW_G17_PMC_VOTERS_PA;
@@ -2003,8 +2035,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         return STATUS_INVALID_PARAMETER;
     if (Adapter->G17Session != NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)))
+    if (!agxw_profile_is_unified(AgxwHardwareProfile(Adapter)))
         return STATUS_NOT_SUPPORTED;
+    g_AgxwG17PaLimit = (AgxwHardwareProfile(Adapter)->uat.oas != 0u)
+                           ? ((UINT64_C(1) << AgxwHardwareProfile(Adapter)->uat.oas) - 1u)
+                           : ((UINT64_C(1) << 42) - 1u);
     p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
                                                     AGXW_G17_TAG);
     if (p == NULL)
@@ -2013,6 +2048,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.is_g15c = (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S)
         ? 2u
         : (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ? 1u : 0u);
+    p->config.is_g14_v27_2 = AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J313 ? 1u : 0u;
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -2032,8 +2068,8 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * Overridable via driver-key DWORD AgxwPmcFloor (0 = off, 1 = on).
      * T6031 (J516c) has no T8142 PMC voter window; keep pmc_floor = 0. */
     AgxwG17PersistLive(p, 1u);
-    p->pmc_floor = p->config.is_g15c != 0u ? 0u : 1u;
-    if (p->config.is_g15c == 0u &&
+    p->pmc_floor = (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u) ? 0u : 1u;
+    if (p->config.is_g15c == 0u && p->config.is_g14_v27_2 == 0u &&
         AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         p->pmc_floor = value != 0u;
     status = AgxwG17Map(p);
@@ -2054,7 +2090,8 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         }
         Adapter->G17IrqRings = rings;
         Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] = p->windows[AGXW_G17_WINDOW_GFX];
-        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] = p->windows[AGXW_G17_WINDOW_GFX1];
+        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] =
+            AgxwIsSingleAscUnifiedOwner(Adapter) ? NULL : p->windows[AGXW_G17_WINDOW_GFX1];
         (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
         __dsb(_ARM64_BARRIER_SY);
     }
@@ -2341,7 +2378,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         }
         /* Items 48-50: after any stop, the read-only register snapshot (G15C only;
          * G17+ GFX1 idle power-gating can clock-gate SGX +0x21168 and SError). */
-        if (p->boot.faulted && p->boot.config.is_g15c != 0u)
+        if (p->boot.faulted &&
+            (p->boot.config.is_g15c != 0u || p->boot.config.is_g14_v27_2 != 0u))
             agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
         AgxwG17PersistJob(Adapter, p, jobResult);
         /* The image is evidence either way: on a failure past publication it is
@@ -2480,8 +2518,10 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
      * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
      * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
-    if (p->boot.config.is_g15c != 0u &&
-        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
+    if ((p->boot.config.is_g15c != 0u &&
+         (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot))) ||
+        (p->boot.config.is_g14_v27_2 != 0u &&
+         (p->boot.faulted || agxw_g14_v27_2_boot_has_fault_snapshot(&p->boot))))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
@@ -2565,7 +2605,7 @@ VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter)
         return;
     KeInitializeSpinLock(&w->lock);
     w->adapter = Adapter;
-    if (p->config.is_g15c != 0u)
+    if (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u)
     {
         w->status = STATUS_SUCCESS;
         KeMemoryBarrier();
@@ -2701,8 +2741,10 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
         return;
     if (Job != NULL)
         p->job = Job;
-    if (p->boot.config.is_g15c != 0u &&
-        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
+    if ((p->boot.config.is_g15c != 0u &&
+         (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot))) ||
+        (p->boot.config.is_g14_v27_2 != 0u &&
+         (p->boot.faulted || agxw_g14_v27_2_boot_has_fault_snapshot(&p->boot))))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);

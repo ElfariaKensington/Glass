@@ -519,14 +519,16 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
         !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
                                      Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
-        /* J813 / J815 / J516c gate 6: board native framebuffer. */
+        /* J813 / J815 / J516c / J313 gate 6: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j815_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
-                                          Info->Pitch)))
+                                          Info->Pitch) ||
+              asi_disp_fb_is_j313_native(Info->Width, Info->Height,
+                                         Info->Pitch)))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2498,11 +2500,20 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
              OwnerBoard->board_id == ASI_DCP_BOARD_J514S)) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
+        } else if (OwnerBoard != NULL &&
+                   OwnerBoard->board_id == ASI_DCP_BOARD_J313) {
+            PanelWidthMm = OwnerBoard->panel_width_mm;
+            PanelHeightMm = OwnerBoard->panel_height_mm;
         } else if (asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
                                               Device->PostDisplayInfo.Height,
                                               Device->PostDisplayInfo.Pitch)) {
             PanelWidthMm = ASI_DISP_J815_WIDTH_MM;
             PanelHeightMm = ASI_DISP_J815_HEIGHT_MM;
+        } else if (asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                              Device->PostDisplayInfo.Height,
+                                              Device->PostDisplayInfo.Pitch)) {
+            PanelWidthMm = ASI_DISP_J313_WIDTH_MM;
+            PanelHeightMm = ASI_DISP_J313_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
          * keeping the J516c/J514s 256-byte HDR/P3 EDID alongside the 128-byte base. */
@@ -2544,7 +2555,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
         if (
 #if APPLE_DISPLAY_DIRECT_SESSION
-            /* J813 / J815 / J516c / J514s gate 6: the raster of its own geometry. */
+            /* J813 / J815 / J516c / J514s / J313 gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
               OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
                  ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
@@ -2552,6 +2563,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                     OwnerBoard->board_id == ASI_DCP_BOARD_J514S)
                        ? asi_disp_timing_j414s_fixed(RefreshHz,
                                                      &Device->NativeTiming)
+                 : ((OwnerBoard != NULL &&
+                     OwnerBoard->board_id == ASI_DCP_BOARD_J313) ||
+                    (AppleDisplayDirectOwnerActive() &&
+                     asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                                Device->PostDisplayInfo.Height,
+                                                Device->PostDisplayInfo.Pitch)))
+                       ? asi_disp_timing_j313_fixed(RefreshHz,
+                                                    &Device->NativeTiming)
                  : (AppleDisplayDirectOwnerActive() &&
                     asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
                                                Device->PostDisplayInfo.Height,

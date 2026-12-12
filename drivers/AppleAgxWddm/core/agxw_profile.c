@@ -62,7 +62,22 @@ static const struct agxw_hardware_profile profiles[] = {
      0,
      0,
      AGXW_VM_USER_START},
-    /* J514s (T6030, G15S, 26B123): 42/42 UAT with dual 32 MiB-aligned KMD
+    /* J313 (T8103, M1 G13G, 26B131): 39-bit IAS / 40-bit OAS unified UAT.
+     * Driver objects live in [0x7f_8000_0000, 0x7f_e000_0000) (1.5 GiB, 32 MiB
+     * leaf aligned, inside Mesa's top-of-VA kernel reservation); private2 holds
+     * the 16 KiB carveout at 0x20_0000_0000 so user ranges never collide with it. */
+    {AGXW_PROFILE_J313,
+     {39, 40},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    /* J514s (T6030, G15S, 26B123/26C60): 42/42 UAT with dual 32 MiB-aligned KMD
      * driver ranges matching J516c G15C layout. */
     {AGXW_PROFILE_J514S,
      {42, 42},
@@ -97,6 +112,13 @@ int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
            (profile->id == AGXW_PROFILE_J813 ||
             profile->id == AGXW_PROFILE_J516C ||
             profile->id == AGXW_PROFILE_J514S);
+}
+
+int agxw_profile_is_unified(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_valid(profile) &&
+           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C ||
+            profile->id == AGXW_PROFILE_J514S || profile->id == AGXW_PROFILE_J313);
 }
 
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
@@ -198,7 +220,7 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
     if (agxw_profile_valid(profile) && submit != NULL &&
         blob_size >= sizeof(*submit) &&
         submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) {
-        if (!agxw_profile_is_42bit(profile) && profile->id != AGXW_PROFILE_T6000_G13) return -1;
+        if (!agxw_profile_is_unified(profile) && profile->id != AGXW_PROFILE_T6000_G13) return -1;
         const struct agxw_va_layout layout = {
             profile->user_start, profile->user_end,
             profile->private_start, profile->private_end,
@@ -287,7 +309,7 @@ int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
                                     uint64_t leaf_coverage, uint64_t *base,
                                     uint64_t *size)
 {
-    if (!agxw_profile_is_42bit(profile))
+    if (!agxw_profile_is_unified(profile))
     {
         if (base != NULL) *base = 0;
         if (size != NULL) *size = 0;

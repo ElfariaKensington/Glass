@@ -84,10 +84,74 @@ static NTSTATUS AppleMcaAmpRunScript(PVOID Bus, UCHAR Address,
  * but raising SDZ does not make sound: the output stage is separately gated by
  * PWR_CTRL, which is SHUTDOWN out of reset.
  */
+static NTSTATUS AppleMcaAmpRunScript5770(PVOID Bus, UCHAR Address,
+                                         const struct ntasi_tas5770_write *writes,
+                                         size_t count)
+{
+    UCHAR page = 0xFF;
+    size_t i;
+    NTSTATUS status;
+
+    if (ntasi_tas5770_audit_script(writes, count) != NTASI_TAS5770_OK)
+        return STATUS_CONTENT_BLOCKED;
+
+    for (i = 0; i < count; i++) {
+        const struct ntasi_tas5770_write *w = &writes[i];
+
+        if (w->page != page) {
+            status = AppleMcaAmpSelectPage(Bus, Address, w->page);
+            if (!NT_SUCCESS(status))
+                return status;
+            page = w->page;
+        }
+        if (w->reg == NTASI_TAS5770_PAGE_SELECT_REG && w->value == page)
+            continue;
+        status = AppleMcaAmpWriteReg(Bus, Address, w->reg, w->value);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (w->page == 0 && w->reg == NTASI_TAS5770_REG_SW_RST) {
+            KeStallExecutionProcessor(NTASI_MCA_RESET_SETTLE_US);
+            page = 0;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
 {
     unsigned int i;
     NTSTATUS status;
+
+    if (Adapter->IsT8103) {
+        status = AppleMcaGpioSetOutput(Adapter, NTASI_MCA_T8103_GPIO_SPEAKER_RESET, TRUE);
+        if (!NT_SUCCESS(status))
+            return status;
+        KeStallExecutionProcessor(NTASI_MCA_SDZ_SETTLE_US);
+        Adapter->Telemetry.AmpProbeMask = 0;
+
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            UCHAR rev = 0;
+            UCHAR temp = 0;
+
+            if (bus == NULL)
+                continue;
+            if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0)))
+                continue;
+            if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_REV_ID,
+                                              &rev))) {
+                Adapter->Telemetry.AmpProbeMask |= (1u << i);
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_TEMP_MSB,
+                                         &temp);
+                Adapter->Telemetry.AmpTemp[i] = temp;
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_INT_LTCH0,
+                                         &Adapter->Telemetry.AmpLatchedFault[i]);
+            }
+        }
+        return (Adapter->Telemetry.AmpProbeMask == 0) ? STATUS_DEVICE_DOES_NOT_EXIST
+                                                      : STATUS_SUCCESS;
+    }
 
     status = AppleMcaGpioSetOutput(Adapter, NTASI_MCA_GPIO_SPEAKER_SDZ, TRUE);
     if (!NT_SUCCESS(status))
@@ -144,6 +208,61 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
     struct ntasi_tas2764_init_params params;
     unsigned int i;
     NTSTATUS first_error = STATUS_SUCCESS;
+
+    if (Adapter->IsT8103) {
+        struct ntasi_tas5770_write s5770[NTASI_TAS5770_MAX_INIT_WRITES];
+        struct ntasi_tas5770_init_params p5770;
+
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            size_t count = 0;
+            NTSTATUS status;
+
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+
+            RtlZeroMemory(&p5770, sizeof(p5770));
+            p5770.amp = amp;
+            p5770.sample_rate = NTASI_MCA_DEFAULT_RATE;
+            p5770.sample_width = 32u;
+            p5770.slot_width = 32u;
+            p5770.slots = 2u;
+            p5770.amp_gain = NTASI_TAS5770_AMP_GAIN_MAX;
+            p5770.dvc = NTASI_TAS5770_DVC_LOCKED;
+            p5770.enable_sense = false;
+
+            if (ntasi_tas5770_build_init_script(&p5770, s5770, RTL_NUMBER_OF(s5770),
+                                                &count) != NTASI_TAS5770_OK) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                continue;
+            }
+            status = AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+            if (!NT_SUCCESS(status)) {
+                if (NT_SUCCESS(first_error))
+                    first_error = status;
+                continue;
+            }
+
+            (VOID)AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0);
+            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_DVC,
+                                     &Adapter->Telemetry.AmpDvcReadback[i]);
+            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_PLAY_CFG0,
+                                     &Adapter->Telemetry.AmpGainReadback[i]);
+
+            if (Adapter->Telemetry.AmpDvcReadback[i] < NTASI_TAS5770_DVC_FLOOR ||
+                (Adapter->Telemetry.AmpGainReadback[i] & NTASI_TAS5770_AMP_GAIN_MASK) >
+                    NTASI_TAS5770_AMP_GAIN_MAX) {
+                (VOID)AppleMcaGpioSetOutput(Adapter, NTASI_MCA_T8103_GPIO_SPEAKER_RESET,
+                                            FALSE);
+                Adapter->Telemetry.LastError = STATUS_DEVICE_HARDWARE_ERROR;
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
+        if (NT_SUCCESS(first_error))
+            Adapter->Telemetry.AmpsInitialised = TRUE;
+        return first_error;
+    }
 
     for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
         const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
@@ -252,6 +371,37 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
     if (!Adapter->Telemetry.AmpsInitialised)
         return STATUS_INVALID_DEVICE_STATE;
 
+    if (Adapter->IsT8103) {
+        struct ntasi_tas5770_write s5770[4];
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            size_t count = 0;
+            NTSTATUS status;
+
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+            if (ntasi_tas5770_build_mute_script(NTASI_TAS5770_DVC_LOCKED, false, s5770,
+                                                RTL_NUMBER_OF(s5770), &count) !=
+                NTASI_TAS5770_OK) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                continue;
+            }
+            status = AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+            if (!NT_SUCCESS(status)) {
+                if (NT_SUCCESS(first_error))
+                    first_error = status;
+                continue;
+            }
+            any = TRUE;
+        }
+        if (any) {
+            KeStallExecutionProcessor(3000);
+            Adapter->Telemetry.AmpsSenseArmed = TRUE;
+        }
+        return first_error;
+    }
+
     for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
         const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
@@ -316,6 +466,37 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
     if (!Adapter->Telemetry.AmpsSenseArmed)
         return STATUS_INVALID_DEVICE_STATE;
 
+    if (Adapter->IsT8103) {
+        struct ntasi_tas5770_write s5770[4];
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            size_t count = 0;
+            NTSTATUS status;
+
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+            if (ntasi_tas5770_build_output_enable_script(NTASI_TAS5770_DVC_LOCKED, false,
+                                                         s5770, RTL_NUMBER_OF(s5770),
+                                                         &count) != NTASI_TAS5770_OK) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                continue;
+            }
+            status = AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+            if (!NT_SUCCESS(status)) {
+                if (NT_SUCCESS(first_error))
+                    first_error = status;
+                continue;
+            }
+            any = TRUE;
+        }
+        if (any) {
+            KeStallExecutionProcessor(7000);
+            Adapter->Telemetry.AmpsOutputActive = TRUE;
+        }
+        return first_error;
+    }
+
     for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
         const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
@@ -355,6 +536,84 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
  * them, or a trip could not be enforced.  Best effort on every part; a failure
  * on one must not stop the other five being silenced.
  */
+NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
+{
+#ifdef NTASI_J313_ATSP_AUDIBLE
+    struct ntasi_tas5770_write s5770[4];
+    unsigned int i;
+    NTSTATUS first_error = STATUS_SUCCESS;
+    BOOLEAN any = FALSE;
+    BOOLEAN permitted;
+
+    if (!Adapter->IsT8103 || !Adapter->Atsp.initialised ||
+        !Adapter->Telemetry.AmpsSenseArmed || Adapter->Safety.tripped) {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    permitted = Adapter->SpeakerguardRequired
+                    ? (BOOLEAN)ntasi_sgv2_audible_permitted(&Adapter->Sgv2,
+                                                            AppleMcaSafetyNow())
+                    : Adapter->SpeakerAudibleOptIn;
+    if (!permitted || Adapter->Safety.tripped) {
+        WdfSpinLockRelease(Adapter->HwLock);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+        const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        size_t count = 0;
+        NTSTATUS status;
+
+        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+            continue;
+        /* -20 dB (0x28, NTASI_TAS5770_DVC_FLOOR) under active ATSP thermal limiting. */
+        if (ntasi_tas5770_build_output_enable_script(NTASI_TAS5770_DVC_FLOOR, false,
+                                                     s5770, RTL_NUMBER_OF(s5770),
+                                                     &count) != NTASI_TAS5770_OK) {
+            first_error = STATUS_INVALID_DEVICE_STATE;
+            continue;
+        }
+        status = AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+        if (!NT_SUCCESS(status)) {
+            if (NT_SUCCESS(first_error))
+                first_error = status;
+            continue;
+        }
+        Adapter->SafetyProgrammedDvc[i] = NTASI_TAS5770_DVC_FLOOR;
+        Adapter->Telemetry.AmpDvcReadback[i] = NTASI_TAS5770_DVC_FLOOR;
+        any = TRUE;
+    }
+    if (any) {
+        Adapter->Telemetry.AmpsOutputActive = TRUE;
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
+
+    if (any) {
+        KeStallExecutionProcessor(7000);
+        WdfSpinLockAcquire(Adapter->HwLock);
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+            (VOID)AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0);
+            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_TEMP_MSB,
+                                     &Adapter->Telemetry.AmpTemp[i]);
+            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS5770_REG_INT_LTCH0,
+                                     &Adapter->Telemetry.AmpLatchedFault[i]);
+        }
+        WdfSpinLockRelease(Adapter->HwLock);
+    }
+    return first_error;
+#else
+    UNREFERENCED_PARAMETER(Adapter);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
 {
     struct ntasi_tas2764_write script[8];
@@ -362,6 +621,30 @@ VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
 
     if (!Adapter->Telemetry.AmpsOutputActive)
         return;
+
+    if (Adapter->IsT8103) {
+        struct ntasi_tas5770_write s5770[4];
+        WdfSpinLockAcquire(Adapter->HwLock);
+        for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+            const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            size_t count = 0;
+
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+            if (ntasi_tas5770_build_mute_script(NTASI_TAS5770_DVC_LOCKED, false, s5770,
+                                                RTL_NUMBER_OF(s5770), &count) ==
+                NTASI_TAS5770_OK) {
+                (VOID)AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, count);
+                Adapter->SafetyProgrammedDvc[i] = NTASI_TAS5770_DVC_LOCKED;
+                Adapter->Telemetry.AmpDvcReadback[i] = NTASI_TAS5770_DVC_LOCKED;
+            }
+        }
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+        WdfSpinLockRelease(Adapter->HwLock);
+        KeStallExecutionProcessor(7000);
+        return;
+    }
 
     for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
         const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
@@ -391,6 +674,30 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
     struct ntasi_tas2764_write script[8];
     size_t count = 0;
     unsigned int i;
+
+    if (Adapter->IsT8103) {
+        struct ntasi_tas5770_write s5770[4];
+        if (ntasi_tas5770_build_shutdown_script(s5770, RTL_NUMBER_OF(s5770), &count) ==
+            NTASI_TAS5770_OK) {
+            for (i = 0; i < NTASI_TAS5770_J313_AMP_COUNT; i++) {
+                const struct ntasi_tas5770_amp_desc *amp = &ntasi_tas5770_j313_amps[i];
+                PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+
+                if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                    continue;
+                (VOID)AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770, 3u);
+                KeStallExecutionProcessor(7000);
+                (VOID)AppleMcaAmpRunScript5770(bus, amp->i2c_addr, s5770 + 3u,
+                                               count - 3u);
+                KeStallExecutionProcessor(3000);
+            }
+        }
+        (VOID)AppleMcaGpioSetOutput(Adapter, NTASI_MCA_T8103_GPIO_SPEAKER_RESET, FALSE);
+        Adapter->Telemetry.AmpsInitialised = FALSE;
+        Adapter->Telemetry.AmpsSenseArmed = FALSE;
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+        return;
+    }
 
     if (ntasi_tas2764_build_shutdown_script(script, RTL_NUMBER_OF(script), &count) !=
         NTASI_TAS2764_OK)

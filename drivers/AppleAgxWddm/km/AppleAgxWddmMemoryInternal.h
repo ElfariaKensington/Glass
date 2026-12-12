@@ -281,6 +281,7 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
+#define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
@@ -607,6 +608,10 @@ NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
 NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
+NTSTATUS AgxwReferenceAllocationShadowRecordForSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex,
+    uint64_t PhysicalAddress, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T Length, uint64_t *ResolvedOffset,

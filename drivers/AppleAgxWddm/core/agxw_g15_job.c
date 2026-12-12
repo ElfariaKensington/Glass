@@ -40,7 +40,7 @@
 #define G15_VM_END ((UINT64_C(1) << 42) - UINT64_C(0x8000))
 
 #define G15_QUEUE_CAP 256u
-#define G15_UNITS 8u     /* Depth-8 hardware render pipelining (shared PB + UMA) */
+#define G15_UNITS 16u    /* Depth-16 hardware render pipelining (matches Mesa defer-kick cap) */
 #define G15_CP_UNITS 12u /* Depth-12 hardware compute pipelining */
 #define G15_ORDER_RING 64u /* Decoupled FIFO retirement ring (eliminates B3 HoL blocking) */
 #define G15_TOTAL_INFLIGHT G15_ORDER_RING
@@ -119,31 +119,41 @@ _Static_assert(G15_ORDER_RING == 64u, "G15 order ring matches AGXW_G17R_MAX_INFL
 #define VA_RPOOL(i) (VA_RPOOL_BASE + (uint64_t)(i) * CHUNK_4M)
 #define VA_RSTATE (VA_RPOOL_BASE + (uint64_t)G15_R_UMA_POOL_CHUNKS * CHUNK_4M)
 #define VA_RLIST (VA_RSTATE + G15_R_UMA_STATE_BYTES)
-#define VA_RAUX(k) (VA_RLIST + UINT64_C(0x100000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_RAUX_BASE (VA_RLIST + UINT64_C(0x100000))
+#define VA_RAUX(k) (VA_RAUX_BASE + (uint64_t)(k) * PAGE_SIZE)
 
 #define VA_PB_HEAP(i) (UINT64_C(0x70c0000000) + (uint64_t)(i) * CHUNK_4M)
-#define VA_TA_WORK(k) (UINT64_C(0x70e0000000) + (uint64_t)(k) * UINT64_C(0x10000))
-#define VA_FS_WORK(k) (UINT64_C(0x70e0100000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_TA_WORK_BASE UINT64_C(0x70e0000000)
+#define VA_TA_WORK(k) (VA_TA_WORK_BASE + (uint64_t)(k) * PAGE_SIZE)
+#define VA_FS_WORK_BASE UINT64_C(0x70e0100000)
+#define VA_FS_WORK(k) (VA_FS_WORK_BASE + (uint64_t)(k) * PAGE_SIZE)
 #define VA_CP_WORK(k) (UINT64_C(0x70e0200000) + (uint64_t)(k) * UINT64_C(0x10000))
 #define VA_PB_PAGES UINT64_C(0x1074000000)
-#define VA_SCENE_LIST(k) (UINT64_C(0x1074040000) + (uint64_t)(k) * UINT64_C(0x10000))
+#define VA_SCENE_LIST_BASE UINT64_C(0x1074040000)
+#define VA_SCENE_LIST(k) (VA_SCENE_LIST_BASE + (uint64_t)(k) * PAGE_SIZE)
 
-#define VA_TPC(k, i) \
-    (UINT64_C(0x7040000000) + (uint64_t)(k) * UINT64_C(0x02000000) + (uint64_t)(i) * CHUNK_4M)
-#define VA_TILEMAP(k, i) \
-    (UINT64_C(0x7041000000) + (uint64_t)(k) * UINT64_C(0x02000000) + (uint64_t)(i) * CHUNK_4M)
+#define VA_PASS_AUX_BASE UINT64_C(0x7030000000)
+#define VA_PASS_AUX(k) (VA_PASS_AUX_BASE + (uint64_t)(k) * UINT64_C(0x20000))
 #define VA_CT(k) (UINT64_C(0x7080000000) + (uint64_t)(k) * UINT64_C(0x01000000))
-#define VA_PASS_AUX(k) (UINT64_C(0x7030000000) + (uint64_t)(k) * UINT64_C(0x100000))
+#define VA_TPC(k, i) \
+    (UINT64_C(0x7090000000) + (uint64_t)(k) * UINT64_C(0x02000000) + (uint64_t)(i) * CHUNK_4M)
+#define VA_TILEMAP(k, i) \
+    (UINT64_C(0x7091000000) + (uint64_t)(k) * UINT64_C(0x02000000) + (uint64_t)(i) * CHUNK_4M)
+#define VA_PRE_META_BASE UINT64_C(0x1006080000)
+#define VA_PRE_META_STRIDE UINT64_C(0x10000) /* 4 x 16 KiB: pre[0..2] + heap_meta */
+#define VA_HEAP_META(k) (VA_PRE_META_BASE + (uint64_t)(k) * VA_PRE_META_STRIDE + UINT64_C(0xc000))
+#define VA_SCENE_USER_BASE UINT64_C(0x1006200000)
+#define VA_SCENE_USER(k) (VA_SCENE_USER_BASE + (uint64_t)(k) * UINT64_C(0x10000))
 _Static_assert(VA_RAUX(G15_UNITS) <= VA_PASS_AUX(0), "render UMA must not overlap pass_aux");
-_Static_assert(VA_PASS_AUX(G15_UNITS) <= VA_TPC(0, 0), "pass_aux must not overlap TPC");
+_Static_assert(VA_PASS_AUX(G15_UNITS) <= VA_CPOOL_BASE, "pass_aux must not overlap compute UMA");
+_Static_assert(VA_CLIST + 0x4000u <= VA_CSLOT_BASE(0), "compute UMA must not overlap cslots");
+_Static_assert(VA_CSLOT_BASE(G15_CP_UNITS) <= VA_CT(0), "cslots must not overlap CT");
+_Static_assert(VA_CT(G15_UNITS) <= VA_TPC(0, 0), "CT must not overlap TPC");
 _Static_assert(VA_TPC(0, G15_TPC_CHUNKS) <= VA_TILEMAP(0, 0), "TPC must not overlap tilemap");
 _Static_assert(VA_TILEMAP(0, G15_TILEMAP_CHUNKS) <= VA_TPC(1, 0),
                "tilemap must not overlap next unit TPC");
-_Static_assert(VA_TILEMAP(G15_UNITS - 1u, G15_TILEMAP_CHUNKS) <= VA_CPOOL_BASE,
-               "TPC/tilemap must not overlap compute UMA");
-_Static_assert(VA_CLIST + 0x4000u <= VA_CSLOT_BASE(0), "compute UMA must not overlap cslots");
-_Static_assert(VA_CSLOT_BASE(G15_CP_UNITS) <= VA_CT(0), "cslots must not overlap CT");
-_Static_assert(VA_CT(G15_UNITS) <= VA_PB_HEAP(0), "CT must not overlap PB heap");
+_Static_assert(VA_TILEMAP(G15_UNITS - 1u, G15_TILEMAP_CHUNKS) <= VA_PB_HEAP(0),
+               "TPC/tilemap must not overlap PB heap");
 _Static_assert(VA_PB_HEAP(G15_PB_HEAP_CHUNKS) <= VA_TA_WORK(0), "PB heap must not overlap TA work");
 _Static_assert(VA_TA_WORK(G15_UNITS) <= VA_FS_WORK(0), "TA work must not overlap FS work");
 _Static_assert(VA_FS_WORK(G15_UNITS) <= VA_CP_WORK(0), "FS work must not overlap CP work");
@@ -153,22 +163,25 @@ _Static_assert(VA_PB_PAGES + G15_PB_PAGE_LIST_SIZE <= VA_SCENE_LIST(0),
                "PB pages must not overlap scene_list");
 _Static_assert(VA_SCENE_LIST(G15_UNITS) <= UINT64_C(0x1080000000),
                "scene_list must stay inside J516c driver range 1");
+_Static_assert(VA_PRE_META_BASE + (uint64_t)G15_UNITS * VA_PRE_META_STRIDE <= VA_SCENE_USER_BASE,
+               "pre/meta slab must not overlap scene_user slab");
+_Static_assert(VA_SCENE_USER(G15_UNITS) <= VA_PB_PAGES,
+               "scene_user slab must not overlap PB pages");
+_Static_assert((uint64_t)G15_UNITS * UINT64_C(0x100) <= PAGE_SIZE,
+               "render ITS slab fits one 16 KiB shared page");
+_Static_assert((uint64_t)G15_UNITS * UINT64_C(0x400) <= PAGE_SIZE,
+               "render barrier slab fits one 16 KiB FW page");
+_Static_assert((uint64_t)G15_UNITS * UINT64_C(0x20000) <= CHUNK_4M &&
+                   (uint64_t)G15_UNITS * VA_PRE_META_STRIDE <= CHUNK_4M &&
+                   (uint64_t)G15_UNITS * UINT64_C(0x10000) <= UINT64_C(94) * PAGE_SIZE,
+               "coalesced render slabs fit contiguous mapping caps");
 _Static_assert(G15_R_UMA_POOL_CHUNKS * 2u <= 256u && G15_CP_UMA_POOL_CHUNKS * 2u <= 256u,
                "UMA pool table rows fit 16 KiB list");
 _Static_assert(G15_PB_HEAP_CHUNKS + 1u + G15_CP_UMA_POOL_CHUNKS + 2u + G15_CP_UNITS * 4u +
-                       G15_R_UMA_POOL_CHUNKS + 2u + G15_UNITS * 17u <=
+                       G15_R_UMA_POOL_CHUNKS + 2u + 7u +
+                       G15_UNITS * (G15_TPC_CHUNKS + G15_TILEMAP_CHUNKS + 1u) <=
                    AGXW_G17_JOB_MAX_USER_OBJECTS,
                "G15C user objects fit AGXW_G17_JOB_MAX_USER_OBJECTS");
-#define VA_PASS_COMPACT_STRIDE UINT64_C(0x120000)
-#define VA_PRE0(k) (UINT64_C(0x1006080000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-#define VA_PRE1(k) (UINT64_C(0x1006098000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-#define VA_PRE2(k) (UINT64_C(0x10060b0000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-#define VA_HEAP_META(k) (UINT64_C(0x1006140000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-#define VA_SCENE_USER(k) (UINT64_C(0x1006158000) + (uint64_t)(k) * VA_PASS_COMPACT_STRIDE)
-_Static_assert(VA_SCENE_USER(0) + 0x10000u <= VA_PRE0(1),
-               "compact pass slot objects must not overlap next unit");
-_Static_assert(VA_SCENE_USER(G15_UNITS - 1u) + 0x10000u <= VA_PB_PAGES,
-               "compact pass slots must not overlap PB pages");
 
 /* Work & sequence sizes (26B123). */
 #define TA_WORK_SIZE 0x940u
@@ -367,6 +380,7 @@ struct g15_render_unit {
     struct g15_kobj ta_seq;
     struct g15_kobj fs_seq;
     struct g15_kobj scene;
+    struct g15_kobj its; /* AGXW_G15_PROT_SHARED: CPU-coherent TA/FS timestamps */
     struct g15_kobj own_barrier;
     struct g15_kobj prev_barrier;
     struct g15_kobj fs_prev_barrier;
@@ -476,7 +490,20 @@ struct agxw_g15_job_state {
     uint8_t cp_exposed;
     uint8_t pad_cp_uma[7];
 
-    /* Pipelined compute work slots (depth 8) and pipelined render pass slots (depth 4) */
+    /* Shared render-unit slabs coalesced across all G15_UNITS */
+    struct agxw_g17_job_object r_aux_slab;
+    struct agxw_g17_job_object r_scene_list_slab;
+    struct agxw_g17_job_object r_pass_aux_slab;
+    struct agxw_g17_job_object r_pre_meta_slab;
+    struct agxw_g17_job_object r_scene_user_slab;
+    struct agxw_g17_job_object r_ta_work_slab;
+    struct agxw_g17_job_object r_fs_work_slab;
+    struct g15_kobj r_seqs;
+    struct g15_kobj r_scenes;
+    struct g15_kobj r_its;
+    struct g15_kobj r_barriers;
+
+    /* Pipelined compute work slots (depth 12) and pipelined render pass slots (depth 16) */
     struct g15_compute_unit compute[G15_CP_UNITS];
     struct g15_render_unit render[G15_UNITS];
 
@@ -766,15 +793,15 @@ static void capture_job_fault_diag(struct agxw_g17_job *j)
             if (bs->diag_words[1] == 0u)
                 bs->diag_words[1] = ta_rd | (ta_wr << 8) | (ta_hd << 16) | (fs_rd << 24) |
                                     (fs_wr << 32) | (fs_hd << 40) | flags_hi;
-            const uint8_t *sc = (const uint8_t *)ru->scene.mem.cpu;
+            const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
             if (bs->diag_words[2] == 0u)
-                bs->diag_words[2] = sc != NULL ? get64_unaligned_v(sc, 0x600u) : 0u;
+                bs->diag_words[2] = its != NULL ? get64_unaligned_v(its, 0x00u) : 0u;
             if (bs->diag_words[3] == 0u)
-                bs->diag_words[3] = sc != NULL ? get64_unaligned_v(sc, 0x608u) : 0u;
+                bs->diag_words[3] = its != NULL ? get64_unaligned_v(its, 0x08u) : 0u;
             if (bs->diag_words[4] == 0u)
-                bs->diag_words[4] = sc != NULL ? get64_unaligned_v(sc, 0x620u) : 0u;
+                bs->diag_words[4] = its != NULL ? get64_unaligned_v(its, 0x20u) : 0u;
             if (bs->diag_words[5] == 0u)
-                bs->diag_words[5] = sc != NULL ? get64_unaligned_v(sc, 0x628u) : 0u;
+                bs->diag_words[5] = its != NULL ? get64_unaligned_v(its, 0x28u) : 0u;
             if (bs->diag_words[6] == 0u)
                 bs->diag_words[6] = get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF);
             if (bs->diag_words[7] == 0u)
@@ -969,6 +996,30 @@ static int alloc_work_obj(struct agxw_g17_job *j, struct agxw_g15_job_state *gs,
     kobj->va = fw_va;
     kobj->lower_va = uobj->va;
     return 0;
+}
+
+static void slice_user_obj(const struct agxw_g17_job_object *slab, uint64_t off, uint64_t bytes,
+                           struct agxw_g17_job_object *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->memory.cpu = slab->memory.cpu + (size_t)off;
+    out->memory.physical = slab->memory.physical + off;
+    out->memory.bytes = bytes;
+    out->va = slab->va + off;
+    out->bytes = bytes;
+    out->flags = slab->flags;
+    out->mapped = slab->mapped;
+}
+
+static void slice_kobj(const struct g15_kobj *slab, uint64_t off, uint64_t bytes,
+                       struct g15_kobj *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->mem.cpu = slab->mem.cpu + (size_t)off;
+    out->mem.physical = slab->mem.physical + off;
+    out->mem.bytes = bytes;
+    out->va = slab->va + off;
+    out->lower_va = (slab->lower_va != 0u) ? (slab->lower_va + off) : 0u;
 }
 
 /* ---- VM coverage validation -------------------------------------------------------- */
@@ -1771,8 +1822,8 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0x7a8u, compact_va(ru->pre[0].va));
     encode_render_metadata(w, 0x878u, gs->q_ta.user_stamp.va,
                            gs->q_ta.fw_stamp.va, target, 0u, uuid);
-    put64(w, 0x8c8u, ru->scene.va + 0x600u);
-    put64(w, 0x8d0u, ru->scene.va + 0x608u);
+    put64(w, 0x8c8u, ru->its.va + 0x00u);
+    put64(w, 0x8d0u, ru->its.va + 0x08u);
     put64(w, 0x8feu, gs->r_descriptor.va);
     put8(w, 0x906u, 1u);
     put64(w, 0x90fu, ru->aux_fw + 0x100u);
@@ -1983,8 +2034,8 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0xa50u, (uint64_t)u->depth_dimensions);
     encode_render_metadata(w, 0xbc0u, gs->q_fs.user_stamp.va,
                            gs->q_fs.fw_stamp.va, target, 1u, uuid);
-    put64(w, 0xc10u, ru->scene.va + 0x620u);
-    put64(w, 0xc18u, ru->scene.va + 0x628u);
+    put64(w, 0xc10u, ru->its.va + 0x20u);
+    put64(w, 0xc18u, ru->its.va + 0x28u);
     put64(w, 0xc46u, gs->r_descriptor.va);
     put8(w, 0xc4eu, 1u);
     put64(w, 0xc57u, ru->aux_fw + 0x200u);
@@ -2237,6 +2288,7 @@ static void scrub_render_pass(struct g15_render_unit *ru)
     memset(ru->heap_meta.memory.cpu, 0, 0x4000u);
     memset(ru->scene_user.memory.cpu, 0, 0x10000u);
     memset(ru->scene.mem.cpu, 0, SCENE_SIZE);
+    memset(ru->its.mem.cpu, 0, 0x40u);
     for (uint32_t i = 0; i < 3u; i++)
         memset(ru->pre[i].memory.cpu, 0, 0x4000u);
     ru->last_ttb0 = 0u;
@@ -2289,6 +2341,7 @@ static void scrub_render_pass_fast(struct g15_render_unit *ru)
     memset(ru->aux.memory.cpu, 0, 0x4000u);
     memset(ru->scene_list.memory.cpu, 0, 0x4000u);
     memset(ru->heap_meta.memory.cpu, 0, 0x4000u);
+    memset(ru->its.mem.cpu, 0, 0x40u);
     ru->clean = 1u;
 }
 
@@ -2947,17 +3000,55 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                        G15_R_UMA_STATE_BYTES, G15_R_UMA_POOL_CHUNKS, gs->r_list.va,
                        gs->r_submitted_obj.va, 0u);
 
+    uint64_t r_aux_fw = 0u, r_scratch_fw = 0u, r_ta_work_fw = 0u, r_fs_work_fw = 0u;
+    if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RAUX_BASE,
+                             (uint64_t)G15_UNITS * PAGE_SIZE, 1u, &gs->r_aux_slab)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_PARAMETER, VA_SCENE_LIST_BASE,
+                             (uint64_t)G15_UNITS * PAGE_SIZE, 1u, &gs->r_scene_list_slab)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PASS_AUX_BASE,
+                             (uint64_t)G15_UNITS * UINT64_C(0x20000), 1u, &gs->r_pass_aux_slab)) !=
+            0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PRE_META_BASE,
+                             (uint64_t)G15_UNITS * VA_PRE_META_STRIDE, 1u,
+                             &gs->r_pre_meta_slab)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_SCENE_USER_BASE,
+                             (uint64_t)G15_UNITS * UINT64_C(0x10000), 1u,
+                             &gs->r_scene_user_slab)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_KERNEL, VA_TA_WORK_BASE,
+                             (uint64_t)G15_UNITS * PAGE_SIZE, 1u, &gs->r_ta_work_slab)) != 0 ||
+        (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_KERNEL, VA_FS_WORK_BASE,
+                             (uint64_t)G15_UNITS * PAGE_SIZE, 1u, &gs->r_fs_work_slab)) != 0)
+        return st;
+    if ((st = map_obj_fw_alias(j, &gs->r_aux_slab, 1u, AGXW_G15_PROT_SHARED, &r_aux_fw)) != 0 ||
+        (st = map_obj_fw_alias(j, &gs->r_scene_user_slab, 1u, AGXW_G15_PROT_SHARED,
+                               &r_scratch_fw)) != 0 ||
+        (st = map_obj_fw_alias(j, &gs->r_ta_work_slab, 1u, AGXW_G15_PROT_SHARED_CACHED,
+                               &r_ta_work_fw)) != 0 ||
+        (st = map_obj_fw_alias(j, &gs->r_fs_work_slab, 1u, AGXW_G15_PROT_SHARED_CACHED,
+                               &r_fs_work_fw)) != 0)
+        return st;
+    if (agxw_g15_boot_map_lower(j->boot, gs->r_ta_work_slab.va, gs->r_ta_work_slab.memory.physical,
+                                G15_UNITS) != 0 ||
+        agxw_g15_boot_map_lower(j->boot, gs->r_fs_work_slab.va, gs->r_fs_work_slab.memory.physical,
+                                G15_UNITS) != 0)
+        return AGXW_G17_JOB_ERR_MAPPING;
+    j->trace.kernel_mappings += 2u;
+    if ((st = alloc_kobj(j, (uint64_t)G15_UNITS * UINT64_C(0x1000), AGXW_G15_PROT_FW_CACHED, 0,
+                         &gs->r_seqs)) != 0 ||
+        (st = alloc_kobj(j, (uint64_t)G15_UNITS * SCENE_SIZE, AGXW_G15_PROT_FW_CACHED, 0,
+                         &gs->r_scenes)) != 0 ||
+        (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_SHARED, 0, &gs->r_its)) != 0 ||
+        (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->r_barriers)) != 0)
+        return st;
+
     for (uint32_t k = 0; k < G15_UNITS; k++)
     {
         struct g15_render_unit *ru = &gs->render[k];
-        if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_USC, VA_RAUX(k), 0x4000u, 1u,
-                                 &ru->aux)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_PARAMETER, VA_SCENE_LIST(k), 0x4000u, 1u,
-                                 &ru->scene_list)) != 0)
-            return st;
+        uint64_t pre_off = (uint64_t)k * VA_PRE_META_STRIDE;
 
-        if ((st = map_obj_fw_alias(j, &ru->aux, 1u, AGXW_G15_PROT_SHARED, &ru->aux_fw)) != 0)
-            return st;
+        slice_user_obj(&gs->r_aux_slab, (uint64_t)k * PAGE_SIZE, PAGE_SIZE, &ru->aux);
+        slice_user_obj(&gs->r_scene_list_slab, (uint64_t)k * PAGE_SIZE, PAGE_SIZE, &ru->scene_list);
+        ru->aux_fw = r_aux_fw + (uint64_t)k * PAGE_SIZE;
 
         /* Pass slot */
         for (uint32_t i = 0; i < G15_TPC_CHUNKS; i++)
@@ -2975,37 +3066,46 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                 return st;
         }
         if ((st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_CT(k), CHUNK_4M, 1u,
-                                 &ru->ct)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PASS_AUX(k), 0x20000u, 1u,
-                                 &ru->pass_aux)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PRE0(k), 0x4000u, 1u,
-                                 &ru->pre[0])) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PRE1(k), 0x4000u, 1u,
-                                 &ru->pre[1])) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_PRE2(k), 0x4000u, 1u,
-                                 &ru->pre[2])) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_HEAP_META(k), 0x4000u, 1u,
-                                 &ru->heap_meta)) != 0 ||
-            (st = alloc_user_obj(j, gs, AGXW_G17_JOB_MEM_TARGET, VA_SCENE_USER(k), 0x10000u, 1u,
-                                 &ru->scene_user)) != 0)
+                                 &ru->ct)) != 0)
             return st;
+
+        slice_user_obj(&gs->r_pass_aux_slab, (uint64_t)k * UINT64_C(0x20000), UINT64_C(0x20000),
+                       &ru->pass_aux);
+        slice_user_obj(&gs->r_pre_meta_slab, pre_off + UINT64_C(0x0000), PAGE_SIZE, &ru->pre[0]);
+        slice_user_obj(&gs->r_pre_meta_slab, pre_off + UINT64_C(0x4000), PAGE_SIZE, &ru->pre[1]);
+        slice_user_obj(&gs->r_pre_meta_slab, pre_off + UINT64_C(0x8000), PAGE_SIZE, &ru->pre[2]);
+        slice_user_obj(&gs->r_pre_meta_slab, pre_off + UINT64_C(0xc000), PAGE_SIZE, &ru->heap_meta);
+        slice_user_obj(&gs->r_scene_user_slab, (uint64_t)k * UINT64_C(0x10000), UINT64_C(0x10000),
+                       &ru->scene_user);
 
         if ((st = map_obj_fw_alias(j, ru->tpc, G15_TPC_CHUNKS, AGXW_G15_PROT_SHARED,
-                                   &ru->tpc_fw)) != 0 ||
-            (st = map_obj_fw_alias(j, &ru->scene_user, 1u, AGXW_G15_PROT_SHARED,
-                                   &ru->scratch_fw)) != 0)
+                                   &ru->tpc_fw)) != 0)
             return st;
+        ru->scratch_fw = r_scratch_fw + (uint64_t)k * UINT64_C(0x10000);
 
-        if ((st = alloc_work_obj(j, gs, VA_TA_WORK(k), &ru->ta_work_user, &ru->ta_work)) != 0 ||
-            (st = alloc_work_obj(j, gs, VA_FS_WORK(k), &ru->fs_work_user, &ru->fs_work)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->ta_seq)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->fs_seq)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->scene)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->own_barrier)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->prev_barrier)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->fs_prev_barrier)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->fs_cp_barrier)) != 0)
-            return st;
+        slice_user_obj(&gs->r_ta_work_slab, (uint64_t)k * PAGE_SIZE, PAGE_SIZE, &ru->ta_work_user);
+        ru->ta_work.mem = ru->ta_work_user.memory;
+        ru->ta_work.va = r_ta_work_fw + (uint64_t)k * PAGE_SIZE;
+        ru->ta_work.lower_va = ru->ta_work_user.va;
+
+        slice_user_obj(&gs->r_fs_work_slab, (uint64_t)k * PAGE_SIZE, PAGE_SIZE, &ru->fs_work_user);
+        ru->fs_work.mem = ru->fs_work_user.memory;
+        ru->fs_work.va = r_fs_work_fw + (uint64_t)k * PAGE_SIZE;
+        ru->fs_work.lower_va = ru->fs_work_user.va;
+
+        slice_kobj(&gs->r_seqs, (uint64_t)k * UINT64_C(0x1000), UINT64_C(0x800), &ru->ta_seq);
+        slice_kobj(&gs->r_seqs, (uint64_t)k * UINT64_C(0x1000) + UINT64_C(0x800), UINT64_C(0x800),
+                   &ru->fs_seq);
+        slice_kobj(&gs->r_scenes, (uint64_t)k * SCENE_SIZE, SCENE_SIZE, &ru->scene);
+        slice_kobj(&gs->r_its, (uint64_t)k * UINT64_C(0x100), UINT64_C(0x100), &ru->its);
+        slice_kobj(&gs->r_barriers, (uint64_t)k * UINT64_C(0x400) + UINT64_C(0x000),
+                   UINT64_C(0x100), &ru->own_barrier);
+        slice_kobj(&gs->r_barriers, (uint64_t)k * UINT64_C(0x400) + UINT64_C(0x100),
+                   UINT64_C(0x100), &ru->prev_barrier);
+        slice_kobj(&gs->r_barriers, (uint64_t)k * UINT64_C(0x400) + UINT64_C(0x200),
+                   UINT64_C(0x100), &ru->fs_prev_barrier);
+        slice_kobj(&gs->r_barriers, (uint64_t)k * UINT64_C(0x400) + UINT64_C(0x300),
+                   UINT64_C(0x100), &ru->fs_cp_barrier);
         ru->clean = 1u;
     }
 
@@ -3194,6 +3294,93 @@ static int render_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t u
     return 0;
 }
 
+static int compute_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t unit)
+{
+    for (uint32_t i = 0; i < gs->cp_inflight_count; i++)
+    {
+        uint32_t idx = (gs->cp_inflight_head + i) % G15_CP_UNITS;
+        if (gs->cp_inflight[idx].unit == unit)
+            return 1;
+    }
+    return 0;
+}
+
+/* Prefer an idle unit already owned by vm_ttb0 (same-VM fast scrub), then an
+ * already-clean unit, falling back to any idle unit (which gets full cross-VM
+ * security scrubbing before use). Avoids constant 28 MiB WC zeroes during
+ * DWM <-> App alternation without relaxing cross-VM isolation. */
+static int g15_pick_render_unit(const struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                uint32_t *out_unit)
+{
+    uint32_t start = gs->next_render_unit % G15_UNITS;
+    uint32_t clean_pick = G15_UNITS;
+    uint32_t any_pick = G15_UNITS;
+
+    for (uint32_t off = 0u; off < G15_UNITS; off++)
+    {
+        uint32_t u = (start + off) % G15_UNITS;
+        const struct g15_render_unit *ru = &gs->render[u];
+        if (render_unit_in_flight(gs, u))
+            continue;
+        if (vm_ttb0 != 0u && ru->last_ttb0 == vm_ttb0)
+        {
+            *out_unit = u;
+            return 1;
+        }
+        if (clean_pick == G15_UNITS && ru->clean != 0u)
+            clean_pick = u;
+        if (any_pick == G15_UNITS)
+            any_pick = u;
+    }
+    if (clean_pick < G15_UNITS)
+    {
+        *out_unit = clean_pick;
+        return 1;
+    }
+    if (any_pick < G15_UNITS)
+    {
+        *out_unit = any_pick;
+        return 1;
+    }
+    return 0;
+}
+
+static int g15_pick_compute_unit(const struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
+                                 uint32_t *out_unit)
+{
+    uint32_t start = gs->next_compute_unit % G15_CP_UNITS;
+    uint32_t unused_pick = G15_CP_UNITS;
+    uint32_t any_pick = G15_CP_UNITS;
+
+    for (uint32_t off = 0u; off < G15_CP_UNITS; off++)
+    {
+        uint32_t u = (start + off) % G15_CP_UNITS;
+        const struct g15_compute_unit *cu = &gs->compute[u];
+        if (compute_unit_in_flight(gs, u))
+            continue;
+        if (vm_ttb0 != 0u && cu->scrubbed != 0u && cu->last_ttb0 == vm_ttb0)
+        {
+            *out_unit = u;
+            return 1;
+        }
+        if (unused_pick == G15_CP_UNITS && cu->last_ttb0 == 0u)
+            unused_pick = u;
+        if (any_pick == G15_CP_UNITS)
+            any_pick = u;
+    }
+    if (unused_pick < G15_CP_UNITS)
+    {
+        *out_unit = unused_pick;
+        return 1;
+    }
+    if (any_pick < G15_CP_UNITS)
+    {
+        *out_unit = any_pick;
+        return 1;
+    }
+    return 0;
+}
+
 int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
@@ -3264,8 +3451,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         gs->has_cached_render = 1u;
     }
 
-    uint32_t k = gs->next_render_unit;
-    if (render_unit_in_flight(gs, k))
+    uint32_t k = 0u;
+    if (!g15_pick_render_unit(gs, job->vm_ttb[0], &k))
         return AGXW_G17_JOB_ERR_BUSY;
     struct g15_render_unit *ru = &gs->render[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
@@ -3305,6 +3492,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     ru->ct_dirty = cl.enabled ? cl.bytes : 0u;
     ru->was_clustered = cl.enabled ? 1u : 0u;
     ru->clean = 0u;
+    memset(ru->its.mem.cpu, 0, 0x40u);
 
     encode_ta_work(bs, gs, ru, &cmd, &rt[0], &geo, &cl, job->context, target, stage, uuid);
     encode_fs_work(bs, gs, ru, &cmd, &rt[1], &geo, job->context, target, stage - 1u, uuid);
@@ -3618,13 +3806,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (st != 0)
         return st;
 
-    uint32_t k = gs->next_compute_unit;
-    for (uint32_t i = 0; i < gs->cp_inflight_count; i++)
-    {
-        uint32_t idx = (gs->cp_inflight_head + i) % G15_CP_UNITS;
-        if (gs->cp_inflight[idx].unit == k)
-            return AGXW_G17_JOB_ERR_BUSY;
-    }
+    uint32_t k = 0u;
+    if (!g15_pick_compute_unit(gs, job->vm_ttb[0], &k))
+        return AGXW_G17_JOB_ERR_BUSY;
     struct g15_compute_unit *cu = &gs->compute[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
 
@@ -3906,13 +4090,13 @@ static void g15_retire_ready_engines(struct agxw_g17_job *job, struct agxw_g15_j
         const struct g15_render_unit *ru = &gs->render[done.unit];
         uint32_t ri = done.generation & 63u;
         gs->r_ts_cache[ri].gen = done.generation;
-        if (ru->scene.mem.cpu != NULL)
+        if (ru->its.mem.cpu != NULL)
         {
-            const uint8_t *sc = (const uint8_t *)ru->scene.mem.cpu;
-            gs->r_ts_cache[ri].ts[0] = get64_unaligned_v(sc, 0x600u);
-            gs->r_ts_cache[ri].ts[1] = get64_unaligned_v(sc, 0x608u);
-            gs->r_ts_cache[ri].ts[2] = get64_unaligned_v(sc, 0x620u);
-            gs->r_ts_cache[ri].ts[3] = get64_unaligned_v(sc, 0x628u);
+            const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
+            gs->r_ts_cache[ri].ts[0] = get64_unaligned_v(its, 0x00u);
+            gs->r_ts_cache[ri].ts[1] = get64_unaligned_v(its, 0x08u);
+            gs->r_ts_cache[ri].ts[2] = get64_unaligned_v(its, 0x20u);
+            gs->r_ts_cache[ri].ts[3] = get64_unaligned_v(its, 0x28u);
         }
         else
         {
@@ -4062,11 +4246,11 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
                                 ((uint64_t)(gs->last_render.utile_width & 0xffu) << 32) |
                                 ((uint64_t)(gs->last_render.utile_height & 0xffu) << 40) |
                                 ((uint64_t)(gs->last_render.flags & 0xffffu) << 48);
-            const uint8_t *sc = (const uint8_t *)ru->scene.mem.cpu;
-            bs->diag_words[2] = sc != NULL ? get64_unaligned_v(sc, 0x600u) : 0u; /* ta_start */
-            bs->diag_words[3] = sc != NULL ? get64_unaligned_v(sc, 0x608u) : 0u; /* ta_end */
-            bs->diag_words[4] = sc != NULL ? get64_unaligned_v(sc, 0x620u) : 0u; /* frag_start */
-            bs->diag_words[5] = sc != NULL ? get64_unaligned_v(sc, 0x628u) : 0u; /* frag_end */
+            const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
+            bs->diag_words[2] = its != NULL ? get64_unaligned_v(its, 0x00u) : 0u; /* ta_start */
+            bs->diag_words[3] = its != NULL ? get64_unaligned_v(its, 0x08u) : 0u; /* ta_end */
+            bs->diag_words[4] = its != NULL ? get64_unaligned_v(its, 0x20u) : 0u; /* frag_start */
+            bs->diag_words[5] = its != NULL ? get64_unaligned_v(its, 0x28u) : 0u; /* frag_end */
             bs->diag_words[6] = get64_unaligned_v(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF);
             bs->diag_words[7] = (head_slot->uma_target & 0xffffffffu) |
                                 ((uint64_t)get32_v(gs->q_fs.user_stamp.mem.cpu, 0u) << 32);
@@ -4123,7 +4307,9 @@ static void g15_job_on_phase1(void *ctx)
         mem_barrier(job->boot);
 }
 
-static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
+/* Every channel idle and every queue's read pointer at its head: the firmware
+ * has consumed all submitted work and is doing nothing. */
+static int g15_job_queues_idle_consumed(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
 {
     if (!agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_TA) ||
         !agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_FS) ||
@@ -4132,6 +4318,13 @@ static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_
     if (get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_READ) != gs->q_ta.head ||
         get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_READ) != gs->q_fs.head ||
         get32_v(gs->q_cp.qstate.mem.cpu, QSTATE_READ) != gs->q_cp.head)
+        return 0;
+    return 1;
+}
+
+static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
+{
+    if (!g15_job_queues_idle_consumed(job, gs))
         return 0;
     if (gs->draw_ordinal != 0u)
     {
@@ -4155,49 +4348,186 @@ static int g15_job_queues_drained(struct agxw_g17_job *job, struct agxw_g15_job_
     return 1;
 }
 
+/* Sample the drain predicate's inputs into the recovery record (diagnostic only). */
+static void g15_recover_diag_sample(struct agxw_g17_job *job, struct agxw_g15_job_state *gs,
+                                    struct agxw_g15_recover_diag *d)
+{
+    const struct g15_queue *q[3] = {&gs->q_ta, &gs->q_fs, &gs->q_cp};
+    static const uint32_t ch[3] = {AGXW_G15_CHANNEL_TA, AGXW_G15_CHANNEL_FS,
+                                   AGXW_G15_CHANNEL_COMPUTE};
+    uint32_t bits = 0u;
+
+    if (d == NULL)
+        return;
+    for (uint32_t i = 0u; i < 3u; i++)
+    {
+        d->qread[i] = get32_v(q[i]->qstate.mem.cpu, QSTATE_READ);
+        d->qhead[i] = q[i]->head;
+        d->fw_stamp[i] = get32_v(q[i]->fw_stamp.mem.cpu, 0u);
+        d->user_stamp[i] = get32_v(q[i]->user_stamp.mem.cpu, 0u);
+        d->target_stamp[i] = q[i]->target_stamp;
+        if (agxw_g15_boot_channel_idle(job->boot, ch[i]))
+            bits |= 1u << i;
+        if (d->qread[i] == d->qhead[i])
+            bits |= 1u << (3u + i);
+        if (d->fw_stamp[i] == d->target_stamp[i] || d->user_stamp[i] == d->target_stamp[i])
+            bits |= 1u << (6u + i);
+    }
+    d->phase_at_end = agxw_g15_boot_phase(job->boot);
+    if (d->phase_at_end != 0u)
+        bits |= 1u << 9;
+    d->drained_bits = bits;
+}
+
+static int g15_recover_end(struct agxw_g17_job *job, struct agxw_g15_job_state *gs,
+                           struct agxw_g15_recover_diag *d, uint64_t start, uint32_t step,
+                           int status, int result)
+{
+    if (d == NULL)
+        return result;
+    d->fail_step = step;
+    d->fail_status = status;
+    if (step == AGXW_G15_RECOVER_OK)
+        d->succeeded++;
+    else
+        d->failed++;
+    if (gs != NULL && job->boot != NULL && !job->boot->powered_off)
+        g15_recover_diag_sample(job, gs, d);
+    {
+        uint64_t now = now_counter(job->boot);
+        uint64_t tpu = job->boot->ticks_per_us != 0u ? job->boot->ticks_per_us : 1u;
+        uint64_t us = now > start ? (now - start) / tpu : 0u;
+        d->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+    }
+    (void)agxw_g15_boot_recover_diag(job->boot); /* refresh the boot-side counters */
+    return result;
+}
+
+/* Further phase-1 halts answered while the queues drain. The firmware aborts
+ * one command per halt; with up to G15_TOTAL_INFLIGHT commands pipelined (all
+ * possibly from the faulting context, all touching the same bad VA), each may
+ * fault in turn after resume. Linux g16 runs one serialized flight and admits
+ * 32 recoveries per 10 s; budget the in-flight count plus slack, capped at 32. */
+#define G15_RECOVER_MIN_HALTS 4u
+#define G15_RECOVER_MAX_HALTS 32u
+/* Whole attempt, DeviceLock held: stays under dxgkrnl's 2 s TdrDelay. */
+#define G15_RECOVER_TOTAL_US UINT64_C(1500000)
+/* Commands the firmware aborts never write their completion stamps (Boot 18a,
+ * G15RecoverDiag: all channels idle, every queue read == head, TA/FS one stamp
+ * and CP two stamps short of target until the 500 ms window expired). Once the
+ * queues have stayed idle and fully consumed this long, nothing else will
+ * arrive: accept the drain; step 3 below re-syncs every stamp to its target. */
+#define G15_RECOVER_IDLE_SETTLE_US UINT64_C(20000)
+
 int agxw_g15_job_recover(struct agxw_g17_job *job)
 {
     struct agxw_g15_job_state *gs =
         (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    struct agxw_g15_recover_diag *d =
+        (job != NULL && job->boot != NULL) ? agxw_g15_boot_recover_diag(job->boot) : NULL;
+    uint64_t attempt_start;
+    uint32_t halt_budget;
     int st;
 
     if (job == NULL || gs == NULL || !job->published || job->boot == NULL ||
         !job->boot->running || job->boot->faulted || job->boot->powered_off)
+    {
+        if (d != NULL)
+        {
+            d->attempts++;
+            d->fail_step = AGXW_G15_RECOVER_PRECHECK;
+            d->fail_status = AGXW_G17_JOB_ERR_STATE;
+            d->failed++;
+        }
         return AGXW_G17_JOB_ERR_STATE;
+    }
+
+    attempt_start = now_counter(job->boot);
+    halt_budget = gs->order_count + G15_RECOVER_MIN_HALTS;
+    if (halt_budget > G15_RECOVER_MAX_HALTS)
+        halt_budget = G15_RECOVER_MAX_HALTS;
+    if (d != NULL)
+    {
+        d->attempts++;
+        d->further_halts = 0u;
+        d->halt_budget = halt_budget;
+        d->drain_polls = 0u;
+        d->entry_order_count = gs->order_count;
+        d->entry_render_inflight = gs->inflight_count;
+        d->entry_compute_inflight = gs->cp_inflight_count;
+    }
 
     /* 1. Execute 26B123 Phase 1 -> 2 -> 3 -> 0 firmware recovery handshake. */
     st = agxw_g15_boot_recover(job->boot, gs->order_count != 0u ? 1 : 0,
                                g15_job_on_phase1, job);
     if (st != 0)
-        return AGXW_G17_JOB_ERR_FIRMWARE;
+        return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HANDSHAKE, st,
+                               AGXW_G17_JOB_ERR_FIRMWARE);
 
-    /* 2. Wait up to 500 ms for firmware queues/channels to finish aborting and drain,
-     * answering up to 4 further halts (e.g. compute queued behind an aborted FS). */
+    /* 2. Wait up to 500 ms per window for firmware queues/channels to finish
+     * aborting and drain, answering further halts (each opens a new window)
+     * up to the budget above, all within G15_RECOVER_TOTAL_US. */
     uint64_t start = now_counter(job->boot);
     uint32_t polls = 0u;
     uint32_t further_halts = 0u;
+    uint32_t total_polls = 0u;
+    uint64_t idle_since = 0u;
+    uint32_t idle_polls = 0u;
     while (!g15_job_queues_drained(job, gs))
     {
         st = agxw_g15_boot_drain_recovery_rings(job->boot);
         if (st != 0)
-            return AGXW_G17_JOB_ERR_FIRMWARE;
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_RINGS, st,
+                                   AGXW_G17_JOB_ERR_FIRMWARE);
         if (agxw_g15_boot_phase(job->boot) == 1u)
         {
-            if (further_halts >= 4u)
-                return AGXW_G17_JOB_ERR_FIRMWARE;
+            if (further_halts >= halt_budget)
+                return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_HALT_BUDGET,
+                                       (int)further_halts, AGXW_G17_JOB_ERR_FIRMWARE);
             further_halts++;
+            if (d != NULL)
+                d->further_halts = further_halts;
             st = agxw_g15_boot_recover(job->boot, 1, g15_job_on_phase1, job);
             if (st != 0)
-                return AGXW_G17_JOB_ERR_FIRMWARE;
+                return g15_recover_end(job, gs, d, attempt_start,
+                                       AGXW_G15_RECOVER_REHANDSHAKE, st,
+                                       AGXW_G17_JOB_ERR_FIRMWARE);
             start = now_counter(job->boot);
             polls = 0u;
+            idle_polls = 0u;
             continue;
         }
+        if (g15_job_queues_idle_consumed(job, gs))
+        {
+            if (idle_polls == 0u)
+                idle_since = now_counter(job->boot);
+            idle_polls++;
+            if (deadline_expired(job->boot, idle_since, G15_RECOVER_IDLE_SETTLE_US, idle_polls,
+                                 200u))
+            {
+                if (d != NULL)
+                    d->abandoned_stamp_drains++;
+                break;
+            }
+        }
+        else
+        {
+            idle_polls = 0u;
+        }
         polls++;
+        total_polls++;
+        if (d != NULL)
+            d->drain_polls = total_polls;
+        if (deadline_expired(job->boot, attempt_start, G15_RECOVER_TOTAL_US, total_polls,
+                             15000u))
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_TOTAL_BUDGET,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
         if (deadline_expired(job->boot, start, UINT64_C(500000), polls, 5000u))
-            return AGXW_G17_JOB_ERR_TIMEOUT;
+            return g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_DRAIN_WINDOW,
+                                   AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT);
         agxw_g17_boot_sleep(job->boot, 100u);
     }
+    (void)g15_recover_end(job, gs, d, attempt_start, AGXW_G15_RECOVER_OK, 0, 0);
 
     /* 3. Firmware is drained and idle: re-sync service stamps, UMA pools, PB, and units. */
     if (gs->draw_ordinal != 0u)
@@ -4474,6 +4804,41 @@ int agxw_g15_job_needs_settle(const struct agxw_g17_job *job)
     return 0;
 }
 
+int agxw_g15_job_tail_needs_settle(const struct agxw_g17_job *job)
+{
+    const struct agxw_g15_job_state *gs =
+        (job != NULL) ? (const struct agxw_g15_job_state *)job->g15 : NULL;
+    if (job == NULL || gs == NULL || job->boot == NULL || job->faulted ||
+        gs->order_count == 0u || job->inflight_generation == 0u)
+        return 0;
+    if (gs->order_done[gs->order_head] != 0u)
+        return 1;
+    if (gs->last_submitted_is_compute != 0u)
+    {
+        if (gs->cp_inflight_count > 0u)
+        {
+            uint32_t tail = (gs->cp_inflight_head + gs->cp_inflight_count - 1u) % G15_CP_UNITS;
+            const struct g15_inflight_compute *slot = &gs->cp_inflight[tail];
+            if (stamp_reached(get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u), slot->cp_stamp,
+                              gs->q_cp.target_stamp) ||
+                stamp_reached(get32_v(gs->q_cp.user_stamp.mem.cpu, 0u),
+                              slot->cp_stamp, gs->q_cp.target_stamp))
+                return 1;
+        }
+    }
+    else if (gs->inflight_count > 0u)
+    {
+        uint32_t tail = (gs->inflight_head + gs->inflight_count - 1u) % G15_UNITS;
+        const struct g15_inflight_render *slot = &gs->inflight[tail];
+        if (stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp) ||
+            stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), slot->fs_stamp,
+                          gs->q_fs.target_stamp))
+            return 1;
+    }
+    return 0;
+}
+
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end)
@@ -4498,17 +4863,17 @@ int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t genera
     for (uint32_t k = 0u; k < G15_UNITS; k++)
     {
         const struct g15_render_unit *ru = &gs->render[k];
-        if (ru->last_gen == generation && ru->scene.mem.cpu != NULL)
+        if (ru->last_gen == generation && ru->its.mem.cpu != NULL)
         {
-            const uint8_t *sc = (const uint8_t *)ru->scene.mem.cpu;
+            const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
             if (ta_start != NULL)
-                *ta_start = get64_unaligned_v(sc, 0x600u);
+                *ta_start = get64_unaligned_v(its, 0x00u);
             if (ta_end != NULL)
-                *ta_end = get64_unaligned_v(sc, 0x608u);
+                *ta_end = get64_unaligned_v(its, 0x08u);
             if (frag_start != NULL)
-                *frag_start = get64_unaligned_v(sc, 0x620u);
+                *frag_start = get64_unaligned_v(its, 0x20u);
             if (frag_end != NULL)
-                *frag_end = get64_unaligned_v(sc, 0x628u);
+                *frag_end = get64_unaligned_v(its, 0x28u);
             return 1;
         }
     }
@@ -4638,15 +5003,18 @@ int agxw_g15_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_v
     if (!agxw_g15_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
 
+    agxw_kernel_uat_batch_begin(vm->mapper);
     for (uint32_t i = 0; i < gs->all_object_count; i++)
     {
         st = map_user_obj_into(job, vm->mapper, gs->all_objects[i], allow_aliased);
         if (st != 0)
         {
+            agxw_kernel_uat_batch_end(vm->mapper);
             job->handoff_detail = gs->all_objects[i]->va;
             return st;
         }
     }
+    agxw_kernel_uat_batch_end(vm->mapper);
 
     if (vm->ttb0 != job->vm_ttb[0] || vm->ttb1 != job->vm_ttb[1])
     {

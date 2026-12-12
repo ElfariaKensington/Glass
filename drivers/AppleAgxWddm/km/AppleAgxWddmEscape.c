@@ -424,6 +424,21 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
         return AgxwEscapeWriteReply(header, payload, &time, sizeof(time));
     }
 
+    case AGXW_ESC_VIDEO_COMPLETE:
+    {
+        struct agxw_video_complete req;
+
+        NT_ASSERT(required == sizeof(req));
+        RtlCopyMemory(&req, payload, sizeof(req));
+        if (agxw_video_complete_validate(&req) != 0) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+            return STATUS_INVALID_PARAMETER;
+        }
+        AgxwVideoNodeCompleteByTag(Adapter, req.node_ordinal, req.tag);
+        AgxwEscapeSetStatus(header, 0);
+        return STATUS_SUCCESS;
+    }
+
     default:
         /* Unreachable: agxw_escape_validate already rejected unknown ops. Kept
          * so a future op added to the enum without a case here fails loudly. */

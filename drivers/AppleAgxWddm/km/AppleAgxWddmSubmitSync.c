@@ -759,34 +759,62 @@ NTSTATUS AgxwSubmitG17Locked(
     source.ttbat_physical = ttbat;
     source.vm_id = g17_context;
     /* Sync any shadowed 16 KiB UMA slab covering the DMA command buffer before
-     * reading AGXW_DMA_HEADER / command payloads from physical memory. O(1)
-     * no-op whenever no dynamic UMA shadow slabs are live. */
-    if (AgxwG17RenderHasLiveShadowSlabs(Adapter)) {
-        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
-            Adapter, vm_id, (uint64_t)Submit->DmaBufferVirtualAddress,
-            (uint64_t)Submit->DmaBufferSize);
-        if (!NT_SUCCESS(status))
+     * reading AGXW_DMA_HEADER / command payloads from physical memory. Share a
+     * single copy epoch across DMA-buffer sync, control-stream/CpuAuth sync,
+     * and AgxwPrimaryWritesAcquireLocked so shadowed pages are copied at most
+     * once per submission instead of 2-3 times with repeated TLB shootdowns. */
+    {
+        uint64_t submit_shadow_epoch = 0u;
+        BOOLEAN owns_shadow_epoch = FALSE;
+        if (AgxwG17RenderHasLiveShadowSlabs(Adapter) &&
+            Adapter->AllocationShadowActiveCopyEpoch == 0u) {
+            status = AgxwBeginAllocationShadowCopyEpochLocked(
+                Adapter, &submit_shadow_epoch);
+            if (!NT_SUCCESS(status))
+                return status;
+            owns_shadow_epoch = TRUE;
+        }
+        if (AgxwG17RenderHasLiveShadowSlabs(Adapter)) {
+            status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                Adapter, vm_id, (uint64_t)Submit->DmaBufferVirtualAddress,
+                (uint64_t)Submit->DmaBufferSize);
+            if (!NT_SUCCESS(status)) {
+                if (owns_shadow_epoch)
+                    (VOID)AgxwEndAllocationShadowCopyEpochLocked(
+                        Adapter, submit_shadow_epoch);
+                return status;
+            }
+        }
+        result = agxw_dma_fetch_command_profile(
+            AgxwHardwareProfile(Adapter), &source,
+            (uint64_t)Submit->DmaBufferVirtualAddress, Submit->DmaBufferSize,
+            Cmdbuf, CmdbufCapacity, &header, &failure_va);
+        status = AgxwSubmitDmaStatus(result);
+        if (!NT_SUCCESS(status)) {
+            if (owns_shadow_epoch)
+                (VOID)AgxwEndAllocationShadowCopyEpochLocked(
+                    Adapter, submit_shadow_epoch);
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
+                                 AGXW_G17_REASON_DMA_FETCH, result,
+                                 vm_id | (g17_context << 8),
+                                 failure_va != 0u
+                                     ? failure_va
+                                     : (uint64_t)Submit->DmaBufferVirtualAddress);
             return status;
-    }
-    result = agxw_dma_fetch_command_profile(
-        AgxwHardwareProfile(Adapter), &source,
-        (uint64_t)Submit->DmaBufferVirtualAddress, Submit->DmaBufferSize,
-        Cmdbuf, CmdbufCapacity, &header, &failure_va);
-    status = AgxwSubmitDmaStatus(result);
-    if (!NT_SUCCESS(status)) {
-        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
-                             AGXW_G17_REASON_DMA_FETCH, result,
-                             vm_id | (g17_context << 8),
-                             failure_va != 0u
-                                 ? failure_va
-                                 : (uint64_t)Submit->DmaBufferVirtualAddress);
+        }
+        status = AgxwG17RenderSubmitLocked(
+            Adapter, context, vm_id, Cmdbuf, header.cmdbuf_size,
+            (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
+            Submit->DmaBufferUmdPrivateDataSize,
+            Submit->SubmissionFenceId, ArmPoll, WakeTaWatch);
+        if (owns_shadow_epoch) {
+            NTSTATUS epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
+                Adapter, submit_shadow_epoch);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(epoch_status))
+                status = epoch_status;
+        }
         return status;
     }
-    return AgxwG17RenderSubmitLocked(
-        Adapter, context, vm_id, Cmdbuf, header.cmdbuf_size,
-        (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
-        Submit->DmaBufferUmdPrivateDataSize,
-        Submit->SubmissionFenceId, ArmPoll, WakeTaWatch);
 }
 
 NTSTATUS AgxwSubmitArgumentsValidate(
@@ -821,7 +849,7 @@ NTSTATUS AgxwSubmitArgumentsValidate(
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
             Adapter->Identity.gpu_generation != 13u &&
             (!Adapter->G17PrimaryWriteContract ||
-             !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter))))
+             !agxw_profile_is_unified(AgxwHardwareProfile(Adapter))))
             return STATUS_NOT_SUPPORTED;
         if (Adapter->G17PrimaryWriteContract &&
             p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) {

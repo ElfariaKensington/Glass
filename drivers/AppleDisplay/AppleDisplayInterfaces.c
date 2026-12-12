@@ -2070,19 +2070,19 @@ NTSTATUS AppleDisplaySetPointerShape(
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;
 #else
-    if (pSetPointerShape->Flags.Value != 0x1u &&
-        pSetPointerShape->Flags.Value != 0x2u &&
-        pSetPointerShape->Flags.Value != 0x4u)
+    if (pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_MONOCHROME &&
+        pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_COLOR &&
+        pSetPointerShape->Flags.Value != ASI_DISP_CURSOR_FLAG_MASKED_COLOR)
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayDirectOwnerActive()) {
         return AppleDisplayDirectCursorSetShape(
+            pSetPointerShape->Flags.Value,
             pSetPointerShape->pPixels, pSetPointerShape->Width,
             pSetPointerShape->Height, pSetPointerShape->Pitch,
-            pSetPointerShape->XHot, pSetPointerShape->YHot,
-            pSetPointerShape->Flags.Value);
+            pSetPointerShape->XHot, pSetPointerShape->YHot);
     }
 #endif
     if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))
@@ -2102,28 +2102,12 @@ NTSTATUS AppleDisplaySetPointerShape(
     ShadowAddress = Cursor->Shadows[ShadowIndex].CpuAddress;
     KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     __try {
-        if (pSetPointerShape->Flags.Value == 0x1u) {
-            CoreStatus = asi_disp_cursor_copy_monochrome(
-                pSetPointerShape->pPixels, pSetPointerShape->Width,
-                pSetPointerShape->Height, pSetPointerShape->Pitch,
-                pSetPointerShape->XHot, pSetPointerShape->YHot,
-                ShadowAddress,
-                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
-        } else if (pSetPointerShape->Flags.Value == 0x4u) {
-            CoreStatus = asi_disp_cursor_copy_masked_color(
-                pSetPointerShape->pPixels, pSetPointerShape->Width,
-                pSetPointerShape->Height, pSetPointerShape->Pitch,
-                pSetPointerShape->XHot, pSetPointerShape->YHot,
-                ShadowAddress,
-                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
-        } else {
-            CoreStatus = asi_disp_cursor_copy_argb(
-                pSetPointerShape->pPixels, pSetPointerShape->Width,
-                pSetPointerShape->Height, pSetPointerShape->Pitch,
-                pSetPointerShape->XHot, pSetPointerShape->YHot,
-                ShadowAddress,
-                ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
-        }
+        CoreStatus = asi_disp_cursor_copy_shape(
+            pSetPointerShape->Flags.Value,
+            pSetPointerShape->pPixels, pSetPointerShape->Width,
+            pSetPointerShape->Height, pSetPointerShape->Pitch,
+            pSetPointerShape->XHot, pSetPointerShape->YHot,
+            ShadowAddress, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);

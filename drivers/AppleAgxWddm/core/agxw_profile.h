@@ -15,7 +15,13 @@ enum agxw_profile_id
      * the initdata graph differs and is selected from the measured SGX
      * ID_VERSION generation, not from this profile id alone. */
     AGXW_PROFILE_T6000_G13 = 3,
-    AGXW_PROFILE_J514S = 4
+    /* J313 (T8103, Apple M1 G13G, macOS 27.2.1 / 26B131): unified ACPI\AURA8101
+     * adapter with 39-bit IAS / 40-bit OAS UAT, Direct DCP v27.2, and g14_v27_2
+     * firmware backend. */
+    AGXW_PROFILE_J313 = 4,
+    /* J514s (T6030, Apple M3 Pro G15S): unified ACPI\AURA6030 adapter with
+     * 42/42 UAT, Direct DCP, and G15 firmware backend. */
+    AGXW_PROFILE_J514S = 5
 };
 struct agxw_hardware_profile
 {
@@ -35,6 +41,7 @@ struct agxw_hardware_profile
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id);
 int agxw_profile_valid(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_unified(const struct agxw_hardware_profile *profile);
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
                                  uint64_t address, uint64_t size);
 int agxw_profile_user_range(const struct agxw_hardware_profile *profile,

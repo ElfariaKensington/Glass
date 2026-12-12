@@ -74,7 +74,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (out == NULL)
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
-    if (identity == NULL || !agxw_profile_is_42bit(profile))
+    if (identity == NULL || !agxw_profile_is_unified(profile))
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
 
     /* regs.rs get_g17_id / T6031 G15C / T6030 G15S identity.
@@ -97,6 +97,46 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (revision != 0x00u && revision != 0x01u && revision != 0x10u && revision != 0x11u &&
         revision != 0x20u && revision != 0x21u)
         return AGXW_G17_PARAMS_ERR_NODEV;
+
+    if (profile->id == AGXW_PROFILE_J313)
+    {
+        /* T8103 (Apple M1, G13G): family 0x04, variant 0x02 ('G'), 1 die,
+         * 1 cluster x 8 cores (7 or 8 active cores on MacBook Air J313). */
+        if (((identity->id_version >> 24) & 0xffu) != 0x04u ||
+            ((identity->id_version >> 16) & 0xffu) != 0x02u ||
+            dies != 1u || clusters != 1u || cores != 8u ||
+            (total != 7u && total != 8u))
+            return AGXW_G17_PARAMS_ERR_NODEV;
+        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
+            return AGXW_G17_PARAMS_ERR_IO;
+
+        out->gpu_generation = 13u;
+        out->gpu_variant = 0x47u; /* 'G' */
+        out->gpu_revision = revision;
+        out->chip_id = 0x8103u;
+        out->num_dies = dies;
+        out->num_clusters_total = clusters;
+        out->num_cores_per_cluster = cores;
+        for (uint32_t c = 0; c < count; c++)
+            out->core_masks[c] = masks[c];
+        out->max_frequency_khz = 1278000u;
+        out->usc_generation = 2u; /* AGX2 */
+        out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
+        out->max_commands_per_submission = MAX_COMMANDS;
+        out->max_attachments = MAX_ATTACHMENTS;
+        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
+        out->vm_start = profile->user_start;
+        out->vm_end = profile->user_end;
+        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
+        out->memory_limit = 0u;
+        out->client_memory_limit = 0u;
+        /* G13G 27.2 does NOT support SOFT_FAULTS; advertise fragment barriers
+         * and published hardware timestamps. */
+        out->features = AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
+        return 0;
+    }
 
     if (profile->id == AGXW_PROFILE_J516C)
     {

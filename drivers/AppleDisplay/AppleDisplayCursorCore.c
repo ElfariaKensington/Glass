@@ -69,18 +69,21 @@ int asi_disp_cursor_copy_argb(
 
 static void asi_disp_cursor_outline_inverted(
     uint8_t *target,
-    const uint8_t invert_map[ASI_DISP_CURSOR_MAX_HEIGHT][ASI_DISP_CURSOR_MAX_WIDTH],
+    const uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT],
     uint32_t width, uint32_t height)
 {
     uint32_t row;
     uint32_t col;
 
     for (row = 0; row < height; row++) {
+        uint64_t bits = invert_rows[row];
+        if (bits == 0u)
+            continue;
         for (col = 0; col < width; col++) {
             int dr;
             int dc;
 
-            if (!invert_map[row][col])
+            if ((bits & (1ULL << col)) == 0u)
                 continue;
             for (dr = -1; dr <= 1; dr++) {
                 for (dc = -1; dc <= 1; dc++) {
@@ -115,7 +118,7 @@ int asi_disp_cursor_copy_monochrome(
     const uint8_t *and_plane = (const uint8_t *)pixels;
     const uint8_t *xor_plane;
     uint8_t *target = (uint8_t *)dst;
-    uint8_t invert_map[ASI_DISP_CURSOR_MAX_HEIGHT][ASI_DISP_CURSOR_MAX_WIDTH];
+    uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT];
     uint32_t min_pitch;
     uint32_t row;
     uint32_t col;
@@ -135,7 +138,7 @@ int asi_disp_cursor_copy_monochrome(
 
     xor_plane = and_plane + (size_t)height * pitch;
     memset(target, 0, ASI_DISP_CURSOR_BUFFER_SIZE);
-    memset(invert_map, 0, sizeof(invert_map));
+    memset(invert_rows, 0, sizeof(invert_rows));
 
     for (row = 0; row < height; row++) {
         const uint8_t *and_row = and_plane + (size_t)row * pitch;
@@ -157,7 +160,7 @@ int asi_disp_cursor_copy_monochrome(
                 px = 0xFFFFFFFFu;
             } else if (a != 0u && x != 0u) {
                 px = 0xFF000000u;
-                invert_map[row][col] = 1u;
+                invert_rows[row] |= (1ULL << col);
                 has_invert = true;
             }
             if (px != 0u) {
@@ -168,7 +171,7 @@ int asi_disp_cursor_copy_monochrome(
         }
     }
     if (has_invert)
-        asi_disp_cursor_outline_inverted(target, invert_map, width, height);
+        asi_disp_cursor_outline_inverted(target, invert_rows, width, height);
 
     out_shape->width = width;
     out_shape->height = height;
@@ -189,7 +192,7 @@ int asi_disp_cursor_copy_masked_color(
 {
     const uint8_t *source = (const uint8_t *)pixels;
     uint8_t *target = (uint8_t *)dst;
-    uint8_t invert_map[ASI_DISP_CURSOR_MAX_HEIGHT][ASI_DISP_CURSOR_MAX_WIDTH];
+    uint64_t invert_rows[ASI_DISP_CURSOR_MAX_HEIGHT];
     uint32_t row_bytes;
     uint32_t row;
     uint32_t col;
@@ -208,7 +211,7 @@ int asi_disp_cursor_copy_masked_color(
         return ASI_DISP_CURSOR_ERR_RANGE;
 
     memset(target, 0, ASI_DISP_CURSOR_BUFFER_SIZE);
-    memset(invert_map, 0, sizeof(invert_map));
+    memset(invert_rows, 0, sizeof(invert_rows));
 
     for (row = 0; row < height; row++) {
         const uint8_t *src_row = source + (size_t)row * pitch;
@@ -228,7 +231,7 @@ int asi_disp_cursor_copy_masked_color(
                 px = (raw & 0x00FFFFFFu) | 0xFF000000u;
             } else if ((raw & 0x00FFFFFFu) != 0u) {
                 px = 0xFF000000u;
-                invert_map[row][col] = 1u;
+                invert_rows[row] |= (1ULL << col);
                 has_invert = true;
             }
             if (px != 0u) {
@@ -239,7 +242,7 @@ int asi_disp_cursor_copy_masked_color(
         }
     }
     if (has_invert)
-        asi_disp_cursor_outline_inverted(target, invert_map, width, height);
+        asi_disp_cursor_outline_inverted(target, invert_rows, width, height);
 
     out_shape->width = width;
     out_shape->height = height;
@@ -251,6 +254,29 @@ int asi_disp_cursor_copy_masked_color(
     out_shape->x_hot = x_hot;
     out_shape->y_hot = y_hot;
     return ASI_DISP_CURSOR_OK;
+}
+
+int asi_disp_cursor_copy_shape(
+    uint32_t flags, const void *pixels, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t x_hot, uint32_t y_hot, void *dst,
+    size_t dst_capacity, struct asi_disp_cursor_shape *out_shape)
+{
+    if (flags == ASI_DISP_CURSOR_FLAG_MONOCHROME) {
+        return asi_disp_cursor_copy_monochrome(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    if (flags == ASI_DISP_CURSOR_FLAG_COLOR) {
+        return asi_disp_cursor_copy_argb(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    if (flags == ASI_DISP_CURSOR_FLAG_MASKED_COLOR) {
+        return asi_disp_cursor_copy_masked_color(
+            pixels, width, height, pitch, x_hot, y_hot,
+            dst, dst_capacity, out_shape);
+    }
+    return ASI_DISP_CURSOR_ERR_FORMAT;
 }
 
 int asi_disp_cursor_clip(

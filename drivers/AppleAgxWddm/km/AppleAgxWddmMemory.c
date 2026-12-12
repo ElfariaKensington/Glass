@@ -4537,6 +4537,49 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS AgxwReferenceAllocationShadowRecordForSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex,
+    uint64_t PhysicalAddress, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
+{
+    struct ntasi_agx_bo_shadow_page *page;
+    uint64_t physical;
+    LONG references;
+
+    if (Reference != NULL)
+        RtlZeroMemory(Reference, sizeof(*Reference));
+    if (Adapter == NULL || Allocation == NULL || Record == NULL ||
+        Reference == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    if (Record->State != 2u ||
+        Record->Allocation != Allocation || Record->PageIndex != PageIndex ||
+        Record->Lookup.Allocation != Allocation ||
+        Record->Lookup.PageIndex != PageIndex ||
+        Record->Lookup.PhysicalAddress != physical ||
+        Record->Lookup.Generation == 0u ||
+        Record->Backing.PhysicalPages == NULL ||
+        Record->Backing.PhysicalPages[0] != physical ||
+        Record->Page.bound == 0u ||
+        Record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+        return STATUS_INVALID_DEVICE_STATE;
+    page = &Record->Page;
+    references = InterlockedIncrement(&Allocation->SubmissionReferenceCount);
+    if (references <= 0) {
+        (VOID)InterlockedDecrement(&Allocation->SubmissionReferenceCount);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    Reference->Allocation = Allocation;
+    Reference->PageIndex = Record->PageIndex;
+    Reference->PhysicalAddress = Record->Backing.PhysicalPages[0];
+    Reference->Generation = Record->Lookup.Generation;
+    RtlCopyMemory(
+        Reference->SourcePa, page->source_pa,
+        sizeof(Reference->SourcePa));
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
     PAGXW_ADAPTER Adapter,
@@ -7456,7 +7499,7 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
             AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
         }
         if (AgxwUsesAgx3Backend(adapter))
-            AgxwG17RenderDrainRetiredUmaSlabsLocked(adapter, TRUE);
+            AgxwG17RenderDrainRetiredUmaSlabsBatchedLocked(adapter);
     }
     AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
     AgxwDirectBindingRemoveAllocationLocked(

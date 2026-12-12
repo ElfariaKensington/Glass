@@ -158,7 +158,8 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->InternalGpuVirtualAddressRangeStart = 0u;
     caps->InternalGpuVirtualAddressRangeEnd = 0u;
 
-    /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
+    /* --- engine topology: 3D/Compute (0), Video Decode (1), Video Encode (2),
+     *     Copy (3), Video Processing (4) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
@@ -671,6 +672,7 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     struct agxw_unified_runtime_capabilities *Output)
 {
     BOOLEAN isJ516c;
+    BOOLEAN isJ313;
     BOOLEAN completionOk;
     uint32_t expectedChipId;
     uint32_t expectedGen;
@@ -680,7 +682,8 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
     isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
-    completionOk = isJ516c
+    isJ313 = AgxwIsJ313UnifiedOwner(Adapter);
+    completionOk = (isJ516c || isJ313)
         ? (Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
@@ -689,10 +692,12 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
                APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ516c
-        ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? 0x6030u : 0x6031u)
-        : 0x8142u;
-    expectedGen = isJ516c ? 15u : 17u;
+    expectedChipId = isJ313
+        ? 0x8103u
+        : (isJ516c
+               ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? 0x6030u : 0x6031u)
+               : 0x8142u);
+    expectedGen = isJ313 ? 13u : (isJ516c ? 15u : 17u);
     expectedVariant = isJ516c
         ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? (uint32_t)'S' : (uint32_t)'C')
         : (uint32_t)'G';
@@ -4337,8 +4342,9 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
     caps = (DXGK_PHYSICALADAPTERCAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* This is one physical adapter with one execution/paging node.  The
-     * physical-adapter handle is the DeviceHandle dxgkrnl supplied through
+    /* One physical adapter exposing 3D/Compute (0, also the paging node),
+     * Video Decode (1), Video Encode (2), Copy (3), and Video Processing (4).
+     * The physical-adapter handle is the DeviceHandle dxgkrnl supplied through
      * DXGKRNL_INTERFACE at StartDevice; synthesising any other handle would
      * break VidMm's physical-adapter identity. */
     caps->NumExecutionNodes = (WORD)AGXW_NODE_COUNT;
@@ -4396,12 +4402,26 @@ static NTSTATUS AgxwQueryNodePerfData(
 {
     struct agxw_node_perfdata_wire *data;
     struct agxw_g17_perf_snapshot perf;
+    UINT32 nodeOrdinal = AGXW_NODE_3D;
 
+    if (Query->pInputData != NULL) {
+        if (Query->InputDataSize < sizeof(UINT32)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlCopyMemory(&nodeOrdinal, Query->pInputData, sizeof(nodeOrdinal));
+        nodeOrdinal &= 0xFFFFu;
+        if (nodeOrdinal >= AGXW_NODE_COUNT) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     if (Query->OutputDataSize < sizeof(*data)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     data = (struct agxw_node_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
+    if (nodeOrdinal != AGXW_NODE_3D) {
+        return STATUS_SUCCESS;
+    }
     if (AgxwUsesAgx3Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
         data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
         data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;

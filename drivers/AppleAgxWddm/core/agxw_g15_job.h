@@ -70,6 +70,7 @@ int agxw_g15_job_can_pipeline_compute(const struct agxw_g17_job *job);
 int agxw_g15_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
                                           size_t bytes);
 int agxw_g15_job_needs_settle(const struct agxw_g17_job *job);
+int agxw_g15_job_tail_needs_settle(const struct agxw_g17_job *job);
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end);

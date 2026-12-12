@@ -64,6 +64,7 @@ struct ntasi_dart_handoff_runtime {
     uint64_t *roots[NTASI_DART_HANDOFF_ROOT_COUNT];
     struct ntasi_dart_handoff_ops ops;
     void *opaque;
+    const struct ntasi_dart_params *params;
     uint64_t iova_base;
     uint32_t page_count;
     uint8_t window_count;
@@ -78,6 +79,15 @@ int ntasi_dart_handoff_init(
     uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
     uint64_t iova_base, uint64_t length,
     const struct ntasi_dart_handoff_ops *ops, void *opaque);
+
+/* Generation-explicit variant (e.g. &ntasi_dart_params_t8020 on T8103).
+ * NULL params defaults to &ntasi_dart_params_t8110. */
+int ntasi_dart_handoff_init_with_params(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT],
+    uint64_t iova_base, uint64_t length,
+    const struct ntasi_dart_handoff_ops *ops, void *opaque,
+    const struct ntasi_dart_params *params);
 
 /*
  * Map page_count physical pages into one contiguous IOVA range. On

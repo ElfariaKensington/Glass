@@ -33,7 +33,7 @@ typeset -a includes flags sources objects
 includes=(
     /I "$shim" /I "$wdf_include" /I "$acx_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
-    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver"
+    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver" /I "$driver/../../common/adt"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /W4 /WX /kernel /GS-
@@ -49,12 +49,10 @@ flags=(
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DACX_VERSION_MAJOR=1 /DACX_VERSION_MINOR=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+    ${=EXTRA_CFLAGS:-}
 )
 if [[ "${NTASI_TARGET_J514S:-0}" == "1" ]]; then
     flags+=(/DNTASI_TARGET_J514S=1)
-fi
-if [[ -n "${EXTRA_CFLAGS:-}" ]]; then
-    flags+=(${=EXTRA_CFLAGS})
 fi
 # The eight *Core.c units are the host-tested seams.  AppleI2cCore.c is reused
 # from ../AppleI2c and AppleDart{,Runtime}Core.c from ../AppleDart, following
@@ -68,12 +66,15 @@ sources=(
     "$driver/AppleAdmacCore.c"
     "$driver/AppleNcoCore.c"
     "$driver/AppleTas2764Core.c"
+    "$driver/AppleTas5770Core.c"
     "$driver/AppleSpeakerSafetyCore.c"
+    "$driver/AppleAtspCore.c"
     "$driver/AppleCs42l84Core.c"
     "$driver/AppleMcaDmaCore.c"
     "$driver/AppleMcaCaptureCore.c"
     "$driver/AppleMcaRenderCore.c"
     "$driver/AppleMcaCrossoverCore.c"
+    "$driver/AppleMcaSgv2Core.c"
     "$driver/AppleMcaHw.c"
     "$driver/AppleMcaSpeakerSafety.c"
     "$driver/AppleMcaAmp.c"

@@ -3464,8 +3464,32 @@ asahi_d3dkmt_icd.json     = 1,,
 %AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
 %AppleAgxWddm.T6030DeviceDesc% = AppleAgxWddm_T6030_Device, ACPI\AURA6030
 %AppleAgxWddm.T6031DeviceDesc% = AppleAgxWddm_T6031_Device, ACPI\AURA6031
+%AppleAgxWddm.T8103DeviceDesc% = AppleAgxWddm_T8103_Device, ACPI\AURA8101
 %AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_T8142_Device, ACPI\AURA8171
 %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
+
+[AppleAgxWddm_T8103_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_T8103_Settings, AppleAgxWddm_VulkanIcd
+
+[AppleAgxWddm_T8103_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T8103_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_T8103_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 2
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 4
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 G13G"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 G13G"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
 [AppleAgxWddm_T6031_Device.NT]
 FeatureScore = D6
@@ -3485,8 +3509,8 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max GPU"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max G15C"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max G15C"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3531,8 +3555,8 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 (G17G)"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 G17G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3750,10 +3774,11 @@ HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,
 ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc       = "Apple M1 Pro / M2 Pro GPU"
-AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro display and GPU"
-AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
-AppleAgxWddm.T8142DeviceDesc  = "Apple M5 display and GPU"
+AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S / M2 Pro G14S"
+AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro G15S"
+AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
+AppleAgxWddm.T8103DeviceDesc  = "Apple M1 G13G"
+AppleAgxWddm.T8142DeviceDesc  = "Apple M5 G17G"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 
