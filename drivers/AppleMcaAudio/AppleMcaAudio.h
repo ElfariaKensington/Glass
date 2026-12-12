@@ -180,7 +180,7 @@
 /* How often the capture rings are drained.  There is no interrupt: see
  * README.md, "No interrupt by design". */
 #define NTASI_MCA_CAPTURE_TIMER_MS 10u
-#define NTASI_MCA_HEADPHONE_TIMER_MS 4u
+#define NTASI_MCA_HEADPHONE_TIMER_MS 2u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -414,6 +414,8 @@ typedef struct _NTASI_MCA_ADAPTER {
     WDFWAITLOCK         JackLock;
     WDFWORKITEM         JackPollWork;
     ULONG               JackPollTicks;
+    ULONG               LastHeadphonePacketDiag[6];
+    ULONG               HeadphoneReportTicks;
     ULONG               LastHeadphoneFlags;
     NTSTATUS            LastHeadphoneStatus;
     BOOLEAN             HeadphonePcmSeen;
