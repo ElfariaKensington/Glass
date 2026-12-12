@@ -234,9 +234,11 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
     if (gpio == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
-    if (offset + sizeof(ULONG) > Adapter->MappedLength[ResourceIndex])
+    if (Adapter->MappedLength[ResourceIndex] < sizeof(ULONG) ||
+        Pin > (Adapter->MappedLength[ResourceIndex] - sizeof(ULONG)) /
+                  NTASI_MCA_GPIO_REG_STRIDE)
         return STATUS_INVALID_PARAMETER;
+    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
 
     value = AppleMcaRead32(gpio, offset);
 

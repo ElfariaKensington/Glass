@@ -16,6 +16,11 @@ static void test_clamps(void)
     assert(ntasi_tas5770_clamp_dvc(0x40u) == 0x40u);
     assert(ntasi_tas5770_clamp_dvc(NTASI_TAS5770_DVC_LOCKED) == NTASI_TAS5770_DVC_LOCKED);
     assert(ntasi_tas5770_clamp_dvc(255u) == NTASI_TAS5770_DVC_CHIP_MAX);
+    assert(ntasi_tas5770_dvc_for_ceiling(0) == NTASI_TAS5770_DVC_FLOOR);
+    assert(ntasi_tas5770_dvc_for_ceiling(-2000) == NTASI_TAS5770_DVC_FLOOR);
+    assert(ntasi_tas5770_dvc_for_ceiling(-2001) == 41u);
+    assert(ntasi_tas5770_dvc_for_ceiling(-3750) == 75u);
+    assert(ntasi_tas5770_dvc_for_ceiling(-10000) == NTASI_TAS5770_DVC_LOCKED);
 
     /* Analog gain must never exceed the hardware ceiling (10 = +16.0 dBV). */
     assert(ntasi_tas5770_clamp_amp_gain(0u) == 0u);

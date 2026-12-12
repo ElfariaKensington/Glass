@@ -2536,7 +2536,9 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
     }
     /* G15C orders all render/compute submissions in strict submission order via
      * firmware barriers, so any valid prior_vdm / prior_cdm ordinal is satisfied. */
-    uint32_t active_cores = (j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES;
+    uint32_t active_cores = (j->boot != NULL && j->boot->trace.total_cores != 0u)
+                                ? j->boot->trace.total_cores
+                                : ((j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES);
     if (G15_UMA_BASE_SEEDS + g15_scs_extra_pages(rt[0].scs.pages, active_cores) +
             g15_scs_extra_pages(rt[1].scs.pages, active_cores) >
         (uint64_t)G15_R_UMA_POOL_CHUNKS * UINT64_C(1024))
@@ -2701,7 +2703,9 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
             avail = sizeof(tail);
         memcpy(tail, raw + AGXW_G17_UAPI_COMPUTE_UNSUPPORTED, avail);
     }
-    uint32_t active_cores = (j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES;
+    uint32_t active_cores = (j->boot != NULL && j->boot->trace.total_cores != 0u)
+                                ? j->boot->trace.total_cores
+                                : ((j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES);
     if (get32_le(tail, 0u) != 0u || get32_le(tail, 4u) != 0u ||
         g15_parse_ift(get64_le(tail, 8u), get64_le(tail, 16u), get32_le(tail, 24u),
                       get32_le(tail, 28u), get64_le(tail, 32u), get64_le(tail, 40u),

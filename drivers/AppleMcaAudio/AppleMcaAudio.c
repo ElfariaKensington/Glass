@@ -319,11 +319,8 @@ static VOID AppleMcaReadAcpiRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS));
 
-    /* Internal, not public: IOCTL_ACPI_EVAL_METHOD is an internal device
-     * control and the target is the ACPI-enumerated PDO below us.  A bounded
-     * timeout so a wedged ACPI path fails the read rather than hanging
-     * PrepareHardware. */
-    status = WdfIoTargetSendInternalIoctlSynchronously(
+    /* The ACPI PDO handles IOCTL_ACPI_EVAL_METHOD as IRP_MJ_DEVICE_CONTROL. */
+    status = WdfIoTargetSendIoctlSynchronously(
         WdfDeviceGetIoTarget(Adapter->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
         &inputDescriptor, &outputDescriptor, &options, &returned);
     if (!NT_SUCCESS(status))
@@ -741,6 +738,8 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    AppleMcaReadAcpiRenderOptIn(adapter);
+    AppleMcaReadRegistryRenderOptIn(adapter);
     status = AppleMcaMapResources(adapter, ResourcesTranslated);
     if (!NT_SUCCESS(status)) {
         adapter->Telemetry.LastError = status;
@@ -902,6 +901,9 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
     WdfSpinLockAcquire(adapter->HwLock);
     adapter->HardwareReady = TRUE;
     AppleMcaSafetyPollAmps(adapter);
+    adapter->RenderPermitted = (BOOLEAN)(adapter->AcpiRenderOptIn &&
+        adapter->RegistryRenderOptIn && !adapter->Safety.tripped && !adapter->Sgv2.hard_fault);
+    adapter->Telemetry.RenderPermitted = adapter->RenderPermitted;
     WdfSpinLockRelease(adapter->HwLock);
     return STATUS_SUCCESS;
 
@@ -1423,8 +1425,8 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
         if (prov->Version != NTASI_MCA_SGV2_VERSION || prov->Size != sizeof(*prov) ||
-            prov->ParamsCrc == 0u || prov->Channels == 0u ||
-            prov->Channels > NTASI_ATSP_MAX_CHANNELS ||
+            prov->ParamsCrc == 0u ||
+            prov->Channels != NTASI_MCA_RENDER_ENDPOINT_CHANNELS ||
             prov->SampleRate != NTASI_MCA_DEFAULT_RATE) {
             status = STATUS_INVALID_PARAMETER;
             break;
@@ -1464,18 +1466,20 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         WdfSpinLockAcquire(adapter->HwLock);
         if (adapter->Sgv2.owner_token != 0u &&
             !ntasi_sgv2_is_owner(&adapter->Sgv2, ownerToken)) {
-            WdfSpinLockRelease(adapter->HwLock);
-            WdfSpinLockRelease(adapter->CaptureLock);
             status = STATUS_ACCESS_DENIED;
-            break;
+        } else if (adapter->Sgv2.lease_active ||
+                   adapter->Telemetry.RenderPortConnected ||
+                   adapter->Telemetry.AmpsOutputActive) {
+            /* Wait for revocation and mute even when the new CRC matches. */
+            status = STATUS_SHARING_VIOLATION;
+        } else {
+            adapter->Atsp = nextAtsp;
+            ntasi_sgv2_set_provisioned(&adapter->Sgv2, prov->ParamsCrc, true);
+            adapter->LastAtspIdle100ns = AppleMcaSafetyNow();
+            status = STATUS_SUCCESS;
         }
-        adapter->Atsp = nextAtsp;
-        ntasi_sgv2_set_provisioned(&adapter->Sgv2, prov->ParamsCrc, true);
-        adapter->LastAtspIdle100ns = AppleMcaSafetyNow();
         WdfSpinLockRelease(adapter->HwLock);
         WdfSpinLockRelease(adapter->CaptureLock);
-
-        status = STATUS_SUCCESS;
         break;
     }
 

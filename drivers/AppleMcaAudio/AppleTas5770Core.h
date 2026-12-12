@@ -113,6 +113,7 @@
 #define NTASI_TAS5770_DVC_CHIP_MAX  0xC9u /* 201: mute / max attenuation */
 #define NTASI_TAS5770_DVC_LOCKED    0xC8u /* 200: ~-100 dB resting clamp */
 #define NTASI_TAS5770_DVC_FLOOR     0x28u /* 40: -20.0 dB hardware cap (0.5 dB/step) */
+#define NTASI_TAS5770_DVC_STEP_CDB  50u
 
 /* J313 factory analog ceiling: AMP_LEVEL = 10 (+16.0 dBV, ~9.0 V peak). */
 #define NTASI_TAS5770_AMP_GAIN_MAX  10u
@@ -155,6 +156,7 @@ enum ntasi_tas5770_status {
 };
 
 uint8_t ntasi_tas5770_clamp_dvc(unsigned int requested);
+uint8_t ntasi_tas5770_dvc_for_ceiling(int32_t ceiling_cdb);
 uint8_t ntasi_tas5770_clamp_amp_gain(unsigned int requested);
 uint8_t ntasi_tas5770_play_cfg0_value(uint8_t current, unsigned int gain_field);
 

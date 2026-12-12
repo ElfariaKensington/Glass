@@ -287,6 +287,28 @@ static const struct ntasi_csrt_alias_entry_v1 t6030_aliases[] = {
     {990, 1091}, /* dart-usb0: USB0 DART fault */
     {989, 1149}, /* dart-usb1: USB1 DART fault */
     {988, 1207}, /* dart-usb2: USB2 DART fault */
+    /* USB4 / ACIO / TBT PCIe (all 21 physical lines >= 1024; 971/972 skipped for apr) */
+    {987, 1131}, /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty */
+    {986, 1130}, /* acio-cpu0: ACIO0 RTKit mailbox recv-empty */
+    {985, 1111}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {984, 1099}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {983, 1126}, /* dart-acio0: ACIO0 DART fault */
+    {982, 1076}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {981, 1077}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {980, 1189}, /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty */
+    {979, 1188}, /* acio-cpu1: ACIO1 RTKit mailbox recv-empty */
+    {978, 1169}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {977, 1157}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {976, 1184}, /* dart-acio1: ACIO1 DART fault */
+    {975, 1134}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {974, 1135}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {973, 1247}, /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty */
+    {970, 1246}, /* acio-cpu2: ACIO2 RTKit mailbox recv-empty */
+    {969, 1227}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {968, 1215}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {967, 1242}, /* dart-acio2: ACIO2 DART fault */
+    {966, 1192}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {965, 1193}, /* dart-apciec2: TBT PCIe2 DART fault */
 };
 
 _Static_assert(sizeof(t6030_aliases) / sizeof(t6030_aliases[0]) ==

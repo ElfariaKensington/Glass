@@ -5912,6 +5912,14 @@ VOID AgxwCaptureFaultShadowMetaLocked(
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId);
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle,
+    _In_ BOOLEAN FlushDirty);
+VOID AgxwDetachSourceAliasesOnResetLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ BOOLEAN DropAll,
+    _In_ uint32_t FaultVmId);
 uint64_t AgxwUatEntryFrame(uint64_t Entry);
 uint64_t AgxwFrameBloomBit(uint64_t Frame);
 ULONG AgxwFramesSortUnique(

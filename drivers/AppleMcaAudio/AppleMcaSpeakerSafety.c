@@ -424,7 +424,20 @@ VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->SafetyTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->SafetyTimer, TRUE);
     }
-    AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_EXPLICIT);
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    ntasi_sgv2_on_resume(&Adapter->Sgv2);
+    Adapter->Safety.armed = FALSE;
+    ntasi_spksafe_supervisor_set_output_active(&Adapter->Safety, false,
+                                               AppleMcaSafetyNow());
+    Adapter->RenderPermitted = FALSE;
+    Adapter->Telemetry.RenderPermitted = FALSE;
+    if (Adapter->HardwareReady) {
+        AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+        AppleMcaSafetyApplyLocked(Adapter);
+        (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
 }
 
 VOID AppleMcaSafetySubmitSenseBlock(PNTASI_MCA_ADAPTER Adapter,
@@ -482,17 +495,24 @@ BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter)
     return ok;
 }
 
+VOID AppleMcaSafetyPanicLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Reason)
+{
+    ntasi_spksafe_supervisor_trip(&Adapter->Safety, Reason, ~0u);
+    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
+    AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+    AppleMcaSafetyApplyLocked(Adapter);
+    Adapter->AmpGroupOff = NT_SUCCESS(
+        AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE));
+    if (Adapter->AmpGroupOff)
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+    Adapter->RenderPermitted = FALSE;
+    Adapter->Telemetry.RenderPermitted = FALSE;
+}
+
 VOID AppleMcaSafetyPanic(PNTASI_MCA_ADAPTER Adapter, ULONG Reason)
 {
     WdfSpinLockAcquire(Adapter->HwLock);
-    ntasi_spksafe_supervisor_trip(&Adapter->Safety, Reason, ~0u);
-    ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
-    Adapter->AmpGroupOff = TRUE;
-    AppleMcaDmaDisconnectRenderPortT8103(Adapter);
-    AppleMcaSafetyApplyLocked(Adapter);
-    (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
-    Adapter->RenderPermitted = FALSE;
-    Adapter->Telemetry.RenderPermitted = FALSE;
+    AppleMcaSafetyPanicLocked(Adapter, Reason);
     WdfSpinLockRelease(Adapter->HwLock);
 }
 

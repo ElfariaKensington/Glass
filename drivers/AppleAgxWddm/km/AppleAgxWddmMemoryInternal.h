@@ -114,6 +114,7 @@ struct _AGXW_ALLOCATION {
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
     uint32_t OwnerVmId;
+    HANDLE OwnerKmdProcess;
     uint32_t ShadowBucketVmId;
     BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;

@@ -229,6 +229,44 @@ static const AVE_ENGINE_PROFILE g_AveProfT6031[2] = {
     },
 };
 
+/* T6030 (J514s / M3 Pro): single encoder /arm-io/ave, ave_coproc_6070, 26B123.
+ * Live ADT: PMGR 0x350700000 (IOA1=0x3a0 -> LS1=0x3a8 -> LW10=0x3b0 ->
+ * VENC_SYS=0x3d0 -> VENC_DMA=0x8000 -> PIPE4/PIPE5/ME0/ME1=0x8008..0x8020),
+ * dart-ave reg[0]=0x2CD030000 reg[1]=0x2CD040000, ave reg[1]=0x2CD800000 reg[2]=0x2CD050000. */
+static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
+    .SocId = 0x6030u,
+    .EngineIndex = 0u,
+    .AdtNodeName = "ave",
+    .PmgrBase = 0x350700000ULL,
+    .PmgrSize = 0x10000u,
+    .FabricParentCount = 3u,
+    /* IOA1 -> LS1 -> LW10 (enable-only; always-on fabric parents) */
+    .FabricParents = { 0x3a0u, 0x3a8u, 0x3b0u, 0u },
+    /* VENC_SYS -> VENC_DMA -> VENC_PIPE4, VENC_PIPE5, VENC_ME0 -> VENC_ME1 */
+    .PmgrDomains = { 0x3d0u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
+    .Dart0Base = 0x2CD030000ULL,
+    .Dart1Base = 0x2CD040000ULL,
+    .DartSize = 0x4000u,
+    .MboxBase = 0x2CD050000ULL,
+    .MboxSize = 0x4000u,
+    .MboxIdleOff = 0x38u,
+    .CoprocBase = 0x2CD800000ULL,
+    .CoprocSize = 0x800000u,
+    .Regs = &g_AveCoproc6070,
+    .VcbarMask = 0x000003fffffff800ULL,
+    .RestoreDataFirst = TRUE,
+    .LfsRefScale = 2u,
+    .FallbackTextPhys = 0ULL,
+    .FallbackTextSize = 0u,
+    .FallbackDataPhys = 0ULL,
+    .FallbackDataSize = 0u,
+    .CandPairCount = 6u,
+    .CandPairs = {
+        { 19u, 19u }, { 18u, 18u }, { 17u, 17u },
+        { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
+    },
+};
+
 #define AVE_DART_SID0                  0u
 #define AVE_DART_SID12                 12u
 #define AVE_DART_SID_MASK              ((1u << AVE_DART_SID0) | (1u << AVE_DART_SID12))
@@ -823,7 +861,7 @@ AveDetectSocFromAdt(VOID)
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
     if (soc == 0x6034u)
         soc = 0x6031u;
-    if (soc != 0x6031u && soc != 0x8142u)
+    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u)
         return 0u;
     return soc;
 }
@@ -4133,7 +4171,7 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
         Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
         Dev->Prof->SocId == 0x8152u) {
         Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
-    } else if (Dev->Prof->SocId == 0x6031u &&
+    } else if ((Dev->Prof->SocId == 0x6030u || Dev->Prof->SocId == 0x6031u) &&
                (Dev->TextSize == 0x154000u || Dev->TextSize == 0x134000u)) {
         Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
     } else if (Dev->TextSize == 0x14C000u) {
@@ -4228,7 +4266,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     for (uint32_t i = 0; i < numProfiles; ++i) {
         const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
             ? &g_AveProfT8152
-            : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142);
+            : ((g_AveMgr.SocId == 0x6030u)
+                ? &g_AveProfT6030
+                : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142));
 
         /* On T6031, skip ave1 cleanly if iBoot did not preload it. */
         if (i > 0u) {

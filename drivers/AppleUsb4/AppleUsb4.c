@@ -35,6 +35,7 @@
 #define T8142_CIO_INIT_BUSY(p)      (1u << (2u * (p) + 1u))
 #define T8142_CIO_BUSY_MASK         0xAAu
 
+#define T6030_CIO_RESET_CTRL        0x08u
 #define T6031_CIO_RESET_CTRL        0x2028u
 #define T6031_CIO_INIT_REQ(p)       (1u << (p))
 #define T6031_CIO_INIT_BUSY(p)      (1u << (16u + (p)))
@@ -78,6 +79,26 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8142 = {
     .HasAcioV1Layout     = FALSE,
 };
 
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6030 = {
+    .ChipId              = 0x6030u,
+    .Name                = "T6030 (Apple M3 Pro)",
+    .PmgrCioSubOff       = 0x08u,
+    .PmgrPcieSubOff      = 0x00u,
+    .CioResetReg         = T6030_CIO_RESET_CTRL,
+    .CioReqStride        = 1u,
+    .CioBusyBaseBit      = 16u,
+    .CioBusyStride       = 1u,
+    .CioPreBusyMask      = 0u,
+    .HasAopGpioInCrs     = TRUE,
+    .FallbackAopGpioPa   = 0ULL,
+    .FallbackAopGpioSize = 0u,
+    .LstxPins            = { 0x19u, 0x1Bu, 0x1Du, 0x19u },
+    .LstxBeforeRtkit     = TRUE,
+    .HoldLstxOnStop      = FALSE,
+    .StrictFwReadyCheck  = TRUE,
+    .HasAcioV1Layout     = TRUE,
+};
+
 static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6031 = {
     .ChipId              = 0x6031u,
     .Name                = "T6031 (Apple M3 Max)",
@@ -104,6 +125,8 @@ AppleUsb4SelectProfile(uint32_t ChipId)
     switch (ChipId) {
     case 0x8142u:
         return &kUsb4ProfileT8142;
+    case 0x6030u:
+        return &kUsb4ProfileT6030;
     case 0x6031u:
     case 0x6034u:
         return &kUsb4ProfileT6031;

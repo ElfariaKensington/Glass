@@ -32,6 +32,15 @@ uint8_t ntasi_tas5770_clamp_dvc(unsigned int requested)
     return (uint8_t)requested;
 }
 
+uint8_t ntasi_tas5770_dvc_for_ceiling(int32_t ceiling_cdb)
+{
+    unsigned int attenuation = ceiling_cdb < 0 ? (unsigned int)(-(int64_t)ceiling_cdb) : 0u;
+
+    /* Round toward more attenuation so the register never exceeds the grant. */
+    return ntasi_tas5770_clamp_dvc((attenuation + NTASI_TAS5770_DVC_STEP_CDB - 1u) /
+                                   NTASI_TAS5770_DVC_STEP_CDB);
+}
+
 uint8_t ntasi_tas5770_clamp_amp_gain(unsigned int requested)
 {
     if (requested > NTASI_TAS5770_AMP_GAIN_MAX)

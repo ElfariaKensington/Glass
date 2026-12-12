@@ -1831,7 +1831,9 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     if (St->SmcFileObj != NULL && St->SmcDevObj != NULL)
     {
         static const char *const kGpuKeys[] = { "Tg04", "Tg0C", "Tg16", "Tg21", "Tg33" };
-        static const char *const kDieKeys[] = { "TVD0", "Tp3P", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+        /* Live die/fabric sensors (deliberately exclude boot-latched peak-hold
+         * Tf06..Tf46 and burst-spiky Tp3P on T603x; matches AppleSmcGpio.c). */
+        static const char *const kDieKeys[] = { "TVD0", "Tp0b", "Tp2A", "Tf04", "Tf14", "Tf24", "Tf34", "Tf44" };
         ULONG i, bits = 0u, val = 0u;
         ULONG maxFan = 0u, maxFanCap = 0u;
         BOOLEAN anyIoctlFail = FALSE;
@@ -4908,6 +4910,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
         St->Vm[v].PendingCount = 0;
         St->Vm[v].PendingHead = 0;
     }
+    AgxwDetachSourceAliasesOnResetLocked(St->Adapter, TRUE, 0u);
 }
 
 static VOID AgxwG17rCaptureFaultVdmLocked(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
@@ -5229,6 +5232,11 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
         St->Vm[v].PendingCount = 0u;
         St->Vm[v].PendingHead = 0u;
     }
+    AgxwDetachSourceAliasesOnResetLocked(
+        St->Adapter, DropAll,
+        (!DropAll && FaultSlot > 0u && FaultSlot < AGXW_VM_CONTEXT_COUNT)
+            ? (uint32_t)FaultSlot
+            : 0u);
     AgxwG17rSyncOutstanding(St);
     AgxwG17rSyncFastPollLocked(St, TRUE);
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
@@ -5478,6 +5486,36 @@ static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AG
     return TRUE;
 }
 
+/*
+ * DeviceLock held. Mark a VM JobBroken on a non-faulting error path; if the VM
+ * has no work in flight or queued and its job (if any) is proven retired,
+ * retract it from hardware TTBAT, park the shared job, and mark Vm->Recovered
+ * so AgxwG17RenderProcessInflightLocked never stalls AgxwPagingWalkedIdleWaitLocked
+ * for 31 seconds until GPU-off.
+ */
+static VOID AgxwG17rMarkIdleBrokenLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                         USHORT Ddi, ULONG Where)
+{
+    if (Vm == NULL)
+        return;
+    Vm->JobBroken = TRUE;
+    if (St == NULL || Vm->Inflight || Vm->PendingCount != 0u ||
+        (Slot != 0u && St->InflightSlot == Slot))
+        return;
+    if (Vm->Job != NULL &&
+        (Vm->Job->faulted || !agxw_g17_job_retirement_proven(Vm->Job)))
+        return;
+    if (Slot != 0u && St->ActiveSlot == Slot)
+    {
+        if (AgxwG17rRetractActiveLocked(St, Ddi, Where) != 0)
+            return;
+        Vm->Redirected = TRUE;
+    }
+    if (Slot != 0u && St->SharedJobOwner == Slot)
+        AgxwG17rParkSharedJobLocked(St, Slot);
+    Vm->Recovered = TRUE;
+}
+
 /* Fix 1c/1d: check driver objects [StartIndex .. StartIndex + Count) of a slot's job;
  * re-assert once on a mismatch (or always, after a VidMm PDE change). A mapping
  * still wrong after that breaks the job: no later submit may reach the firmware. */
@@ -5497,9 +5535,10 @@ static BOOLEAN AgxwG17rObjectsSliceIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_V
         Vm->ObjectCount == 0u || Count == 0u || StartIndex >= Vm->ObjectCount ||
         StartIndex + Count > Vm->ObjectCount)
     {
-        Vm->JobBroken = TRUE;
+        ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
+        AgxwG17rMarkIdleBrokenLocked(St, Vm, Slot, Ddi, where);
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
-                       STATUS_INVALID_DEVICE_STATE, AGXW_G17R_WHERE(Slot, Vm->Context, 0), 0);
+                       STATUS_INVALID_DEVICE_STATE, where, 0);
         return FALSE;
     }
     if (St->TableFreeCount == 0u && St->TableCount >= 128u)
@@ -5513,12 +5552,15 @@ static BOOLEAN AgxwG17rObjectsSliceIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_V
                        ((ULONGLONG)check.reasserted << 32) | check.pages_checked);
     if (result == 0)
         return TRUE;
-    Vm->JobBroken = TRUE;
-    AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST, result != 1 ? result : check.reassert_status,
-                   AGXW_G17R_WHERE(Slot, Vm->Context, 0),
-                   (check.first_bad_va & UINT64_C(0x3ffffffffff)) |
-                       ((ULONGLONG)(check.mismatched > 0x3fffffu ? 0x3fffffu : check.mismatched)
-                        << 42));
+    {
+        ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
+        AgxwG17rMarkIdleBrokenLocked(St, Vm, Slot, Ddi, where);
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST, result != 1 ? result : check.reassert_status,
+                       where,
+                       (check.first_bad_va & UINT64_C(0x3ffffffffff)) |
+                           ((ULONGLONG)(check.mismatched > 0x3fffffu ? 0x3fffffu : check.mismatched)
+                            << 42));
+    }
     return FALSE;
 }
 
@@ -5674,7 +5716,10 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
     Vm->Mapper = &wrapper->Mapper;
     if (result != AGXW_KERNEL_UAT_OK)
     {
-        Vm->JobBroken = TRUE;
+        ULONG vmSlot = (Vm >= &St->Vm[1] && Vm < &St->Vm[AGXW_G17R_SLOTS])
+                           ? (ULONG)(Vm - &St->Vm[0])
+                           : 0u;
+        AgxwG17rMarkIdleBrokenLocked(St, Vm, vmSlot, AGXW_G17_DDI_JOB_OPEN, Where);
         AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_OPEN_FAILED, result, Where,
                        Vm->Root);
         return STATUS_INVALID_PARAMETER;
@@ -5748,9 +5793,9 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
         elapsedUs = AgxwG17rElapsedUs(start, frequency);
         if (result != 0)
         {
-            Vm->JobBroken = TRUE;
             Vm->ObjectsVerified = FALSE;
             Vm->VerifiedObjectCount = 0u;
+            AgxwG17rMarkIdleBrokenLocked(St, Vm, Slot, Ddi, where);
             AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, result, where, job->handoff_detail);
             return STATUS_INVALID_PARAMETER;
         }
@@ -5781,10 +5826,10 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
                 St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
             if (Vm->ObjectCount == 0u)
             {
-                Vm->JobBroken = TRUE;
+                ULONG objWhere = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
+                AgxwG17rMarkIdleBrokenLocked(St, Vm, Slot, Ddi, objWhere);
                 AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
-                               STATUS_INVALID_DEVICE_STATE,
-                               AGXW_G17R_WHERE(Slot, Vm->Context, 0), 0);
+                               STATUS_INVALID_DEVICE_STATE, objWhere, 0);
                 return STATUS_INVALID_PARAMETER;
             }
             (VOID)InterlockedIncrement(&St->ObjectsCheckSkipped);
@@ -5957,6 +6002,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         {
             if (St->SharedContext != 0u)
                 Vm->Job = NULL; /* nothing published: SharedJob stays NULL for other VMs */
+            AgxwG17rMarkIdleBrokenLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, where);
             AgxwG17rSchedulePersist(St, job, result);
         }
         return STATUS_INVALID_PARAMETER;

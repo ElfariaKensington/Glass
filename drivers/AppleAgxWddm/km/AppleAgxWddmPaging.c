@@ -5217,11 +5217,14 @@ NTSTATUS AgxwBuildPagingBuffer(
             adapter, pBuildPagingBuffer);
         break;
     case DXGK_OPERATION_NOTIFY_RESIDENCY:
-        /* Nothing is cached outside the allocation's own pages, so there is
-         * no driver state to drop or update.  Reporting success is truthful
-         * here and lets VidMm proceed with eviction; refusing would strand the
-         * allocation resident forever, which is the state Stage 5 exists to
-         * end. */
+        /* When VidMm notifies eviction (Resident == 0), flush any GPU-dirty
+         * shadow pages while the source PFNs are still locked and detach all
+         * source aliases / CpuAuthShadowHead links before VidMm unlocks them. */
+        if (pBuildPagingBuffer->NotifyResidency.hAllocation != NULL &&
+            pBuildPagingBuffer->NotifyResidency.Resident == 0u) {
+            AgxwDetachAllocationSourceAliasesByHandleLocked(
+                adapter, pBuildPagingBuffer->NotifyResidency.hAllocation, TRUE);
+        }
         status = STATUS_SUCCESS;
         break;
     default:

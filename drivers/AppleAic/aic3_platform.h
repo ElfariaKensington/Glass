@@ -77,7 +77,7 @@ static inline int ntasi_aic3_is_t6031_msi_profile(
  */
 struct ntasi_aic3_csrt_v1 ntasi_aic3_t6030_fixture(void);
 
-#define NTASI_AIC3_T6030_ALIAS_COUNT 6u
+#define NTASI_AIC3_T6030_ALIAS_COUNT 27u
 
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count);
 

@@ -2588,10 +2588,15 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     PAGXW_ADAPTER Adapter, uint32_t VmId)
 {
     PAGXW_ALLOCATION alloc;
+    HANDLE submit_kmd_process = NULL;
 
     if (Adapter == NULL || Adapter->CpuAuthShadowPageCount == 0u ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
+    if (VmId > 0u && VmId < AGXW_VM_CONTEXT_COUNT &&
+        Adapter->UserDevices[VmId] != NULL) {
+        submit_kmd_process = Adapter->UserDevices[VmId]->KmdProcess;
+    }
     for (alloc = Adapter->CpuAuthShadowHead; alloc != NULL;
          alloc = alloc->CpuAuthShadowNext) {
         SIZE_T limit;
@@ -2604,7 +2609,20 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
             alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
             continue;
-        (VOID)VmId;
+        /* Keep cross-process shareable allocations and same-process multi-device
+         * allocations coherent across devices (DWM/Explorer/WinUI), while
+         * isolating VM-private and other-process private allocations so one
+         * process never stalls or touches another process's private buffers. */
+        if (VmId != 0u && alloc->Plan.shareable == 0u) {
+            if (alloc->Plan.vm_private != 0u &&
+                alloc->OwnerVmId != 0u &&
+                alloc->OwnerVmId != VmId)
+                continue;
+            if (submit_kmd_process != NULL &&
+                alloc->OwnerKmdProcess != NULL &&
+                alloc->OwnerKmdProcess != submit_kmd_process)
+                continue;
+        }
         limit = alloc->CpuAuthShadowMaxPage + 1u;
         idx = alloc->CpuAuthShadowMinPage;
         while (idx < limit) {
@@ -2943,14 +2961,19 @@ done:
     return revoke_count;
 }
 
-static VOID AgxwDetachDestroyedAllocationSourceAliasesLocked(
-    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+static VOID AgxwDetachAllocationSourceAliasesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation, BOOLEAN FlushDirty)
 {
     SIZE_T idx;
+    BOOLEAN can_flush;
 
     if (Adapter == NULL || Allocation == NULL ||
         Allocation->FallbackRecords == NULL)
         return;
+    can_flush = FlushDirty &&
+                !AgxwAllocationOwnsCanonicalBacking(Allocation) &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                InterlockedCompareExchange(&Allocation->DestroyPending, 0, 0) == 0;
     for (idx = 0u; idx < Allocation->ShadowPageCount; idx++) {
         PAGXW_ALLOCATION_FALLBACK_RECORD rec =
             &Allocation->FallbackRecords[idx];
@@ -2962,10 +2985,67 @@ static VOID AgxwDetachDestroyedAllocationSourceAliasesLocked(
             AgxwCpuAuthShadowRemoveLocked(Adapter, Allocation);
         }
         if (rec->Page.gpu_dirty != 0u) {
+            if (can_flush &&
+                rec->Alias.Mdl != NULL &&
+                (rec->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) != 0 &&
+                AgxwAllocationSourcePagesMapped(
+                    Adapter, Allocation, rec->Page.source_pa)) {
+                AgxwMemoryCopyShadowBytesCommittedLocked(Adapter, rec);
+            }
             rec->Page.gpu_dirty = 0u;
             (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
         }
         AgxwMemorySourceAliasRelease(&rec->Alias);
+    }
+}
+
+static VOID AgxwDetachDestroyedAllocationSourceAliasesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+{
+    AgxwDetachAllocationSourceAliasesLocked(Adapter, Allocation, FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN FlushDirty)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || AgxwAllocationOwnsCanonicalBacking(allocation))
+        return;
+    AgxwDetachAllocationSourceAliasesLocked(Adapter, allocation, FlushDirty);
+}
+
+_Use_decl_annotations_
+VOID AgxwDetachSourceAliasesOnResetLocked(
+    PAGXW_ADAPTER Adapter, BOOLEAN DropAll, uint32_t FaultVmId)
+{
+    PAGXW_ALLOCATION alloc;
+
+    if (Adapter == NULL)
+        return;
+    if (!DropAll && FaultVmId == 0u)
+        return;
+    for (alloc = Adapter->AllocationList; alloc != NULL;
+         alloc = alloc->Next) {
+        if (!AgxwAllocationValid(alloc, Adapter) ||
+            alloc->FallbackRecords == NULL ||
+            alloc->ShadowPageCount == 0u ||
+            AgxwAllocationOwnsCanonicalBacking(alloc))
+            continue;
+        if (!DropAll) {
+            if (alloc->Plan.shareable != 0u ||
+                (alloc->Plan.vm_private == 0u && alloc->OpenCount > 1u))
+                continue;
+            if (alloc->OwnerVmId != FaultVmId &&
+                !(alloc->ShadowBucketLatched &&
+                  alloc->ShadowBucketVmId == FaultVmId))
+                continue;
+        }
+        AgxwDetachAllocationSourceAliasesLocked(Adapter, alloc, FALSE);
     }
 }
 
@@ -6095,6 +6175,15 @@ static NTSTATUS AgxwOpenAllocationImpl(
         allocation->OwnerVmId = device->VmId;
     } else if (allocation->OpenCount > 1u && !allocation->ShadowBucketLatched) {
         allocation->OwnerVmId = 0u;
+    }
+    if (allocation->Plan.shareable == 0u) {
+        if (pOpenAllocation->Flags.Create) {
+            allocation->OwnerKmdProcess = device->KmdProcess;
+        } else if (allocation->OwnerKmdProcess != device->KmdProcess) {
+            allocation->OwnerKmdProcess = NULL;
+        }
+    } else {
+        allocation->OwnerKmdProcess = NULL;
     }
     device->OpenAllocationCount++;
     open->Magic = AGXW_OPEN_ALLOCATION_MAGIC;

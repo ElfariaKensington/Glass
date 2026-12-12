@@ -1254,10 +1254,11 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x99cu, 40u);
         put32u(g, 0x9a0u, 10u);
         /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
-         * to 1500 ms (3.0 s 2-tick kill) so heavy outdoor Gen1 RT indirect dispatches
-         * are not killed prematurely at 501 ms while genuine infinite loops still
-         * trigger Phase 1 in-place recovery well inside 16 s 0x9cc and 60 s TDR. */
-        put32u(g, 0x9a4u, 1500u);
+         * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
+         * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
+         * prematurely while genuine infinite loops still trigger Phase 1 in-place
+         * recovery well inside 16 s 0x9cc and 30 s COMPUTE_TIMEOUT_US. */
+        put32u(g, 0x9a4u, is_g15s ? 3500u : 1500u);
         /* Core / Fender idle-off timers (40 ms core-on, 2 ms fender; avoids 2 ms power-cycling
          * between frames while preserving the same 42 ms total idle window). */
         put32u(g, 0x9bcu, 40u);
