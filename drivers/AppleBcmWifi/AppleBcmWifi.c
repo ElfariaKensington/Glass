@@ -1673,38 +1673,61 @@ AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
      * demotes to a bounded safety net instead. An explicit
      * PollIdleIntervalMs=0 means "never demote" and is honoured.
      */
-    claimed = InterlockedCompareExchange(&context->Hardware.InterruptsClaimed,
-                                         0, 0);
-    if (context->PollIdleIntervalMs != 0 &&
-        claimed > context->PollLastInterruptsClaimed) {
-        context->PollLastInterruptsClaimed = claimed;
+    /* A claimed mailbox interrupt does not prove that RX completions
+     * interrupt too. In particular, a 512 ms watchdog can stall TCP for
+     * seconds before eight consecutive missed polls are counted. */
+    if ((context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387 &&
+        context->LinkUp) {
+        context->PollTimerBackedOff = FALSE;
         context->PollNoMsiMsgStreak = 0;
-        if (!context->PollTimerBackedOff) {
-            context->PollTimerBackedOff = TRUE;
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                    "MSI delivery confirmed (%ld claimed); the completion-ring "
-                    "poll backs off from %lu ms to %lu ms\n",
-                    claimed, context->PollIntervalMs,
-                    context->PollIdleIntervalMs);
+        context->PollLastInterruptsClaimed =
+            InterlockedCompareExchange(&context->Hardware.InterruptsClaimed, 0, 0);
+        interval = min(context->PollIntervalMs, 4u);
+        /* Re-sample the producer after a burst. Release DrainBusy between
+         * passes, never spin on an empty queue or monopolize a work item. */
+        if (processed >= 8u) {
+            ULONG pass;
+            for (pass = 0; pass < 3u && !context->PollStopping; ++pass) {
+                ULONG more = AppleBcmWifiHwPollService(context);
+                processed += more;
+                if (more < 8u)
+                    break;
+            }
         }
-    } else if (processed != 0 && context->PollTimerBackedOff) {
-        /* A single race where the safety timer drains a packet microseconds
-         * ahead of an active MSI DPC must not undo MSI back-off and drop us
-         * into 500 us polling. Require 8 consecutive non-empty polls with no
-         * new MSI before declaring interrupts silent. */
-        if (++context->PollNoMsiMsgStreak >= 8u) {
-            context->PollTimerBackedOff = FALSE;
+    } else {
+        claimed = InterlockedCompareExchange(&context->Hardware.InterruptsClaimed,
+                                             0, 0);
+        if (context->PollIdleIntervalMs != 0 &&
+            claimed > context->PollLastInterruptsClaimed) {
+            context->PollLastInterruptsClaimed = claimed;
             context->PollNoMsiMsgStreak = 0;
-            WIFI_LOG(DPFLTR_INFO_LEVEL,
-                    "poll drained %lu messages with no new MSI (%ld claimed); "
-                    "restoring active poll interval %lu ms\n",
-                    processed, claimed, context->PollIntervalMs);
+            if (!context->PollTimerBackedOff) {
+                context->PollTimerBackedOff = TRUE;
+                WIFI_LOG(DPFLTR_INFO_LEVEL,
+                        "MSI delivery confirmed (%ld claimed); the completion-ring "
+                        "poll backs off from %lu ms to %lu ms\n",
+                        claimed, context->PollIntervalMs,
+                        context->PollIdleIntervalMs);
+            }
+        } else if (processed != 0 && context->PollTimerBackedOff) {
+            /* A single race where the safety timer drains a packet microseconds
+             * ahead of an active MSI DPC must not undo MSI back-off and drop us
+             * into 500 us polling. Require 8 consecutive non-empty polls with no
+             * new MSI before declaring interrupts silent. */
+            if (++context->PollNoMsiMsgStreak >= 8u) {
+                context->PollTimerBackedOff = FALSE;
+                context->PollNoMsiMsgStreak = 0;
+                WIFI_LOG(DPFLTR_INFO_LEVEL,
+                        "poll drained %lu messages with no new MSI (%ld claimed); "
+                        "restoring active poll interval %lu ms\n",
+                        processed, claimed, context->PollIntervalMs);
+            }
+        } else if (processed == 0) {
+            context->PollNoMsiMsgStreak = 0;
         }
-    } else if (processed == 0) {
-        context->PollNoMsiMsgStreak = 0;
+        interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
+                                               : context->PollIntervalMs;
     }
-    interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
-                                           : context->PollIntervalMs;
     if (context->PollStopping)
         return;
 
@@ -4524,10 +4547,12 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
         }
     }
 
-    /* Kick the adaptive high-res poll loop immediately on TX only when MSI
-     * is not active (not backed off) and the poll had backed off to idle. */
-    if (!context->PollStopping && !context->PollTimerBackedOff &&
-        context->PollWorkItem != NULL && context->PollIdleStreak >= 10) {
+    /* A TX after idle also needs timely completions on BCM4387 when
+     * a mailbox interrupt has backed the watchdog off. */
+    if (!context->PollStopping && context->PollWorkItem != NULL &&
+        ((!context->PollTimerBackedOff && context->PollIdleStreak >= 10) ||
+         (context->PollTimerBackedOff &&
+          (context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387))) {
         (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
         WdfWorkItemEnqueue(context->PollWorkItem);
     }
