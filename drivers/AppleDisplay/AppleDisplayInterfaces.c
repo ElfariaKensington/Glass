@@ -1296,9 +1296,18 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Height = Scanout->Height;
         SurfaceToken = (uint64_t)(ULONG_PTR)Scanout;
     }
-    Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
-        &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
-        SurfaceToken, OutSwapId);
+    {
+        uint64_t StagedCursorGen = 0u;
+
+        AppleDisplayFoldCursorForPrimarySwapLocked(Device, &StagedCursorGen);
+        Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
+            &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
+            SurfaceToken, OutSwapId);
+        if (NT_SUCCESS(Status))
+            AppleDisplayNotePrimaryPresent(KeQueryInterruptTime());
+        AppleDisplayCommitFoldedCursorLocked(
+            Device, StagedCursorGen, NT_SUCCESS(Status) ? TRUE : FALSE);
+    }
     AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status))
         AppleDisplayBrightnessRecordAcceptedLocked(Device);

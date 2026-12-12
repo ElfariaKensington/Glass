@@ -149,6 +149,14 @@ BOOLEAN AppleDisplayInterruptRoutine(
     _In_ const PVOID MiniportDeviceContext, _In_ ULONG MessageNumber);
 VOID AppleDisplayScheduleCursor(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ uint64_t Now100ns);
+VOID AppleDisplayFoldCursorForPrimarySwapLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_opt_ uint64_t *StagedGenerationOut);
+VOID AppleDisplayCommitFoldedCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ uint64_t StagedGeneration,
+    _In_ BOOLEAN SwapAccepted);
+VOID AppleDisplayNotePrimaryPresent(_In_ uint64_t Now100ns);
 NTSTATUS AppleDisplayRingWorkerInitialize(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayArmIsrRingInternal(

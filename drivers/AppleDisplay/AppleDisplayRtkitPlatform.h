@@ -352,6 +352,17 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     _In_ uint32_t DstX, _In_ uint32_t DstY,
     _In_ uint32_t RectWidth, _In_ uint32_t RectHeight,
     _Out_ PBOOLEAN Admitted);
+/* Update the staged zpos-1 cursor state in-place so the immediately following
+ * primary PublishSurfaceV3 carries the latest cursor position/shape atomically
+ * with zero extra DCP swap RPCs. Caller holds DcpRuntimeLock. */
+NTSTATUS AppleDisplayRtkitPlatformStageCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
+    _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
+    _In_ uint32_t SrcX, _In_ uint32_t SrcY,
+    _In_ uint32_t DstX, _In_ uint32_t DstY,
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight);
 
 /* Snapshot acceptance and whether DesiredGeneration is still owned by an
  * active/coalesced transaction.  The caller serializes this with the DCP

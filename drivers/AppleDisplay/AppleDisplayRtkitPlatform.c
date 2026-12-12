@@ -2936,6 +2936,10 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
         Cursor != NULL ? Cursor->Generation : 0u;
     AppleDisplaySwapSubmitCtx.Config.cursor_visible =
         Cursor != NULL && Cursor->Visible != FALSE;
+    AppleDisplaySwapSubmitCtx.Config.cursor_clear =
+        (!AppleDisplaySwapSubmitCtx.Config.cursor_visible &&
+         AppleDisplayAcceptedCursor.Valid &&
+         AppleDisplayAcceptedCursor.Visible != FALSE) ? true : false;
     AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
     AppleDisplaySwapSubmitCtx.Config.cursor_iova =
         Cursor != NULL ? Cursor->Dva : 0u;
@@ -4005,6 +4009,65 @@ NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
         TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
+}
+
+NTSTATUS AppleDisplayRtkitPlatformStageCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
+    _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
+    _In_ uint32_t SrcX, _In_ uint32_t SrcY,
+    _In_ uint32_t DstX, _In_ uint32_t DstY,
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight)
+{
+    PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
+
+    if (Generation == 0u)
+        return STATUS_INVALID_PARAMETER;
+    if (Platform == NULL || !Platform->DcpepReady ||
+        !Platform->IomfbClientOpen) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Visible &&
+        (DeviceAddress == 0u || Width == 0u || Height == 0u ||
+         Width > ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH ||
+         Height > ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT ||
+         Stride != Width * 4u ||
+         Stride % ASI_DCPEP_BLEND_PITCH_ALIGNMENT != 0u ||
+         RectWidth < ASI_DCPEP_BLEND_MIN_WIDTH ||
+         RectHeight < ASI_DCPEP_BLEND_MIN_HEIGHT ||
+         SrcX >= Width || SrcY >= Height ||
+         RectWidth > Width - SrcX || RectHeight > Height - SrcY ||
+         (Platform->CurrentSurfaceWidth != 0u &&
+          (DstX >= Platform->CurrentSurfaceWidth ||
+           RectWidth > Platform->CurrentSurfaceWidth - DstX)) ||
+         (Platform->CurrentSurfaceHeight != 0u &&
+          (DstY >= Platform->CurrentSurfaceHeight ||
+           RectHeight > Platform->CurrentSurfaceHeight - DstY)))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Cursor = AppleDisplayPlatformCursorFor(Platform);
+    if (Cursor == NULL) {
+        if (AppleDisplayPlatformCursor.Owner != NULL)
+            return STATUS_DEVICE_BUSY;
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
+        AppleDisplayPlatformCursor.Owner = Platform;
+        Cursor = &AppleDisplayPlatformCursor;
+    }
+    Cursor->Generation = Generation;
+    Cursor->Visible = Visible;
+    Cursor->Dva = DeviceAddress;
+    Cursor->Width = Width;
+    Cursor->Height = Height;
+    Cursor->Stride = Stride;
+    Cursor->SrcX = SrcX;
+    Cursor->SrcY = SrcY;
+    Cursor->DstX = DstX;
+    Cursor->DstY = DstY;
+    Cursor->RectWidth = RectWidth;
+    Cursor->RectHeight = RectHeight;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
