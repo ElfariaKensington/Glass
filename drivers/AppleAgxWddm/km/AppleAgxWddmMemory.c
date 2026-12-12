@@ -2585,7 +2585,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
 
 _Use_decl_annotations_
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
-    PAGXW_ADAPTER Adapter, uint32_t VmId)
+    PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN SyncExplicit)
 {
     PAGXW_ALLOCATION alloc;
     HANDLE submit_kmd_process = NULL;
@@ -2608,6 +2608,8 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             alloc->FallbackRecords == NULL ||
             alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
             alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
+            continue;
+        if (!SyncExplicit && alloc->Plan.explicit_cpu_sync != 0u)
             continue;
         /* Keep cross-process shareable allocations and same-process multi-device
          * allocations coherent across devices (DWM/Explorer/WinUI), while

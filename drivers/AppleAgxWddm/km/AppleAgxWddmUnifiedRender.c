@@ -7011,7 +7011,25 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                     return status;
                 ownsPreEpoch = TRUE;
             }
-            status = AgxwSyncAllCpuAuthShadowsForGpuLocked(Adapter, VmId);
+            {
+                BOOLEAN syncExplicit =
+                    (Private != NULL &&
+                     PrivateBytes >= sizeof(struct agxw_submit_private) &&
+                     Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+                     (Private->flags & AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) != 0u)
+                        ? TRUE
+                        : FALSE;
+                status = AgxwSyncAllCpuAuthShadowsForGpuLocked(
+                    Adapter, VmId, syncExplicit);
+                if (NT_SUCCESS(status) && !syncExplicit &&
+                    Private != NULL &&
+                    PrivateBytes >= sizeof(struct agxw_submit_private) &&
+                    Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6)
+                {
+                    status = AgxwSyncExplicitSubmitReadRangesForGpuLocked(
+                        Adapter, VmId, Private, PrivateBytes, &shadowWalkCache);
+                }
+            }
             for (uint32_t i = 0u; NT_SUCCESS(status) && i < cmdCount; i++)
             {
                 const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];

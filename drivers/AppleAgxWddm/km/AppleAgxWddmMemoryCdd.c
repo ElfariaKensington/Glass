@@ -3254,6 +3254,131 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
         Adapter, VmId, GpuVa, Length, NULL);
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
+    PAGXW_ADAPTER Adapter,
+    uint32_t VmId,
+    const struct agxw_submit_private *Private,
+    uint32_t PrivateBytes,
+    struct ntasi_agx_uat_walk_cache *WalkCache)
+{
+    const struct agxw_submit_read_range *ranges;
+    uint32_t read_count;
+    PAGXW_ALLOCATION run_alloc = NULL;
+    SIZE_T run_start = 0u;
+    SIZE_T run_count = 0u;
+    NTSTATUS status = STATUS_SUCCESS;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    struct ntasi_agx_uat_walk_cache local_walk_cache;
+    struct ntasi_agx_uat_walk_cache *active_walk_cache = WalkCache;
+#else
+    AGXW_UNUSED(WalkCache);
+#endif
+
+    if (Adapter == NULL || Private == NULL ||
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6 ||
+        !AgxwG17RenderHasLiveShadowSlabs(Adapter) ||
+        Adapter->NonPrimaryCpuVisibleShadowCount == 0u ||
+        Adapter->AllocationShadowLookupCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    if (agxw_profile_submit_private_validate(
+            AgxwHardwareProfile(Adapter), Private, PrivateBytes) != 0)
+        return STATUS_SUCCESS;
+    read_count = agxw_submit_private_read_range_count(Private);
+    ranges = agxw_submit_private_read_ranges(Private);
+    if (read_count == 0u || ranges == NULL)
+        return STATUS_SUCCESS;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    if (active_walk_cache == NULL) {
+        RtlZeroMemory(&local_walk_cache, sizeof(local_walk_cache));
+        active_walk_cache = &local_walk_cache;
+    }
+#endif
+    for (uint32_t i = 0u; i < read_count; i++) {
+        uint64_t end;
+        if (ranges[i].length == 0u ||
+            ranges[i].gpu_va > UINT64_MAX - ranges[i].length)
+            continue;
+        end = ranges[i].gpu_va + ranges[i].length;
+        for (uint64_t va = ranges[i].gpu_va & ~UINT64_C(0x3fff);
+             va < end; va += NTASI_AGX_UAT_PAGE_SIZE) {
+            uint64_t physical = 0u;
+            PAGXW_ALLOCATION allocation = NULL;
+            SIZE_T page_index = 0u;
+
+            status = AgxwMemoryPagingVirtualWalkLocked(
+                Adapter, VmId, va, NTASI_AGX_UAT_PERM_R,
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                active_walk_cache,
+#else
+                NULL,
+#endif
+                &physical, NULL);
+            if (!NT_SUCCESS(status)) {
+                if (run_alloc != NULL) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, run_alloc, run_start, run_count);
+                    run_alloc = NULL;
+                    run_count = 0u;
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+                status = STATUS_SUCCESS;
+                continue;
+            }
+            status = AgxwFindAllocationShadowPhysicalLocked(
+                Adapter, physical, &allocation, &page_index);
+            if (status == STATUS_NOT_FOUND || !NT_SUCCESS(status)) {
+                if (run_alloc != NULL) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, run_alloc, run_start, run_count);
+                    run_alloc = NULL;
+                    run_count = 0u;
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+                status = STATUS_SUCCESS;
+                continue;
+            }
+            if (!allocation->Plan.primary && !allocation->DirectScanout &&
+                allocation->Plan.cpu_visible != 0u &&
+                allocation->Plan.explicit_cpu_sync != 0u) {
+                if (run_alloc == allocation &&
+                    run_start + run_count == page_index) {
+                    run_count++;
+                } else {
+                    if (run_alloc != NULL) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, run_alloc, run_start, run_count);
+                        run_alloc = NULL;
+                        run_count = 0u;
+                        if (!NT_SUCCESS(status))
+                            return status;
+                    }
+                    run_alloc = allocation;
+                    run_start = page_index;
+                    run_count = 1u;
+                }
+            } else if (run_alloc != NULL) {
+                status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, run_alloc, run_start, run_count);
+                run_alloc = NULL;
+                run_count = 0u;
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        }
+    }
+    if (run_alloc != NULL) {
+        status = AgxwSyncAllocationShadowRunForGpuLocked(
+            Adapter, run_alloc, run_start, run_count);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
 #define AGXW_CDM_WALK_CHUNK_BYTES 2048u
 
 static BOOLEAN AgxwReadVmU32PhysicalLocked(

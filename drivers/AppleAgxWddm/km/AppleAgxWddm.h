@@ -5911,7 +5911,14 @@ VOID AgxwCaptureFaultShadowMetaLocked(
     _Out_writes_bytes_(1024) uint8_t *OutBuf);
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ uint32_t VmId);
+    _In_ uint32_t VmId,
+    _In_ BOOLEAN SyncExplicit);
+NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_reads_bytes_(PrivateBytes) const struct agxw_submit_private *Private,
+    _In_ uint32_t PrivateBytes,
+    _Inout_opt_ struct ntasi_agx_uat_walk_cache *WalkCache);
 VOID AgxwDetachAllocationSourceAliasesByHandleLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
