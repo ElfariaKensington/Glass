@@ -207,11 +207,14 @@ static HRESULT APIENTRY tritonVideoCreateProcessorEnum(
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
     TRITON_DDI_PROGRESS();
     (void)hDevice;
+    (void)args;
+    (void)hEnum;
     (void)hRuntimeEnum;
-    if (!args || !hEnum.pDrvPrivate)
-        return E_INVALIDARG;
-    ((TRITON_VIDEO_PROCESSOR_ENUM *)hEnum.pDrvPrivate)->marker = 0;
-    return S_OK;
+    /* Returning S_OK with zeroed caps causes Chromium/Edge DCompPresenter to
+     * call CreateVideoProcessor(enum, 0) -> E_INVALIDARG -> SWAP_FAILED and
+     * repeatedly crash/restart the GPU process on video playback. Report
+     * E_NOTIMPL so callers fall back cleanly to shader presentation. */
+    return E_NOTIMPL;
 }
 
 static void APIENTRY tritonVideoDestroyProcessorEnum(
