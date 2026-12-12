@@ -1508,13 +1508,12 @@ NTSTATUS AgxwG17InitializeLocalPool(PAGXW_ADAPTER Adapter)
     return STATUS_SUCCESS;
 }
 
-/* Map at most one WDDM large page from the VidMm-owned local range. The range
- * has no permanent KMD alias; this temporary mapping exists only for a paging
- * transfer or fill and uses the allocation's declared cache class. */
-static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
+/* Only the local fill paths use the larger scratch MDL. Transfers and
+ * scanout retain their original one-large-page alias bound. */
+static NTSTATUS AgxwMapLocalWindowLocked(
     PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
     uint64_t PhysicalAddress,
-    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    SIZE_T RequestedBytes, PMDL Mdl, SIZE_T PageCapacity,
     PAGXW_CDD_MAPPED_SPAN Span)
 {
     SIZE_T page_offset;
@@ -1525,7 +1524,7 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
     SIZE_T index;
     PHYSICAL_ADDRESS mapping_physical;
 
-    if (Adapter == NULL || Allocation == NULL || Storage == NULL ||
+    if (Adapter == NULL || Allocation == NULL || Mdl == NULL ||
         Span == NULL || RequestedBytes == 0u)
         return STATUS_INVALID_PARAMETER;
     /* Option A (S8): G17 local pool pages are strictly write-combined; never
@@ -1551,19 +1550,19 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
 
     page_offset = (SIZE_T)(PhysicalAddress & (PAGE_SIZE - 1u));
     maximum_bytes =
-        (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE - page_offset;
+        (SIZE_T)PageCapacity * PAGE_SIZE - page_offset;
     if (RequestedBytes > maximum_bytes)
         RequestedBytes = maximum_bytes;
     page_count =
         (page_offset + RequestedBytes + PAGE_SIZE - 1u) / PAGE_SIZE;
     if (page_count == 0u ||
-        page_count > (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY)
+        page_count > (SIZE_T)PageCapacity)
         return STATUS_INVALID_ADDRESS;
 
     mapping_bytes = page_count * PAGE_SIZE;
     mapping_physical.QuadPart = (LONGLONG)(
         PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u));
-    RtlZeroMemory(Storage, sizeof(*Storage));
+    RtlZeroMemory(Mdl, sizeof(MDL));
     RtlZeroMemory(Span, sizeof(*Span));
     Span->Mapping = MmMapIoSpaceEx(
         mapping_physical, mapping_bytes,
@@ -1572,11 +1571,11 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
             : PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (Span->Mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    MmInitializeMdl(&Storage->Mdl, Span->Mapping, (ULONG)mapping_bytes);
-    Storage->Mdl.MdlFlags |=
+    MmInitializeMdl(Mdl, Span->Mapping, (ULONG)mapping_bytes);
+    Mdl->MdlFlags |=
         MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA;
-    Storage->Mdl.MappedSystemVa = Span->Mapping;
-    pfns = MmGetMdlPfnArray(&Storage->Mdl);
+    Mdl->MappedSystemVa = Span->Mapping;
+    pfns = MmGetMdlPfnArray(Mdl);
     for (index = 0u; index < page_count; index++) {
         uint64_t page_physical =
             (PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u)) +
@@ -1585,7 +1584,7 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
         if (page_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
             MmUnmapIoSpace(Span->Mapping, mapping_bytes);
             RtlZeroMemory(Span, sizeof(*Span));
-            RtlZeroMemory(Storage, sizeof(*Storage));
+            RtlZeroMemory(Mdl, sizeof(MDL));
             return STATUS_INVALID_ADDRESS;
         }
         pfns[index] = (PFN_NUMBER)(page_physical >> PAGE_SHIFT);
@@ -1593,12 +1592,74 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
     Span->Bytes = (PUCHAR)Span->Mapping + page_offset;
     Span->ByteCount = RequestedBytes;
     Span->MappingByteCount = mapping_bytes;
-    Span->Mdl = &Storage->Mdl;
+    Span->Mdl = Mdl;
     Span->IoSpaceMapping = TRUE;
     if (AgxwDiagnosticsCountersEnabled(Adapter))
         (VOID)InterlockedIncrement64(
             &Adapter->LocalSegmentTransferMapCount);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t PhysicalAddress,
+    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    if (Storage == NULL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwMapLocalWindowLocked(Adapter, Allocation, PhysicalAddress,
+        RequestedBytes, &Storage->Mdl, AGXW_CDD_ALIAS_PAGE_CAPACITY, Span);
+}
+
+/* Contiguous, range-checked VidMm fills. Keep stack use fixed and fall
+ * back to the normal 64 KiB window if system PTEs are scarce. */
+typedef struct _AGXW_FILL_MDL {
+    MDL Mdl;
+    PFN_NUMBER Pfns[64];
+} AGXW_FILL_MDL;
+_Static_assert(FIELD_OFFSET(AGXW_FILL_MDL, Pfns) == sizeof(MDL),
+               "Fill PFNs must immediately follow the MDL");
+
+static NTSTATUS AgxwMapFillWindowLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t PhysicalAddress, SIZE_T RequestedBytes,
+    AGXW_FILL_MDL *Storage, PAGXW_CDD_MAPPED_SPAN Span)
+{
+    NTSTATUS status = AgxwMapLocalWindowLocked(Adapter, Allocation,
+        PhysicalAddress, RequestedBytes, &Storage->Mdl,
+        RTL_NUMBER_OF(Storage->Pfns), Span);
+    if (status == STATUS_INSUFFICIENT_RESOURCES &&
+        RequestedBytes > AGXW_WDDM_LARGE_PAGE_SIZE)
+        status = AgxwMapLocalWindowLocked(Adapter, Allocation,
+            PhysicalAddress, RequestedBytes, &Storage->Mdl,
+            AGXW_CDD_ALIAS_PAGE_CAPACITY, Span);
+    return status;
+}
+
+/* Little-endian repeating pattern. Align wide stores even for a sub-page
+ * fill. No reads from the write-combined destination, including the tail. */
+static VOID AgxwFillPatternBytes(PUCHAR Bytes, SIZE_T Count, ULONG Pattern,
+                                 SIZE_T Phase)
+{
+    while (Count != 0u && ((ULONG_PTR)Bytes & 7u) != 0u) {
+        *Bytes++ = (UCHAR)(Pattern >> (8u * (Phase++ & 3u)));
+        --Count;
+    }
+    if (Count >= 8u) {
+        uint64_t pair = (uint64_t)Pattern | ((uint64_t)Pattern << 32);
+        ULONG word = (ULONG)(pair >> (8u * (Phase & 3u)));
+        pair = (uint64_t)word | ((uint64_t)word << 32);
+        while (Count >= 8u) {
+            RtlCopyMemory(Bytes, &pair, sizeof(pair));
+            Bytes += sizeof(pair);
+            Count -= sizeof(pair);
+        }
+    }
+    while (Count != 0u) {
+        *Bytes++ = (UCHAR)(Pattern >> (8u * (Phase++ & 3u)));
+        --Count;
+    }
 }
 
 static NTSTATUS AgxwMapLocalSpanLocked(
@@ -2539,37 +2600,31 @@ NTSTATUS AgxwMemoryPagingFillLocked(
     }
 
     while (filled < total) {
-        AGXW_CDD_ALIAS_MDL storage;
+        AGXW_FILL_MDL storage;
         AGXW_CDD_MAPPED_SPAN span;
         SIZE_T requested = total - filled;
-        SIZE_T index;
-
-        RtlZeroMemory(&storage, sizeof(storage));
         RtlZeroMemory(&span, sizeof(span));
-        status = AgxwMapLocalPhysicalSpanLocked(
+        status = AgxwMapFillWindowLocked(
             Adapter, allocation, destination_physical + filled,
             requested, &storage, &span);
         if (!NT_SUCCESS(status))
             break;
         if (span.ByteCount == 0u) {
-            AgxwCddUnmapSpan(&storage, &span);
+            AgxwCddUnmapSpan(NULL, &span);
             status = STATUS_INVALID_BUFFER_SIZE;
             break;
         }
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
-        for (index = 0u; index < span.ByteCount; index++) {
-            span.Bytes[index] = (UCHAR)(Args->Fill.FillPattern >>
-                (8u * (unsigned)((filled + index) & 3u)));
-        }
+        AgxwFillPatternBytes(span.Bytes, span.ByteCount, Args->Fill.FillPattern, filled);
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
         else
             KeFlushWriteBuffer();
         KeMemoryBarrier();
         filled += span.ByteCount;
-        AgxwCddUnmapSpan(&storage, &span);
+        AgxwCddUnmapSpan(NULL, &span);
     }
 
     if (NT_SUCCESS(status))
@@ -5039,16 +5094,12 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
     {
         uint64_t completed = 0u;
         uint64_t physical = allocation_physical_base + allocation_offset;
-
         while (completed < fill_size) {
-            AGXW_CDD_ALIAS_MDL storage;
+            AGXW_FILL_MDL storage;
             AGXW_CDD_MAPPED_SPAN span;
             SIZE_T requested = (SIZE_T)(fill_size - completed);
-            SIZE_T index;
-
-            RtlZeroMemory(&storage, sizeof(storage));
             RtlZeroMemory(&span, sizeof(span));
-            status = AgxwMapLocalPhysicalSpanLocked(
+            status = AgxwMapFillWindowLocked(
                 Adapter, allocation, physical + completed,
                 requested, &storage, &span);
             if (!NT_SUCCESS(status))
@@ -5056,17 +5107,14 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
             if (allocation->Plan.cached != 0u)
                 KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
             KeMemoryBarrier();
-            for (index = 0u; index < span.ByteCount; index++) {
-                span.Bytes[index] = (UCHAR)(Fill->FillPattern >>
-                    (8u * (unsigned)((completed + index) & 3u)));
-            }
+            AgxwFillPatternBytes(span.Bytes, span.ByteCount, Fill->FillPattern, completed);
             if (allocation->Plan.cached != 0u)
                 KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
             else
                 KeFlushWriteBuffer();
             KeMemoryBarrier();
             completed += span.ByteCount;
-            AgxwCddUnmapSpan(&storage, &span);
+            AgxwCddUnmapSpan(NULL, &span);
         }
     }
     return STATUS_SUCCESS;
@@ -5180,7 +5228,6 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(
     AGXW_CDD_ALIAS_MDL storage;
     AGXW_CDD_MAPPED_SPAN span;
     NTSTATUS status;
-    SIZE_T index;
 
     if (allocation == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
@@ -5191,11 +5238,7 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(
         AgxwMemoryPagingFrameWindow(Adapter, 1u));
     if (!NT_SUCCESS(status))
         return status;
-    /* FillPattern is 32 bits (d3dkmddi.h); its bytes in order from the
-     * fill's first byte. */
-    for (index = 0u; index < Bytes; index++)
-        span.Bytes[index] =
-            (UCHAR)(Pattern >> (8u * (UINT)((PatternPhase + index) & 3u)));
+    AgxwFillPatternBytes(span.Bytes, Bytes, Pattern, PatternPhase);
     KeMemoryBarrier();
     AgxwMemoryPagingFrameUnmapLocked(allocation, TRUE, &storage, &span);
     return STATUS_SUCCESS;
