@@ -103,7 +103,7 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
      * pointer to decide whether that pointer was valid. */
     return profile == &profiles[0] || profile == &profiles[1] ||
            profile == &profiles[2] || profile == &profiles[3] ||
-           profile == &profiles[4];
+           profile == &profiles[4] || profile == &profiles[5];
 }
 
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
