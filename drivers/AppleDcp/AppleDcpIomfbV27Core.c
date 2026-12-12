@@ -293,7 +293,7 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
      * so A=0 pixels scan out cleanly; straight-alpha cursor planes set
      * straight_alpha=1 so DCP blends anti-aliased edges by coverage without
      * additive halos. */
-    p[2] = s->straight_alpha ? 0u : 1u; /* is_premultiplied */
+    p[2] = (uint8_t)(s->straight_alpha ? 0u : 1u); /* is_premultiplied */
     put32(p + 3, 1);          /* plane_cnt */
     put32(p + 7, 1);          /* plane_cnt2 */
     put32(p + 11, fourcc);    /* format */

@@ -820,6 +820,18 @@ static int client_call(void *opaque, const char wire_tag[4],
                : -1;
 }
 
+static int client_call_oob(void *opaque, const char wire_tag[4],
+                           const void *input, uint32_t in_len, uint32_t out_len,
+                           uint8_t *output)
+{
+    struct asi_direct_session *s = opaque;
+    return asi_dcp_dcpep_runtime_call_oob(&s->dcpep, wire_tag, input, in_len,
+                                          out_len, output, out_len) ==
+                   ASI_DCP_DCPEP_RUNTIME_OK
+               ? 0
+               : -1;
+}
+
 static struct asi_direct_session_buffer *buffer_slot(struct asi_direct_session *s)
 {
     for (uint32_t i = 0; i < ASI_DIRECT_SESSION_MAX_BUFFERS; i++) {
@@ -1039,6 +1051,7 @@ static void client_swap_event(void *opaque, uint32_t id, int completed)
 
 static const struct asi_dcp_h17g_client_ops client_ops = {
     .call = client_call,
+    .call_oob = client_call_oob,
     .alloc_buffer = client_alloc_buffer,
     .map_physical = client_map_physical,
     .release = client_release,
