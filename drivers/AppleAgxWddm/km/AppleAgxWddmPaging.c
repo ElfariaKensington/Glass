@@ -2796,7 +2796,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
                 changed_valid++;
                 if (track_leaf_shadows)
                     AgxwShadowUatLeafRefDecAndReleaseLocked(
-                        Adapter, old_hw, FALSE);
+                        Adapter, old_hw, TRUE);
             }
         }
     }
@@ -4052,7 +4052,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                             AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
                         if (old_valid)
                             AgxwShadowUatLeafRefDecAndReleaseLocked(
-                                Adapter, old_hw, FALSE);
+                                Adapter, old_hw, TRUE);
                     }
                 }
                 AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);

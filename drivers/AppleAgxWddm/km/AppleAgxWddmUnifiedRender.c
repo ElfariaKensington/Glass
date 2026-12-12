@@ -3631,7 +3631,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->TaInlineMaxUs = 80u;
     st->TaThreadPollMaxUs = 300u;
     st->BoostEffort = AGXW_G17_EFFORT_MAX;
-    st->IdleEffortHoldMs = 120u;
+    st->IdleEffortHoldMs = 1000u;
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;

@@ -2604,10 +2604,7 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
             alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
             continue;
-        if (VmId != 0u && alloc->ShadowBucketLatched &&
-            alloc->ShadowBucketVmId != 0u &&
-            alloc->ShadowBucketVmId != VmId)
-            continue;
+        (VOID)VmId;
         limit = alloc->CpuAuthShadowMaxPage + 1u;
         idx = alloc->CpuAuthShadowMinPage;
         while (idx < limit) {
@@ -2674,10 +2671,16 @@ static VOID AgxwReleaseOneShadowRecordLocked(
         Record->NonPrimaryWriteRefs != 0u)
         return;
     if (Record->Page.gpu_dirty != 0u) {
-        if (AllowCopyBack &&
-            InterlockedCompareExchange(&alloc->DestroyPending, 0, 0) == 0 &&
-            Record->Alias.Mdl != NULL &&
-            (Record->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) != 0) {
+        if (InterlockedCompareExchange(&alloc->DestroyPending, 0, 0) == 0) {
+            if (!AllowCopyBack ||
+                KeGetCurrentIrql() != PASSIVE_LEVEL ||
+                Record->Alias.Mdl == NULL ||
+                (Record->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0) {
+                /* Never silently discard GPU-rendered shadow bytes for a live
+                 * allocation; keep the record until UnmapApertureSegment or
+                 * DestroyAllocation copies it back or tears it down. */
+                return;
+            }
             AgxwMemoryCopyShadowBytesCommittedLocked(Adapter, Record);
         }
         Record->Page.gpu_dirty = 0u;
