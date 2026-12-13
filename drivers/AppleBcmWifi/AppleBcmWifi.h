@@ -59,10 +59,9 @@
  * into whatever OS-provided buffers the ring is offering.
  *
  * Depth is generous relative to the number of RX buffers posted to the device
- * (APPLE_BCM_WIFI_RX_BUFFER_COUNT), so a burst cannot overrun it before the
- * advance callback runs. An overrun drops the oldest frame and is counted, not
- * silently ignored -- a drop counter that never moves is evidence, and one
- * that does move is a tuning signal.
+ * (APPLE_BCM_WIFI_RX_BUFFER_COUNT). If the FIFO fills, drop and count
+ * the incoming frame. The advance callback owns the tail until it has
+ * finished translating every frame in its snapshot.
  */
 #define APPLE_BCM_WIFI_RX_STAGE_DEPTH 2048u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u

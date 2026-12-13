@@ -285,11 +285,21 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
          * second after the fence has retired. Recheck the actual value
          * without rearming the same event or extending the deadline. */
         DWORD slice = (DWORD)(deadline - now);
-        if (pD->GpuGeneration == 13u && slice > 4u)
-            slice = 4u;
+        if (pD->GpuGeneration == 13u && slice > 1u)
+            slice = 1u;
         wait_result = WaitForSingleObject(event, slice);
-        if (wait_result == WAIT_TIMEOUT)
+        if (wait_result == WAIT_TIMEOUT) {
+            /* A reset can leave the event unsignalled. Stop waiting as
+             * soon as the nested device reports removal. */
+            if (pD->GpuGeneration == 13u) {
+                HRESULT reason = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+                if (FAILED(reason)) {
+                    hr = reason;
+                    break;
+                }
+            }
             continue;
+        }
         if (wait_result != WAIT_OBJECT_0) {
             hr = HRESULT_FROM_WIN32(GetLastError());
             break;
@@ -385,6 +395,12 @@ tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
            (unsigned)src->hKMAllocation);
     ID3D11DeviceContext1_CopyResource(
         pD->pCtx1, (ID3D11Resource *)src->pPresentStaging, src->pResource);
+    if (pD->GpuGeneration == 13u) {
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+        hr = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+        if (FAILED(hr))
+            return hr;
+    }
     TR_LOG("present: CPU shadow map begin allocation=%u",
            (unsigned)src->hKMAllocation);
     hr = ID3D11DeviceContext1_Map(
