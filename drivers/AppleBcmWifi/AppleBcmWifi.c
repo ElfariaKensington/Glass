@@ -1667,13 +1667,16 @@ AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
             InterlockedCompareExchange(&context->WdiTraceDirty, 0, 0) != 0 ||
             InterlockedCompareExchange(&context->TxFlowRecreatePending, 0, 0) !=
                 0 ||
-            (tick & 63u) == 0u) {
+            (tick & 511u) == 0u) {
             if (context->PollWorkItem != NULL)
                 WdfWorkItemEnqueue(context->PollWorkItem);
         }
         if (context->PollStopping)
             return;
-        if (drained > 0) {
+        if (drained >= 8) {
+            (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
+            dueTime = -1500LL; /* 150 us high-rate A-MPDU burst drain */
+        } else if (drained > 0) {
             (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
             dueTime = -2500LL; /* 250 us active datapath drain */
         } else {
@@ -2796,6 +2799,26 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             WIFI_LOG(DPFLTR_INFO_LEVEL,
                     "txcap blob download: status=0x%08lx bytes=%lu\n",
                     txcapStatus, (ULONG)pushed);
+        }
+    }
+
+    /* Download Apple factory RF calibration blob (calload) if staged in manifest. */
+    {
+        const struct apple_bcm_wifi_manifest_file *calFile =
+            AppleBcmWifiManifestGetFile(
+                &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF);
+        PUCHAR cal = NULL;
+        ULONG calLength = 0;
+        if (calFile != NULL &&
+            NT_SUCCESS(AppleBcmWifiLoadVerifiedBlob(calFile, &cal,
+                                                    &calLength))) {
+            uint32_t pushed = 0;
+            NTSTATUS calStatus = AppleBcmWifiHwDownloadCal(
+                Context, cal, (uint32_t)calLength, &pushed);
+            ExFreePoolWithTag(cal, APPLE_BCM_WIFI_POOL_TAG);
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "calibration blob download: status=0x%08lx bytes=%lu\n",
+                    calStatus, (ULONG)pushed);
         }
     }
 
@@ -4617,8 +4640,12 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     }
 
     /* A TX after idle also needs timely completions on BCM4387 when
-     * a mailbox interrupt has backed the watchdog off. */
+     * a mailbox interrupt has backed the watchdog off. Skip enqueuing the
+     * passive work item when the dispatch fast-poll timer is already active
+     * and was just rearmed above. */
     if (!context->PollStopping && context->PollWorkItem != NULL &&
+        (!AppleBcmWifiCanFastPollAtDispatch(context) ||
+         context->PollTimerBackedOff) &&
         ((!context->PollTimerBackedOff && context->PollIdleStreak >= 10) ||
          (context->PollTimerBackedOff &&
           (context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387))) {

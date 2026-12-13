@@ -1819,6 +1819,9 @@ NTSTATUS AppleBcmWifiHwDownloadClm(
 NTSTATUS AppleBcmWifiHwDownloadTxcap(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
     uint32_t Length, uint32_t *BytesPushed);
+NTSTATUS AppleBcmWifiHwDownloadCal(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
+    uint32_t Length, uint32_t *BytesPushed);
 
 /* Activate firmware events (read-modify-write "event_msgs" at the firmware's own
  * mask length). Without it the chip emits no ESCAN_RESULT/LINK events. */
@@ -1898,6 +1901,8 @@ VOID AppleBcmWifiHwSetPowerMode(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, uint32_t PmMode);
 VOID AppleBcmWifiHwSetConnectedProfile(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Connected);
+VOID AppleBcmWifiHwAuthorizeConnectedPeer(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR Bssid[6]);
 BOOLEAN AppleBcmWifiHwCheckTxFlowStalled(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
