@@ -70,6 +70,7 @@
     <ClCompile Include="..\AppleSpiHid\AppleSpiController.c" />
     <ClCompile Include="..\AppleSpiHid\AppleSpiProtocol.c" />
     <ClCompile Include="..\AppleSpiHid\AppleSpiTransport.c" />
+    <ClCompile Include="..\AppleMtpHid\AppleKeyboardFn.c" />
     <ClInclude Include="AppleSpi3Diag.h" />
     <ClInclude Include="..\AppleSpiHid\AppleGpio.h" />
     <ClInclude Include="..\AppleSpiHid\AppleHidReport.h" />
@@ -78,6 +79,7 @@
     <ClInclude Include="..\AppleSpiHid\AppleSpiController.h" />
     <ClInclude Include="..\AppleSpiHid\AppleSpiProtocol.h" />
     <ClInclude Include="..\AppleSpiHid\AppleSpiTransport.h" />
+    <ClInclude Include="..\AppleMtpHid\AppleKeyboardFn.h" />
     <Inf Include="AppleSpi3Diag.inx">
       <Architecture>$(InfArch)</Architecture>
       <SpecifyArchitecture>true</SpecifyArchitecture>
