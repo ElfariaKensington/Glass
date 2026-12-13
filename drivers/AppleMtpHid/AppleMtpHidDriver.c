@@ -1371,7 +1371,8 @@ AppleMtpHandleInputReport(
         return;
     }
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
-        ULONGLONG now100ns = KeQueryInterruptTime();
+        ULONG64 qpc = 0;
+        ULONGLONG now100ns = KeQueryInterruptTimePrecise(&qpc);
 
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
         if (Context->Haptics.HostModeActive) {
