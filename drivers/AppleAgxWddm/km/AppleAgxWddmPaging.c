@@ -4874,12 +4874,19 @@ NTSTATUS AgxwBuildPagingBuffer(
                                AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE &&
                            KeQueryInterruptTime() - writer_since <
                                AgxwPagingOwnerWait100nsLocked(adapter)) {
-                        LARGE_INTEGER interval;
+                        if (AgxwUsesAgx3Backend(adapter)) {
+                            AgxwG17RenderPrepareIdleWaitLocked(adapter);
+                            AgxwPagingUnlock(adapter);
+                            paging_lock_held = FALSE;
+                            AgxwG17RenderWaitIdleEvent(adapter, -10000ll);
+                        } else {
+                            LARGE_INTEGER interval;
 
-                        interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
-                        AgxwPagingUnlock(adapter);
-                        paging_lock_held = FALSE;
-                        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                            interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+                            AgxwPagingUnlock(adapter);
+                            paging_lock_held = FALSE;
+                            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                        }
                         AgxwPagingLock(adapter);
                         paging_lock_held = TRUE;
                         if (!AgxwPagingAdapterReady(adapter)) {

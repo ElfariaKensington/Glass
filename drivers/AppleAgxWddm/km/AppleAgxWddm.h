@@ -4393,6 +4393,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG TopoBlankSeq;
     volatile LONG TopoBlankExpectedSeq;
     volatile LONG TopoBlankWorkQueued;
+    /* Event-driven wake for display aperture removal (appended at tail;
+     * all earlier crash-forensics offsets unchanged). */
+    KEVENT DisplayApertureRemovalEvent;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4454,6 +4457,7 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
 BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set);
+BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
@@ -5563,6 +5567,7 @@ VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 LONG AgxwCompletionThreadWakeCount(_In_opt_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwPinCurrentThreadToPerfCores(_Out_ PGROUP_AFFINITY PreviousAffinity);
+ULONG AgxwQueryPerfCoreCount(VOID);
 /* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
  * fence is still queued or running (journaled once per held fence). */
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
@@ -6256,6 +6261,7 @@ VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
 VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 
 BOOLEAN AgxwReferenceDisplayAllocation(

@@ -870,6 +870,7 @@ VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
+    (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
     thread_state = FreeState
                        ? (PAGXW_DISPLAY_THREAD_STATE)InterlockedExchangePointer(
                              (PVOID volatile *)&Adapter->DisplayFlipThread, NULL)
@@ -940,6 +941,7 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
                          AgxwDisplayFlipWorker, Adapter);
+    KeInitializeEvent(&Adapter->DisplayApertureRemovalEvent, NotificationEvent, FALSE);
     /* Producer S1 (I1.5, E2): the park's one-shot timer and DPC live in the
      * adapter from AddDevice on: nothing is allocated at the flip start, the
      * clock rate is not raised, and nothing is freed under a queued DPC.
@@ -2781,10 +2783,10 @@ static VOID AgxwDisplayTriggerHardwareVsync(
     if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
         InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
         /* Give DCP's real hardware D590 a 0.75 ms grace margin past one nominal
-         * frame period (J813sServiceThread polls at 0.25 ms near VBlank) before
-         * the fallback software timer fires, eliminating spurious double-VSync
-         * storms without introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync
-         * sawtooth on idle or non-flipping frames. */
+         * frame period (typical D590 IRQ latency is ~50 us) before the fallback
+         * software timer fires, eliminating spurious double-VSync storms without
+         * introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync sawtooth on idle or
+         * non-flipping frames. */
         AgxwDisplayVsyncArmFromNow(Adapter, period100ns + 7500);
     }
     if (AlreadyNotified &&
@@ -4485,6 +4487,7 @@ VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
 {
+    (VOID)KeClearEvent(&Adapter->DisplayApertureRemovalEvent);
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 0);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 1);
@@ -4495,6 +4498,19 @@ _Use_decl_annotations_
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter)
 {
     return InterlockedCompareExchange(&Adapter->DisplayApertureRemovalState, 0, 0);
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
+{
+    LARGE_INTEGER due;
+
+    due.QuadPart = Timeout100ns < 0 ? Timeout100ns : -10000ll;
+    if (Adapter != NULL)
+        (VOID)KeWaitForSingleObject(&Adapter->DisplayApertureRemovalEvent, Executive,
+                                    KernelMode, FALSE, &due);
+    else
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
 }
 
 /* The flip worker's pass for a pending removal (it owns the surface cache and
@@ -4559,6 +4575,7 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
             KeMemoryBarrier();
             (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 3);
             (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+            (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
             return;
         }
         AgxwDisplayReleaseSurfacePages(Adapter, surface);
@@ -4570,6 +4587,7 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, lost ? 2 : 1);
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+    (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
@@ -4624,6 +4642,9 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
         while (AgxwDisplayDrainOneCompletion(adapter)) {
             /* Drain exact terminal events before starting another present. */
         }
+        /* If a deferred aperture removal was waiting on the present we just
+         * drained, finish unmapping it now so paging wakes immediately. */
+        AgxwDisplayServiceApertureRemoval(adapter);
         (VOID)InterlockedExchange(
             &adapter->DisplayRetirementReapRequested, 0);
         AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
