@@ -4356,9 +4356,9 @@ typedef struct _AGXW_ADAPTER {
     PAGXW_ALLOCATION CpuAuthShadowHead;
     ULONG CpuAuthShadowAllocCount;
     ULONG CpuAuthShadowPageCount;
-    /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
+    /* Non-primary, non-scanout, CPU-visible live shadow page counts (DeviceLock). */
     ULONG NonPrimaryCpuVisibleShadowCount;
-    ULONG NonPrimaryCpuVisibleShadowPad;
+    ULONG ExplicitCpuSyncShadowPageCount;
     /* Boot 15: in-flight hardware flip VSync suppression timestamps and per-surface
      * DCP color-state cache (appended at 0x5c040; all earlier crash-decoder offsets unchanged). */
     volatile LONG64 DisplayVsyncLastHwQpc;
@@ -4382,7 +4382,48 @@ typedef struct _AGXW_ADAPTER {
      * Video Processing (4) at indices 0..3 (appended at 0x5c108; all earlier
      * crash-forensics offsets unchanged). */
     AGXW_VIDEO_NODE_STATE VideoNodes[AGXW_VIDEO_NODE_COUNT];
+    /* 0.1.922.0: Submit-wide scattered shadow copy-in gather queue (DeviceLock).
+     * Collects isolated and cross-allocation shadow pages across the submit
+     * epoch and flushes them in a single source-only reserved mapping without
+     * BackingMapping or cross-CPU KeFlushIoBuffers IPIs. */
+    struct _AGXW_SHADOW_COPY_IN_ITEM *ShadowCopyInQueue;
+    ULONG ShadowCopyInQueueCapacity;
+    ULONG ShadowCopyInQueueCount;
+    MEMORY_CACHING_TYPE ShadowCopyInQueueCache;
+    volatile LONG64 SubmitSyncTotalUs;
+    volatile LONG64 SubmitSyncCount;
+    volatile LONG64 ShadowCopyInFlushes;
+    volatile LONG64 ShadowCopyInQueuedPages;
+    volatile LONG64 ShadowCopyInCpuAuthPages;
+    volatile LONG64 ShadowCopyInSyncExplicitHits;
+    volatile LONG64 ShadowCopyInBatchFallbacks;
+    struct _AGXW_SHADOW_COPY_WORKERS *ShadowCopyWorkers;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+#define AGXW_SHADOW_COPY_HELPER_THREADS 5u
+
+typedef struct _AGXW_SHADOW_COPY_IN_ITEM {
+    PAGXW_ALLOCATION Allocation;
+    SIZE_T PageIndex;
+} AGXW_SHADOW_COPY_IN_ITEM, *PAGXW_SHADOW_COPY_IN_ITEM;
+
+typedef struct _AGXW_SHADOW_COPY_WORKERS {
+    PAGXW_ADAPTER Adapter;
+    ULONG HelperCount;
+    volatile LONG Stop;
+    volatile LONG Remaining;
+    KEVENT DoneEvent;
+    KEVENT WakeEvents[AGXW_SHADOW_COPY_HELPER_THREADS];
+    PKTHREAD Threads[AGXW_SHADOW_COPY_HELPER_THREADS];
+    ULONG SliceStart[AGXW_SHADOW_COPY_HELPER_THREADS];
+    ULONG SliceEnd[AGXW_SHADOW_COPY_HELPER_THREADS];
+    const UCHAR *SourceMapping;
+    PAGXW_SHADOW_COPY_IN_ITEM Items;
+    struct {
+        struct _AGXW_SHADOW_COPY_WORKERS *Workers;
+        ULONG Index;
+    } Ctx[AGXW_SHADOW_COPY_HELPER_THREADS];
+} AGXW_SHADOW_COPY_WORKERS, *PAGXW_SHADOW_COPY_WORKERS;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
 {
@@ -4809,11 +4850,16 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5d4a8 (+0x13a0) for VideoNodes[4] (Decode / Encode / Copy / VideoProc);
  * -> +0x18 across Display-following fields for J313 AppleDisplay/AppleDart
  *    direct-session T8020 DART params & stream-aware invalidate (+0x08 in
- *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime). */
+ *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime);
+ * -> +0x58 after VideoNodes for 0.1.922.0/0.1.923.0 submit-wide
+ *    ShadowCopyInQueue, shadow copy telemetry, and ShadowCopyWorkers pointer. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c120u,
                "AGXW_ADAPTER VideoNodes append offset");
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c120u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+_Static_assert(sizeof(AGXW_ADAPTER) ==
+                   0x5c120u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT + 0x58u,
                "AGXW_ADAPTER crash snapshot size");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
+               "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
@@ -5883,6 +5929,10 @@ NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(
 NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t Epoch);
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDiscardShadowCopyInQueueLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
