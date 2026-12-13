@@ -1890,6 +1890,8 @@ NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
     const UCHAR SourceAddress[6], const UCHAR DestinationAddress[6]);
 NTSTATUS AppleBcmWifiHwDeleteTxFlowRing(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwConfigureDonglePreUp(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 VOID AppleBcmWifiHwConfigureDongle(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 VOID AppleBcmWifiHwSetPowerMode(

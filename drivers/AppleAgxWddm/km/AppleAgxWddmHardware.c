@@ -1715,6 +1715,19 @@ static uint32_t AgxwAscMailboxControlReadRaw(PAGXW_ADAPTER Adapter,
     return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwAscMailboxA2iEmpty(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !Adapter->PowerDomainsAcquired ||
+        !Adapter->GpuPower.active ||
+        Adapter->AscTransport.hw != &ntasi_asc_hw_v4) {
+        return TRUE;
+    }
+    return (AgxwAscMailboxControlReadRaw(
+                Adapter, ntasi_asc_hw_v4.a2i_control) &
+            NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u;
+}
+
 static uint32_t AgxwPmgrReadForTrace(
     PAGXW_ADAPTER Adapter,
     enum apple_pmgr_gpu_domain Domain)
@@ -1939,6 +1952,21 @@ typedef struct {
     volatile ULONG *I2a;
 } AGXW_ASC_RESTART_SYNC;
 
+static BOOLEAN AgxwDrainStoppedAscI2aSynchronized(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct ntasi_asc_message discarded;
+    ULONG count;
+
+    if (adapter == NULL || adapter->AscCpuStarted)
+        return FALSE;
+    for (count = 0u; count < 64u; count++) {
+        if (!AgxwMailboxReceiveForSilence(adapter, &discarded))
+            break;
+    }
+    return TRUE;
+}
+
 /* Vector zero owns both RECV registers, including while ASC is stopped.
  * Require its stale tail to be empty. Publish receive ownership in the same
  * interrupt exclusion interval as START so the first HELLO cannot be lost. */
@@ -2003,6 +2031,15 @@ NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
         Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(ULONG));
     if (sync.A2i == NULL || sync.I2a == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    {
+        BOOLEAN drained = FALSE;
+
+        status = AgxwSynchronizeDxgkInterrupt(
+            Adapter, AgxwDrainStoppedAscI2aSynchronized, Adapter, 0u,
+            &drained);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     status = AgxwSynchronizeDxgkInterrupt(
         Adapter, AgxwStartRetainedAscSynchronized, &sync, 0u, &started);
     if (!NT_SUCCESS(status))

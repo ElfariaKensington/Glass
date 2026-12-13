@@ -6228,6 +6228,7 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
+VOID AgxwDisplayVsyncScheduleInit(VOID);
 NTSTATUS AgxwControlDisplayVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,
@@ -7346,6 +7347,7 @@ BOOLEAN AgxwMailboxReceiveForSilence(_Inout_ PAGXW_ADAPTER Adapter,
 
 BOOLEAN AgxwMailboxReceiveRaw(_Inout_ PAGXW_ADAPTER Adapter,
                               _Out_ struct ntasi_asc_message *Message);
+BOOLEAN AgxwAscMailboxA2iEmpty(_In_ PAGXW_ADAPTER Adapter);
 VOID AgxwAscBootTraceCaptureTerminal(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwConfigureUserUatKernelRoot(
     _Inout_ PAGXW_ADAPTER Adapter,
