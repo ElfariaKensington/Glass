@@ -1666,7 +1666,7 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     uint8_t *ie = &wdi->AssocReqFrame[4]; /* IEs sit after the 4 fixed bytes */
     const size_t ieCapacity = bodyCapacity - 4u;
     uint16_t capability;
-    const uint16_t listenInterval = 0x000au; /* conventional 10 beacon intervals */
+    const uint16_t listenInterval = 0x0001u; /* 1 beacon interval for low latency */
     size_t ieLen = 0;
     uint8_t source = APPLE_BCM_WIFI_ASSOC_SRC_NONE;
 
@@ -2065,6 +2065,16 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         wdi->AssociatedPortId = task.PortId;
         KeReleaseSpinLock(&Context->WdiLock, irql);
         AppleBcmWifiReleaseBufferedEapol(Context);
+        if (!Context->SyntheticDevice &&
+            wdi->ConnectSecurity == (uint8_t)APPLE_BCM_WIFI_SECURITY_OPEN &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            UCHAR bssid[6];
+
+            KeAcquireSpinLock(&Context->WdiLock, &irql);
+            RtlCopyMemory(bssid, wdi->ConnectBssid, sizeof(bssid));
+            KeReleaseSpinLock(&Context->WdiLock, irql);
+            AppleBcmWifiHwAuthorizeConnectedPeer(Context, bssid);
+        }
     } else {
         KIRQL irql;
 
@@ -2624,7 +2634,14 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
                     "cipher key programming failed 0x%08lx; the port stays "
                     "closed and the association will pass no data\n", status);
         } else {
+            UCHAR bssid[6];
+            KIRQL irql;
+
             context->StartTelemetry.key_fw_success++;
+            KeAcquireSpinLock(&context->WdiLock, &irql);
+            RtlCopyMemory(bssid, context->Wdi.ConnectBssid, sizeof(bssid));
+            KeReleaseSpinLock(&context->WdiLock, irql);
+            AppleBcmWifiHwAuthorizeConnectedPeer(context, bssid);
         }
         context->StartTelemetry.key_workers_completed++;
 
