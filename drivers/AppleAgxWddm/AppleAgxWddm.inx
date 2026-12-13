@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/13/2026,0.1.930.0
+DriverVer   = 12/13/2026,0.1.931.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3522,7 +3522,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 [AppleAgxWddm_T6030_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_T6030_Settings, AppleAgxWddm_VulkanIcd
+AddReg       = AppleAgxWddm_T6030_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
 
 [AppleAgxWddm_T6030_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
