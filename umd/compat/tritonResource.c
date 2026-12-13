@@ -2438,6 +2438,16 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
         return;
     if (tritonCheckDeviceRemoved(pD))
         return;
+    /* Publish pending G13 copies before DXVK enters its blocking map
+     * path. Explicit Flush waits for submission in this runtime. Map
+     * still owns completion and nonblocking probes must never flush. */
+    if (pD->GpuGeneration == 13u && mapFlags == 0u &&
+        r->Usage == D3D10_DDI_USAGE_STAGING &&
+        (map == D3D10_DDI_MAP_READ || map == D3D10_DDI_MAP_READWRITE)) {
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+        if (tritonCheckDeviceRemoved(pD))
+            return;
+    }
     hr = ID3D11DeviceContext1_Map(pD->pCtx1, r->pResource, subresource,
                                   (D3D11_MAP)map, mapFlags, &m);
     if (FAILED(hr)) {
@@ -2492,6 +2502,8 @@ tritonResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice,
         ID3D11DeviceContext1_Unmap(pD->pCtx1, r->pResource, 0);
         return FALSE;
     }
+    if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+        (void)tritonCheckDeviceRemoved(pD);
     return TRUE;
 }
 
