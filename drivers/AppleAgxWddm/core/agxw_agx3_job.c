@@ -1298,8 +1298,8 @@ static const struct agxw_g17_job_object *target_slot_obj_c(const struct agxw_g17
                                   : &j->target_cache_extra[slot - 1u].deflake);
 }
 
-#define AGXW_G17_JOB_TARGET_COMPANION_MAX_SLOTS 24u
-#define AGXW_G17_JOB_TARGET_COMPANION_PER_GEOM 8u
+#define AGXW_G17_JOB_TARGET_COMPANION_MAX_SLOTS 32u
+#define AGXW_G17_JOB_TARGET_COMPANION_PER_GEOM 16u
 
 static uint32_t target_cache_count_matches(const struct agxw_g17_job *j, uint32_t width,
                                            uint32_t height, uint16_t layers,
@@ -1439,9 +1439,10 @@ static int target_cache_slot_inflight(const struct agxw_g17_job *j, uint32_t slo
     return 0;
 }
 
-/* Find an idle (not referenced by any in-flight draw) LRU target-cache slot
- * whose existing target/TPC/deflake buffers already fit without allocation or
- * UAT modification, preferring unpaired slots to preserve hot ping-pong pairs. */
+/* Find an idle (not referenced by any in-flight draw) best-fit LRU target-cache
+ * slot whose existing target/TPC/deflake buffers already fit without allocation
+ * or UAT modification, preferring unpaired slots and smallest fitting buffer
+ * capacity (breaking ties by LRU) so small passes never evict full-screen slots. */
 static int target_cache_find_pipelined_victim(const struct agxw_g17_job *j,
                                               uint64_t need_target_bytes,
                                               uint64_t need_tpc_bytes,
@@ -1453,12 +1454,14 @@ static int target_cache_find_pipelined_victim(const struct agxw_g17_job *j,
     for (unsigned pass = 0u; pass < 2u && victim < 0; pass++)
     {
         const int require_unpaired = (pass == 0u);
+        uint64_t best_cap = UINT64_MAX;
         uint64_t best_use = UINT64_MAX;
         for (uint32_t s = 0u; s < AGXW_G17_JOB_TARGET_CACHE_SLOTS; s++)
         {
             const struct agxw_g17_job_object *tgt = target_slot_obj_c(j, s, 0u);
             const struct agxw_g17_job_object *tpc = target_slot_obj_c(j, s, 1u);
             const struct agxw_g17_job_object *dfl = target_slot_obj_c(j, s, 2u);
+            uint64_t cap;
             if (s < 64u && (exclude_mask & (UINT64_C(1) << s)) != 0u)
                 continue;
             if (target_cache_slot_inflight(j, s))
@@ -1469,8 +1472,10 @@ static int target_cache_find_pipelined_victim(const struct agxw_g17_job *j,
                 continue;
             if (require_unpaired && target_cache_slot_is_paired(j, s))
                 continue;
-            if (j->target_cache[s].last_use < best_use)
+            cap = tgt->bytes + tpc->bytes;
+            if (cap < best_cap || (cap == best_cap && j->target_cache[s].last_use < best_use))
             {
+                best_cap = cap;
                 best_use = j->target_cache[s].last_use;
                 victim = (int)s;
             }
@@ -3498,6 +3503,7 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     int pipe_target_slot = -1;
     int pipe_repurpose = 0;
     int pipe_need_companion = 0;
+    uint32_t pipe_match_count = 0u;
     uint64_t pipe_match_mask = 0u;
     uint64_t pipe_sizes[6] = {0};
     struct agxw_g17_target_layout pipe_layout = {0};
@@ -3587,11 +3593,11 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
                 if (status != 0)
                     return status;
             }
-            uint32_t match_count = target_cache_count_matches(
+            pipe_match_count = target_cache_count_matches(
                 j, j->next_parameters.width, j->next_parameters.height, j->next_parameters.layers,
                 j->next_parameters.utile_config, NULL, &pipe_match_mask);
-            pipe_need_companion = target_cache_needs_companion(j, match_count, pipe_match_mask);
-            if (match_count > 0u && !pipe_need_companion)
+            pipe_need_companion = target_cache_needs_companion(j, pipe_match_count, pipe_match_mask);
+            if (pipe_match_count > 0u && !pipe_need_companion)
             {
                 pipe_target_slot = target_cache_find(j, j->next_parameters.width,
                                                      j->next_parameters.height,
@@ -3599,6 +3605,29 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
                                                      j->next_parameters.utile_config);
                 if (pipe_target_slot < 0)
                     return AGXW_G17_JOB_ERR_STATE;
+                if (target_cache_slot_inflight(j, (uint32_t)pipe_target_slot) &&
+                    j->target_cache_count == AGXW_G17_JOB_TARGET_CACHE_SLOTS &&
+                    target_object_bytes(j->next_parameters.width, j->next_parameters.height,
+                                        j->next_parameters.layers, j->next_parameters.utile_width,
+                                        j->next_parameters.utile_height, pipe_sizes,
+                                        &pipe_layout) == 0)
+                {
+                    int idle_victim = target_cache_find_pipelined_victim(
+                        j, pipe_sizes[0], pipe_sizes[1], pipe_match_mask);
+                    if (idle_victim >= 0)
+                    {
+                        const struct agxw_g17_job_object *vtgt =
+                            target_slot_obj_c(j, (uint32_t)idle_victim, 0u);
+                        const struct agxw_g17_job_object *vtpc =
+                            target_slot_obj_c(j, (uint32_t)idle_victim, 1u);
+                        const uint64_t need_cap = pipe_sizes[0] + pipe_sizes[1];
+                        if (vtgt->bytes + vtpc->bytes <= need_cap * 2u)
+                        {
+                            pipe_target_slot = idle_victim;
+                            pipe_repurpose = 1;
+                        }
+                    }
+                }
             }
             else
             {
@@ -3674,14 +3703,14 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
                 memset(tpc->memory.cpu, 0,
                        (size_t)(pipe_sizes[1] < tpc->bytes ? pipe_sizes[1] : tpc->bytes));
                 j->active_target_slot = victim;
-                if (pipe_need_companion)
+                if (pipe_need_companion || pipe_match_count > 0u)
                     j->target_cache_collision_mask &= ~pipe_match_mask;
                 if (victim < 64u)
                 {
                     j->target_cache_collision_mask &= ~(UINT64_C(1) << victim);
                     j->target_cache_no_companion_mask &= ~(UINT64_C(1) << victim);
                 }
-                if (!pipe_need_companion)
+                if (!pipe_need_companion && pipe_match_count == 0u)
                     j->target_cache_misses++;
                 j->layermeta_offset = pipe_layout.layermeta_offset;
                 j->heapmeta_offset = pipe_layout.heapmeta_offset;
