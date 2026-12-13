@@ -4256,8 +4256,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     UNICODE_STRING devName, symLink, sddl;
     RtlInitUnicodeString(&devName, APPLE_AVE_DEVICE_NAME);
     RtlInitUnicodeString(&symLink, APPLE_AVE_DOS_DEVICE_NAME);
-    /* Allow authenticated users to open \\.\AppleAve (needed by MFT/OBS/FFmpeg) */
-    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
 
     NTSTATUS st = IoCreateDeviceSecure(
         DriverObject, sizeof(AVE_DEV_EXT), &devName, FILE_DEVICE_APPLE_AVE,
