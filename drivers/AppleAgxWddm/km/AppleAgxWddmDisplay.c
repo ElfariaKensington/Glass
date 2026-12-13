@@ -1898,7 +1898,7 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
 
     if (PresentId == 0u ||
         InterlockedCompareExchange(
-            &Adapter->DisplayVsyncMpo2Enabled, 0, 0) == 0) {
+            &Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
         return FALSE;
     }
     RtlZeroMemory(&notify, sizeof(notify));
@@ -2152,7 +2152,7 @@ static LONG AgxwDisplayFlipDropReport(_Inout_ PAGXW_ADAPTER Adapter)
     if (!AgxwDisplayFlipDropPublishable(Adapter, position))
         return AGXW_FLIP_DROP_REPORT_NONE;
     if (present_id != 0u) {
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncMpo2Enabled, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
             AgxwDisplayFlipDropApply(Adapter, flags, position, cookie);
             AgxwDisplayFlipDropPop(Adapter, head, FALSE);
             return AGXW_FLIP_DROP_REPORT_NONE;
@@ -2444,7 +2444,7 @@ RetryNotify:
         RtlZeroMemory(&notify, sizeof(notify));
         notify.Adapter = adapter;
         if (InterlockedCompareExchange(
-                &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0 &&
+                &adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
             InterlockedCompareExchange(
                 &adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
             ULONG64 present_id =
@@ -6249,14 +6249,19 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         plane->LayerIndex != 0u ||
         (plane->InputFlags.Value & ~UINT32_C(0x0000001d)) != 0u ||
-        plane->InputFlags.FlipImmediate ||
-        !AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes)) {
+        plane->InputFlags.FlipImmediate) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&mpo_state, sizeof(mpo_state));
     mpo_state.Kind = AGXW_DISPLAY_MPO3;
     mpo_state.Enabled = plane->InputFlags.Enabled ? TRUE : FALSE;
     mpo_state.PresentId = plane->PresentId;
+    if (!plane->InputFlags.Enabled) {
+        return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
+    }
+    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes)) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (plane->PlaneAttributes.ColorSpaceType ==
         D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
         mpo_state.ColorSpaceTag = 1u;
@@ -6268,9 +6273,6 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
         mpo_state.ColorSpaceTag = 3u;
     else
         mpo_state.ColorSpaceTag = 0u;
-    if (!plane->InputFlags.Enabled) {
-        return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
-    }
     if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
         plane->ppContextData[0] == NULL)
         return STATUS_INVALID_PARAMETER;
