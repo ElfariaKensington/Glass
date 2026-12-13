@@ -478,6 +478,8 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG TargetGeomSwitches;
     volatile LONG TargetCacheHits;
     volatile LONG TargetCacheMisses;
+    volatile LONG EarlyTilingHits;
+    volatile LONG EarlyTilingSlotWaits;
     volatile LONG TaInlineHits;
     volatile LONG TaInlineMisses;
     volatile LONG HandoffFastHits;
@@ -1810,7 +1812,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     static const ULONG kCapsActive[4]  = { AGXW_G17_EFFORT_MAX, 0xD000u, 0x7000u, 0x0000u };
     ULONGLONG now;
     LONG gpuDc = 0, dieDc = 0, hotDc = 0, lvl;
-    BOOLEAN gotGpu = FALSE, gotDie = FALSE;
+    BOOLEAN gotGpu = FALSE, gotDie = FALSE, hasGpuDiode = FALSE;
     BOOLEAN gpuIoctlFail = FALSE, dieIoctlFail = FALSE;
 
     if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -1891,6 +1893,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         }
         /* When GPU thermal diodes are unpowered (0/-2.75 C on G15C idle), mirror
          * the live SoC die hotspot so GpuTempDeciC never drops to 0. */
+        hasGpuDiode = gotGpu;
         if (!gotGpu && gotDie)
         {
             gpuDc = dieDc;
@@ -1939,23 +1942,70 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
         LONG hHot  = activeFans ? 950 : 870;
         LONG hCrit = activeFans ? 990 : 910;
         const ULONG *caps = activeFans ? kCapsActive : kCapsFanless;
+        ULONG cap;
 
-        hotDc = gpuDc > dieDc ? gpuDc : dieDc;
+        /* On fanless systems with live GPU thermal diodes (Tg04..Tg33), CPU
+         * app-launch bursts (Microsoft Store, Settings, Edge) routinely push
+         * CPU die sensors (TVD0/Tp3P) to 91..99 C while the GPU sits cool at
+         * 62..75 C drawing <1 W. Throttling the GPU to 1084/486 MHz during a
+         * CPU-only burst saves negligible power while making DWM/Task View
+         * miss 60 Hz. Track GPU diodes against the full 86/91/95 C fanless
+         * ladder, and track CPU die sensors against a 100/103/105 C fanless
+         * SoC-wide thermal safety ceiling (hysteresis 96/99/101 C) so both
+         * sustained GPU loads and SoC-wide ceilings still throttle safely. */
         lvl = InterlockedCompareExchange(&St->ThermalLevel, 0, 0);
-        if (hotDc >= tCrit)
-            lvl = 3;
-        else if (hotDc >= tHot && lvl < 2)
-            lvl = 2;
-        else if (hotDc >= tWarm && lvl < 1)
-            lvl = 1;
-        if (lvl == 3 && hotDc <= hCrit)
-            lvl = 2;
-        if (lvl == 2 && hotDc <= hHot)
-            lvl = 1;
-        if (lvl == 1 && hotDc <= hWarm)
-            lvl = 0;
+        if (!activeFans && hasGpuDiode && gotDie)
+        {
+            LONG gpuLvl = lvl;
+            LONG dieLvl = lvl;
+
+            if (gpuDc >= tCrit)
+                gpuLvl = 3;
+            else if (gpuDc >= tHot && gpuLvl < 2)
+                gpuLvl = 2;
+            else if (gpuDc >= tWarm && gpuLvl < 1)
+                gpuLvl = 1;
+            if (gpuLvl == 3 && gpuDc <= hCrit)
+                gpuLvl = 2;
+            if (gpuLvl == 2 && gpuDc <= hHot)
+                gpuLvl = 1;
+            if (gpuLvl == 1 && gpuDc <= hWarm)
+                gpuLvl = 0;
+
+            if (dieDc >= 1050)
+                dieLvl = 3;
+            else if (dieDc >= 1030 && dieLvl < 2)
+                dieLvl = 2;
+            else if (dieDc >= 1000 && dieLvl < 1)
+                dieLvl = 1;
+            if (dieLvl == 3 && dieDc <= 1010)
+                dieLvl = 2;
+            if (dieLvl == 2 && dieDc <= 990)
+                dieLvl = 1;
+            if (dieLvl == 1 && dieDc <= 960)
+                dieLvl = 0;
+
+            lvl = gpuLvl > dieLvl ? gpuLvl : dieLvl;
+        }
+        else
+        {
+            hotDc = gpuDc > dieDc ? gpuDc : dieDc;
+            if (hotDc >= tCrit)
+                lvl = 3;
+            else if (hotDc >= tHot && lvl < 2)
+                lvl = 2;
+            else if (hotDc >= tWarm && lvl < 1)
+                lvl = 1;
+            if (lvl == 3 && hotDc <= hCrit)
+                lvl = 2;
+            if (lvl == 2 && hotDc <= hHot)
+                lvl = 1;
+            if (lvl == 1 && hotDc <= hWarm)
+                lvl = 0;
+        }
+        cap = caps[lvl];
         (VOID)InterlockedExchange(&St->ThermalLevel, lvl);
-        (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)caps[lvl]);
+        (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)cap);
     }
 }
 
@@ -2169,7 +2219,7 @@ static VOID AgxwG17rWriteHangDiag(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HA
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[95] = {
+    static const PCWSTR names[97] = {
         L"AgxwIrqCount",        L"AgxwIrqArmed",        L"AgxwIsrEntries",
         L"AgxwIsrClaims",       L"AgxwIsrUnclaimed",    L"AgxwIsrGfxMsgs",
         L"AgxwIsrGfx1Msgs",     L"AgxwIsrWakeDpc",      L"AgxwIsrOverflow",
@@ -2202,9 +2252,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwHwRenderCount",    L"AgxwHwTaTotalMs",    L"AgxwHwFragTotalMs",
         L"AgxwHwOthMaxUs",       L"AgxwHwOthB0",        L"AgxwHwOthB1",
         L"AgxwHwOthB2",          L"AgxwHwOthB3",        L"AgxwSmcFanRpm",
-        L"AgxwSmcMaxFanRpm"};
+        L"AgxwSmcMaxFanRpm",     L"AgxwEarlyTilingHits", L"AgxwEarlyTilingSlotWaits"};
     UNICODE_STRING name;
-    ULONG values[95];
+    ULONG values[97];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, prepTgtCnt, prepTgtUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
@@ -2330,11 +2380,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[71] = (ULONG)InterlockedCompareExchange(&St->FaultPid, 0, 0);
     values[72] = hwCompCnt > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwCompCnt;
     {
-        const LONG64 ticksPerUs = AgxwG17rIsV27Recoverable(St->Boot)
-                                      ? 24ll
-                                      : ((St->Boot != NULL && St->Boot->ticks_per_us != 0u)
-                                             ? (LONG64)St->Boot->ticks_per_us
-                                             : 0ll);
+        /* AGX hardware TA/Frag/Compute timestamps run on the 24 MHz GPU clock
+         * across G13/G14/G15/G17 (see agxw_clock_ticks_to_ns(24000000u, ...)). */
+        const LONG64 ticksPerUs = 24ll;
         const LONG64 ticksPerMs = ticksPerUs * 1000ll;
         values[73] = (ticksPerMs > 0) ? (ULONG)(hwCompTicks / ticksPerMs) : 0u;
         values[74] = Adapter->CpuAuthShadowPageCount;
@@ -2358,6 +2406,8 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         values[92] = hwOtherB3 > (LONG64)MAXULONG ? MAXULONG : (ULONG)hwOtherB3;
         values[93] = (ULONG)InterlockedCompareExchange(&St->SmcFanRpm, 0, 0);
         values[94] = (ULONG)InterlockedCompareExchange(&St->SmcMaxFanRpm, 0, 0);
+        values[95] = (ULONG)InterlockedCompareExchange(&St->EarlyTilingHits, 0, 0);
+        values[96] = (ULONG)InterlockedCompareExchange(&St->EarlyTilingSlotWaits, 0, 0);
     }
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
@@ -3393,6 +3443,7 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
     AGXW_G17R_VM *vm = &St->Vm[Slot];
     ULONGLONG start = KeQueryInterruptTime();
     LARGE_INTEGER step;
+    ULONG fastSpins = 0u;
 
     step.QuadPart = -10000; /* 1 ms */
     for (;;)
@@ -3414,6 +3465,15 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
         if (KeQueryInterruptTime() - start >= (ULONGLONG)Ms * 10000u ||
             KeGetCurrentIrql() != PASSIVE_LEVEL)
             return FALSE;
+        /* Normal in-flight GPU work retires in sub-ms; poll briefly before
+         * calling KeDelayExecutionThread (which rounds up to a 15.625 ms tick
+         * while holding DeviceLock exclusive). */
+        if (fastSpins < 80u)
+        {
+            fastSpins++;
+            KeStallExecutionProcessor(25u);
+            continue;
+        }
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
     }
 }
@@ -6413,6 +6473,10 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         agxw_g15_job_set_barriers_ctx(Vm->Job, Fence, ContextId, Header->vdm_barrier,
                                       Header->cdm_barrier);
     }
+    else if (!compute && Header != NULL)
+    {
+        agxw_g17_job_set_barriers(Vm->Job, Header->vdm_barrier, Header->cdm_barrier);
+    }
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
@@ -6446,6 +6510,14 @@ completed:
                                       Vm->Job->target_cache_misses > (uint64_t)MAXLONG
                                           ? MAXLONG
                                           : (LONG)Vm->Job->target_cache_misses);
+            (VOID)InterlockedExchange(&St->EarlyTilingHits,
+                                      Vm->Job->early_tiling_no_barrier > (uint64_t)MAXLONG
+                                          ? MAXLONG
+                                          : (LONG)Vm->Job->early_tiling_no_barrier);
+            (VOID)InterlockedExchange(&St->EarlyTilingSlotWaits,
+                                      Vm->Job->early_tiling_slot_barrier > (uint64_t)MAXLONG
+                                          ? MAXLONG
+                                          : (LONG)Vm->Job->early_tiling_slot_barrier);
         }
         if (prepFreq.QuadPart > 0 && doorbellQpc.QuadPart > prepStart.QuadPart)
         {
@@ -7308,14 +7380,29 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     if (!NT_SUCCESS(status))
         return status;
 
-    /* Publish as many leading commands as fit directly onto the live depth-8
+    /* Publish as many leading commands as fit directly onto the live depth-16
      * hardware pipeline (zero VidSch roundtrips between commands!), queuing any
-     * overflow / geometry-miss / engine-switch tail onto PendingQueue in order. */
+     * overflow / geometry-miss / engine-switch tail onto PendingQueue in order.
+     * Batch the ASC doorbell across a contiguous multi-command G17 render burst
+     * and allow the final command of an already-prepped multi-command Standard
+     * Primary submit to pipeline directly behind its own leading commands. */
+    {
+    BOOLEAN multiStandardPrepped = FALSE;
+    struct agxw_g17_job *deferJob = NULL;
+    if (cmdCount > 1u && vm->Job != NULL && !vm->Job->defer_doorbell &&
+        st->Boot != NULL && !st->Boot->config.is_g15c && !st->Boot->config.is_g14_v27_2)
+    {
+        deferJob = vm->Job;
+        deferJob->defer_doorbell = 1u;
+    }
     for (uint32_t i = 0u; i < cmdCount; i++)
     {
         const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
         const BOOLEAN isFinal = (i + 1u == cmdCount);
         AGXW_PRIMARY_WRITE_SET *cmdPrimary = isFinal ? primaryWrites : NULL;
+        const BOOLEAN allowStandardFinal =
+            (isFinal && multiStandardPrepped && cmdPrimary == primaryWrites &&
+             AgxwPrimaryWritesIsPublished(cmdPrimary));
         BOOLEAN canDirectPublish = FALSE;
 
         if (!queuedAny)
@@ -7336,7 +7423,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->InflightCount < (AgxwG17rIsV27Recoverable(st->Boot)
                                                   ? AGXW_G17R_MAX_INFLIGHT
                                                   : AGXW_G17_JOB_MAX_INFLIGHT) &&
-                         !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
+                         (!AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) || allowStandardFinal) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
                          !(pc->Compute &&
                            AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
@@ -7363,7 +7450,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                          vm->InflightCount < (AgxwG17rIsV27Recoverable(st->Boot)
                                                   ? AGXW_G17R_MAX_INFLIGHT
                                                   : AGXW_G17_JOB_MAX_INFLIGHT) &&
-                         !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) &&
+                         (!AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) || allowStandardFinal) &&
                          !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
                          !(pc->Compute &&
                            AgxwG17rComputeTouchesQueries(pc->Payload, pc->Header.size) &&
@@ -7394,6 +7481,11 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 status = AgxwPrimaryWritesValidateLocked(Adapter, primaryWrites, TRUE);
                 if (!NT_SUCCESS(status))
                 {
+                    if (deferJob != NULL)
+                    {
+                        deferJob->defer_doorbell = 0u;
+                        deferJob = NULL;
+                    }
                     AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
                     return status;
                 }
@@ -7405,34 +7497,52 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 pc->Compute ? &pc->ComputeResourcePlan : NULL,
                 pc->Compute ? NULL : &pc->RenderResourcePlan,
                 SubmissionFenceId, Context->ContextId, uscExecBase, cmdPrimary,
-                !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary), isFinal, &lost);
+                (!AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) || allowStandardFinal),
+                isFinal, &lost);
             if (!NT_SUCCESS(status))
             {
                 /* Containment of command i > 0 refused after 0..i-1 were
                  * published (not lost: nothing of command i was written).
                  * Refusing the DDI now would let dxgkrnl complete the fence
                  * after the earlier packets while 0..i-1 still run, so the
-                 * submit is accepted instead: its fence completes when the
-                 * newest published command retires (it becomes the final
-                 * one, and carries the write set), the rest never runs, and
-                 * the VM is broken so this device's next submit is refused. */
+                 * submit is accepted instead: flush any deferred doorbell for
+                 * 0..i-1 first so the GPU executes them, complete the fence
+                 * when the newest published command retires (it becomes the
+                 * final one and carries the write set), and break only this VM. */
                 AGXW_G17R_INFLIGHT_SLOT *lastRan =
                     publishedAny ? AgxwG17rLastInflightOfFence(vm, SubmissionFenceId) : NULL;
                 if (!lost && lastRan != NULL && AgxwG17rContainableLocked(st, vm->Job) &&
                     AgxwG17rContainWritesLocked(st, vm, SubmissionFenceId, TRUE, &primaryWrites))
                 {
-                    lastRan->FinalInSubmit = TRUE;
-                    (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
-                                                 AGXW_VM_G17_FENCE_PUBLISHED);
-                    AgxwG17rSyncOutstanding(st);
-                    AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
-                    AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
-                                          AGXW_G17R_CONTAIN_MULTI, (LONG)status,
-                                          SubmissionFenceId, TRUE);
-                    *ArmPoll = TRUE;
-                    if (WakeTaWatch != NULL && AgxwG17RenderHasTaWatch(Adapter))
-                        *WakeTaWatch = TRUE;
-                    return STATUS_SUCCESS;
+                    int dbStatus = 0;
+                    if (deferJob != NULL)
+                    {
+                        dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+                        deferJob = NULL;
+                    }
+                    if (dbStatus == 0)
+                    {
+                        lastRan->FinalInSubmit = TRUE;
+                        (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                                     AGXW_VM_G17_FENCE_PUBLISHED);
+                        AgxwG17rSyncOutstanding(st);
+                        AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
+                        AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                              AGXW_G17R_CONTAIN_MULTI, (LONG)status,
+                                              SubmissionFenceId, TRUE);
+                        *ArmPoll = TRUE;
+                        if (WakeTaWatch != NULL && AgxwG17RenderHasTaWatch(Adapter))
+                            *WakeTaWatch = TRUE;
+                        return STATUS_SUCCESS;
+                    }
+                    lost = TRUE;
+                    status = STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                if (deferJob != NULL)
+                {
+                    deferJob->defer_doorbell = 0u;
+                    deferJob->doorbell_pending = 0u;
+                    deferJob = NULL;
                 }
                 if (lost || publishedAny)
                 {
@@ -7458,7 +7568,10 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 return status;
             }
             if (prepMultiStandard)
+            {
                 AgxwPrimaryWritesPublishedLocked(primaryWrites);
+                multiStandardPrepped = TRUE;
+            }
             if (wasPipelined)
                 (VOID)InterlockedIncrement(&st->PipelineHits);
             AgxwG17rNoteRanLocked(vm, SubmissionFenceId, isFinal);
@@ -7469,6 +7582,21 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
         else
         {
+            if (deferJob != NULL)
+            {
+                int dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+                deferJob = NULL;
+                if (dbStatus != 0)
+                {
+                    if (primaryWrites != NULL)
+                        AgxwPrimaryWritesQuarantineLocked(Adapter, &primaryWrites);
+                    (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                                 AGXW_VM_G17_FENCE_FAULTED);
+                    AgxwG17rLose(st, vm->Job, dbStatus);
+                    AgxwG17rDropOutstanding(st);
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+            }
             AGXW_G17R_PENDING_SUBMIT *p =
                 (st->SharedContext != 0u)
                     ? &st->PendingQueue[(st->PendingHead + st->PendingCount) %
@@ -7508,6 +7636,22 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 primaryWrites = NULL;
             queuedAny = TRUE;
         }
+    }
+    if (deferJob != NULL)
+    {
+        int dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+        deferJob = NULL;
+        if (dbStatus != 0)
+        {
+            if (primaryWrites != NULL)
+                AgxwPrimaryWritesQuarantineLocked(Adapter, &primaryWrites);
+            (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                         AGXW_VM_G17_FENCE_FAULTED);
+            AgxwG17rLose(st, vm->Job, dbStatus);
+            AgxwG17rDropOutstanding(st);
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    }
     }
 
     if (publishedAny)
@@ -7981,6 +8125,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
 {
     AGXW_G17R_VM *vm;
     BOOLEAN published = FALSE;
+    struct agxw_g17_job *deferJob = NULL;
 
     if (St->SharedContext == 0u || Slot == 0u || Slot >= AGXW_VM_CONTEXT_COUNT)
         return 0;
@@ -7990,7 +8135,15 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         St->InflightSlot != Slot || St->SharedJobOwner != Slot ||
         St->ActiveSlot != Slot || AgxwG17rVmHasStandardPrimaryInflight(vm))
         return 0;
+    if (!vm->Job->defer_doorbell &&
+        St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
+        St->PendingCount > 1u)
+    {
+        deferJob = vm->Job;
+        deferJob->defer_doorbell = 1u;
+    }
     while (St->PendingCount != 0u && vm->InflightCount > 0u &&
+           !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
            vm->InflightCount < (AgxwG17rIsV27Recoverable(St->Boot)
                                     ? AGXW_G17R_MAX_INFLIGHT
                                     : AGXW_G17_JOB_MAX_INFLIGHT))
@@ -8003,9 +8156,11 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
 
         const BOOLEAN pCompute = p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
         const BOOLEAN pFinal = p->FinalInSubmit;
+        const BOOLEAN allowStandardFinal =
+            AgxwPrimaryWritesIsPublished(p->PrimaryWrites);
         if (p->Slot != Slot ||
             (p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && !pCompute) ||
-            AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) ||
+            (AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) && !allowStandardFinal) ||
             p->PrepPrimaryWrites != NULL ||
             (pCompute && AgxwG17rComputeTouchesQueries(p->Payload, p->Bytes) &&
              AgxwG17rVmHasTimestampInflight(vm)) ||
@@ -8022,8 +8177,8 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
                                  pCompute ? &p->ComputeResourcePlan : NULL,
                                  pCompute ? NULL : &p->RenderResourcePlan,
-                                 p->Fence, p->ContextId, p->UscExecBase, primaryWrites, FALSE,
-                                 pFinal, &lost);
+                                 p->Fence, p->ContextId, p->UscExecBase, primaryWrites,
+                                 allowStandardFinal, pFinal, &lost);
         if (NT_SUCCESS(status))
         {
             if (f != NULL && pFinal)
@@ -8039,10 +8194,29 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
             AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(vm, p->Fence),
                                         &primaryWrites))
         {
-            AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE, AGXW_G17R_CONTAIN_REFILL,
-                                  (LONG)status, p->Fence, TRUE);
-            AgxwG17rAbandonFenceLocked(St, vm, Slot, p->Fence);
-            return 0; /* the rest of its queue is refused at the drain */
+            int dbStatus = 0;
+            if (deferJob != NULL)
+            {
+                dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+                deferJob = NULL;
+            }
+            if (dbStatus == 0)
+            {
+                AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE, AGXW_G17R_CONTAIN_REFILL,
+                                      (LONG)status, p->Fence, TRUE);
+                AgxwG17rAbandonFenceLocked(St, vm, Slot, p->Fence);
+                if (published)
+                    AgxwG17rSyncFastPollLocked(St, FALSE);
+                return 0; /* the rest of its queue is refused at the drain */
+            }
+            lost = TRUE;
+            status = dbStatus;
+        }
+        if (deferJob != NULL)
+        {
+            deferJob->defer_doorbell = 0u;
+            deferJob->doorbell_pending = 0u;
+            deferJob = NULL;
         }
         vm->JobBroken = TRUE;
         if (lost)
@@ -8055,6 +8229,18 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         AgxwG17rDropOutstanding(St);
         return lost ? AGXW_G17_JOB_ERR_FIRMWARE : AGXW_G17_JOB_ERR_STATE;
     }
+    if (deferJob != NULL)
+    {
+        int dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+        deferJob = NULL;
+        if (dbStatus != 0)
+        {
+            vm->JobBroken = TRUE;
+            AgxwG17rLose(St, St->SharedJob, dbStatus);
+            AgxwG17rDropOutstanding(St);
+            return AGXW_G17_JOB_ERR_FIRMWARE;
+        }
+    }
     if (published)
         AgxwG17rSyncFastPollLocked(St, FALSE);
     return 0;
@@ -8062,7 +8248,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
 
 /* DeviceLock held. Drain global FIFO pending submits (Item 50) while nothing
  * is in flight, handing off the shared job & TTBAT slot between VMs in strict
- * submission order, then filling up to depth-8 same-VM pipelined slots.
+ * submission order, then filling up to depth-16 same-VM pipelined slots.
  * Returns 0, or a negative job result after terminal loss. */
 static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
 {
@@ -8077,6 +8263,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         AGXW_PRIMARY_WRITE_SET *prepPrimary = p->PrepPrimaryWrites;
         const BOOLEAN pFinal = p->FinalInSubmit;
         struct agxw_vm_g17_fence *f;
+        struct agxw_g17_job *deferJob = NULL;
         BOOLEAN lost = FALSE;
         NTSTATUS status;
 
@@ -8107,6 +8294,14 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                                                    p->ContextId, &lost);
             if (NT_SUCCESS(status) && prepPrimary != NULL)
                 status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
+            if (NT_SUCCESS(status) && St->PendingCount > 0u &&
+                p->Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
+                nextVm->Job != NULL && !nextVm->Job->defer_doorbell &&
+                St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2)
+            {
+                deferJob = nextVm->Job;
+                deferJob->defer_doorbell = 1u;
+            }
             if (NT_SUCCESS(status))
                 status = AgxwG17rPublish(
                     St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
@@ -8114,7 +8309,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                                                                      : NULL,
                     p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? NULL
                                                                      : &p->RenderResourcePlan,
-                    p->Fence, p->ContextId, p->UscExecBase, primaryWrites, FALSE, pFinal, &lost);
+                    p->Fence, p->ContextId, p->UscExecBase, primaryWrites,
+                    AgxwPrimaryWritesIsPublished(primaryWrites), pFinal, &lost);
         }
         if (NT_SUCCESS(status))
         {
@@ -8128,8 +8324,35 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             published = TRUE;
             refill = AgxwG17rRefillPipelineLocked(St, nextSlot);
             if (refill < 0)
+            {
+                if (deferJob != NULL)
+                {
+                    deferJob->defer_doorbell = 0u;
+                    deferJob->doorbell_pending = 0u;
+                }
                 return refill;
+            }
+            if (deferJob != NULL)
+            {
+                int dbStatus = agxw_g17_job_flush_doorbell(deferJob);
+                deferJob = NULL;
+                if (dbStatus != 0)
+                {
+                    nextVm->JobBroken = TRUE;
+                    if (f != NULL)
+                        f->state = AGXW_VM_G17_FENCE_FAULTED;
+                    AgxwG17rLose(St, St->SharedJob, dbStatus);
+                    AgxwG17rDropOutstanding(St);
+                    return AGXW_G17_JOB_ERR_FIRMWARE;
+                }
+            }
             continue;
+        }
+        if (deferJob != NULL)
+        {
+            deferJob->defer_doorbell = 0u;
+            deferJob->doorbell_pending = 0u;
+            deferJob = NULL;
         }
         /* Containment: a hand-off or publication refused for one VM's queued
          * command (not lost). Nothing is in flight (InflightSlot == 0), so
@@ -8481,7 +8704,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
             (vm->InflightCount < (AgxwG17rIsV27Recoverable(St->Boot)
                                       ? AGXW_G17R_MAX_INFLIGHT
                                       : AGXW_G17_JOB_MAX_INFLIGHT) &&
-             !AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) &&
+             (!AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) ||
+              AgxwPrimaryWritesIsPublished(vm->Pending[vm->PendingHead].PrimaryWrites)) &&
              vm->Pending[vm->PendingHead].PrepPrimaryWrites == NULL &&
              !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
              (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE
@@ -8513,7 +8737,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
             status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
                                      pCompute ? &p->ComputeResourcePlan : NULL,
                                      pCompute ? NULL : &p->RenderResourcePlan, p->Fence,
-                                     p->ContextId, p->UscExecBase, primaryWrites, FALSE, pFinal,
+                                     p->ContextId, p->UscExecBase, primaryWrites,
+                                     AgxwPrimaryWritesIsPublished(primaryWrites), pFinal,
                                      &lost);
         if (NT_SUCCESS(status))
         {

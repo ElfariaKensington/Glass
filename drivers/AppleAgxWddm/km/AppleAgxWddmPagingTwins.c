@@ -4839,11 +4839,16 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                 break; /* not removed, or not confirmed: the refusal stands */
             interval.QuadPart = -10000; /* 1 ms */
         }
-        if (walked_wait && AgxwUsesAgx3Backend(Adapter)) {
+        if ((walked_wait || (owner && !AgxwApertureCpuUsersRemainLocked(Adapter, Args))) &&
+            AgxwUsesAgx3Backend(Adapter)) {
             AgxwG17RenderPrepareIdleWaitLocked(Adapter);
             AgxwPagingUnlock(Adapter);
             *LockHeld = FALSE;
             AgxwG17RenderWaitIdleEvent(Adapter, -10000ll); /* event-driven, 1 ms cap */
+        } else if (display) {
+            AgxwPagingUnlock(Adapter);
+            *LockHeld = FALSE;
+            AgxwDisplayWaitApertureRemoval(Adapter, -10000ll); /* event-driven, 1 ms cap */
         } else {
             AgxwPagingUnlock(Adapter);
             *LockHeld = FALSE;

@@ -1086,8 +1086,11 @@ static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
     memset(&j->refusal, 0, sizeof(j->refusal));
     j->refusal.status = translate_to(j, payload, bytes, &j->parameters, &j->controls,
                                      j->usc_required, &j->refusal);
-    if (j->refusal.status == 0 && payload != NULL && bytes >= AGXW_G17_UAPI_RENDER_SIZE)
+    if (j->refusal.status == 0 && payload != NULL && bytes >= 0xa0u)
+    {
         j->sample_size = ((const uint8_t *)payload)[0x9fu];
+        j->render_flags = get32((const uint8_t *)payload, 0u);
+    }
     return j->refusal.status;
 }
 
@@ -1105,8 +1108,11 @@ static int check_command(struct agxw_g17_job *j, const void *command, size_t com
     r->retained[3] = was->utile_config, r->retained[4] = was->tib_blocks;
     status = translate_to(j, command, command_bytes, &j->next_parameters, &j->next_controls,
                           j->next_usc_required, r);
-    if (status == 0 && command != NULL && command_bytes >= AGXW_G17_UAPI_RENDER_SIZE)
+    if (status == 0 && command != NULL && command_bytes >= 0xa0u)
+    {
         j->next_sample_size = ((const uint8_t *)command)[0x9fu];
+        j->next_render_flags = get32((const uint8_t *)command, 0u);
+    }
     if (status == 0 && compare)
     {
         r->compared = 1;
@@ -1292,20 +1298,185 @@ static const struct agxw_g17_job_object *target_slot_obj_c(const struct agxw_g17
                                   : &j->target_cache_extra[slot - 1u].deflake);
 }
 
+#define AGXW_G17_JOB_TARGET_COMPANION_MAX_SLOTS 24u
+#define AGXW_G17_JOB_TARGET_COMPANION_PER_GEOM 8u
+
+static uint32_t target_cache_count_matches(const struct agxw_g17_job *j, uint32_t width,
+                                           uint32_t height, uint16_t layers,
+                                           uint64_t utile_config, int *first_hit,
+                                           uint64_t *match_mask)
+{
+    const uint32_t count = j->target_cache_count <= AGXW_G17_JOB_TARGET_CACHE_SLOTS
+                               ? j->target_cache_count
+                               : AGXW_G17_JOB_TARGET_CACHE_SLOTS;
+    uint32_t matches = 0u;
+    int first = -1;
+    uint64_t mask = 0u;
+
+    for (uint32_t s = 0; s < count; s++)
+    {
+        const struct agxw_g17_target_cache_meta *m = &j->target_cache[s];
+        if (m->valid && m->width == width && m->height == height && m->layers == layers &&
+            m->utile_config == utile_config)
+        {
+            if (first < 0)
+                first = (int)s;
+            if (s < 64u)
+                mask |= (UINT64_C(1) << s);
+            matches++;
+        }
+    }
+    if (first_hit != NULL)
+        *first_hit = first;
+    if (match_mask != NULL)
+        *match_mask = mask;
+    return matches;
+}
+
+/* Count slots that are duplicate ping-pong companions (same geometry as an earlier slot). */
+static uint32_t target_cache_companion_pair_count(const struct agxw_g17_job *j)
+{
+    const uint32_t count = j->target_cache_count <= AGXW_G17_JOB_TARGET_CACHE_SLOTS
+                               ? j->target_cache_count
+                               : AGXW_G17_JOB_TARGET_CACHE_SLOTS;
+    uint32_t pairs = 0u;
+    for (uint32_t s = 1u; s < count; s++)
+    {
+        const struct agxw_g17_target_cache_meta *m = &j->target_cache[s];
+        if (!m->valid)
+            continue;
+        for (uint32_t prev = 0u; prev < s; prev++)
+        {
+            const struct agxw_g17_target_cache_meta *p = &j->target_cache[prev];
+            if (p->valid && p->width == m->width && p->height == m->height &&
+                p->layers == m->layers && p->utile_config == m->utile_config)
+            {
+                pairs++;
+                break;
+            }
+        }
+    }
+    return pairs;
+}
+
+static int target_cache_slot_is_paired(const struct agxw_g17_job *j, uint32_t slot)
+{
+    const uint32_t count = j->target_cache_count <= AGXW_G17_JOB_TARGET_CACHE_SLOTS
+                               ? j->target_cache_count
+                               : AGXW_G17_JOB_TARGET_CACHE_SLOTS;
+    const struct agxw_g17_target_cache_meta *m;
+    if (slot >= count || !j->target_cache[slot].valid)
+        return 0;
+    m = &j->target_cache[slot];
+    for (uint32_t s = 0u; s < count; s++)
+    {
+        const struct agxw_g17_target_cache_meta *o;
+        if (s == slot)
+            continue;
+        o = &j->target_cache[s];
+        if (o->valid && o->width == m->width && o->height == m->height &&
+            o->layers == m->layers && o->utile_config == m->utile_config)
+            return 1;
+    }
+    return 0;
+}
+
+static int target_cache_needs_companion(const struct agxw_g17_job *j, uint32_t match_count,
+                                        uint64_t match_mask)
+{
+    return match_count >= 1u && match_count < AGXW_G17_JOB_TARGET_COMPANION_PER_GEOM &&
+           (j->target_cache_collision_mask & match_mask) != 0u &&
+           (j->target_cache_no_companion_mask & match_mask) == 0u &&
+           target_cache_companion_pair_count(j) < AGXW_G17_JOB_TARGET_COMPANION_MAX_SLOTS;
+}
+
 static int target_cache_find(const struct agxw_g17_job *j, uint32_t width, uint32_t height,
                              uint16_t layers, uint64_t utile_config)
 {
     const uint32_t count = j->target_cache_count <= AGXW_G17_JOB_TARGET_CACHE_SLOTS
                                ? j->target_cache_count
                                : AGXW_G17_JOB_TARGET_CACHE_SLOTS;
+    int best_slot = -1;
+    uint32_t best_busy_gen = UINT32_MAX;
+
     for (uint32_t s = 0; s < count; s++)
     {
         const struct agxw_g17_target_cache_meta *m = &j->target_cache[s];
-        if (m->valid && m->width == width && m->height == height && m->layers == layers &&
-            m->utile_config == utile_config)
+        uint32_t newest_gen = 0u;
+        if (!(m->valid && m->width == width && m->height == height && m->layers == layers &&
+              m->utile_config == utile_config))
+            continue;
+        if (j->inflight_count == 0u)
             return (int)s;
+        for (uint32_t i = 0u; i < j->inflight_count; i++)
+        {
+            const struct agxw_g17_job_inflight_entry *ie =
+                &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+            if (ie->phase == AGXW_G17_JOB_PHASE_DRAW && ie->target_slot == s &&
+                ie->generation > newest_gen)
+                newest_gen = ie->generation;
+        }
+        if (newest_gen == 0u)
+            return (int)s;
+        if (newest_gen < best_busy_gen)
+        {
+            best_busy_gen = newest_gen;
+            best_slot = (int)s;
+        }
     }
-    return -1;
+    return best_slot;
+}
+
+static int target_cache_slot_inflight(const struct agxw_g17_job *j, uint32_t slot)
+{
+    for (uint32_t i = 0u; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *ie =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        if (ie->phase == AGXW_G17_JOB_PHASE_DRAW && ie->target_slot == slot)
+            return 1;
+    }
+    return 0;
+}
+
+/* Find an idle (not referenced by any in-flight draw) LRU target-cache slot
+ * whose existing target/TPC/deflake buffers already fit without allocation or
+ * UAT modification, preferring unpaired slots to preserve hot ping-pong pairs. */
+static int target_cache_find_pipelined_victim(const struct agxw_g17_job *j,
+                                              uint64_t need_target_bytes,
+                                              uint64_t need_tpc_bytes,
+                                              uint64_t exclude_mask)
+{
+    int victim = -1;
+    if (j->target_cache_count != AGXW_G17_JOB_TARGET_CACHE_SLOTS)
+        return -1;
+    for (unsigned pass = 0u; pass < 2u && victim < 0; pass++)
+    {
+        const int require_unpaired = (pass == 0u);
+        uint64_t best_use = UINT64_MAX;
+        for (uint32_t s = 0u; s < AGXW_G17_JOB_TARGET_CACHE_SLOTS; s++)
+        {
+            const struct agxw_g17_job_object *tgt = target_slot_obj_c(j, s, 0u);
+            const struct agxw_g17_job_object *tpc = target_slot_obj_c(j, s, 1u);
+            const struct agxw_g17_job_object *dfl = target_slot_obj_c(j, s, 2u);
+            if (s < 64u && (exclude_mask & (UINT64_C(1) << s)) != 0u)
+                continue;
+            if (target_cache_slot_inflight(j, s))
+                continue;
+            if (tgt->memory.cpu == NULL || tpc->memory.cpu == NULL || dfl->memory.cpu == NULL ||
+                tgt->bytes < need_target_bytes || tpc->bytes < need_tpc_bytes ||
+                dfl->bytes < AGXW_G17_TARGET_PAGE_BYTES)
+                continue;
+            if (require_unpaired && target_cache_slot_is_paired(j, s))
+                continue;
+            if (j->target_cache[s].last_use < best_use)
+            {
+                best_use = j->target_cache[s].last_use;
+                victim = (int)s;
+            }
+        }
+    }
+    return victim;
 }
 
 /* target_memory.rs new: the deflake page for one target cache slot's render size. */
@@ -1348,6 +1519,8 @@ static int build_target(struct agxw_g17_job *j)
     j->target_cache_count = 1u;
     j->active_target_slot = 0u;
     j->target_cache_use_seq = 1u;
+    j->target_cache_collision_mask = 0u;
+    j->target_cache_no_companion_mask = 0u;
     memset(j->target_cache, 0, sizeof(j->target_cache));
     j->target_cache[0].valid = 1u;
     j->target_cache[0].width = p->width;
@@ -1711,7 +1884,7 @@ static uint64_t queue_address(uint32_t stage)
 }
 
 static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t generation,
-                         int pipelined, struct agxw_g17_sksm_prepared *prepared)
+                         int pipelined, int early_tiling, struct agxw_g17_sksm_prepared *prepared)
 {
     struct agxw_g17_sksm_queue queue = {queue_ids[stage], 2, generation, 0,
                                         generation != 1u, generation - 1u};
@@ -1735,14 +1908,49 @@ static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t genera
     }
     else if (pipelined && generation > 1u)
     {
-        /* Wave 5 (Option 2A): serialize pipelined TA(N) behind Frag(N-1) on-chip
-         * via SKSM so single-target memory stays 100% hazard-free while ASC
-         * launches TA(N) immediately upon Frag(N-1) completion. */
-        barrier_dep.queue_id = queue_ids[1];
-        barrier_dep.stamp = generation - 1u;
-        barrier_dep.kind = 1u;
-        o.barriers = &barrier_dep;
-        o.barrier_count = 1u;
+        uint32_t frag_dep_gen = generation - 1u;
+        if (early_tiling)
+        {
+            /* Early Tiling on G17G: vertex stage has no dependency on prior
+             * renders (either FRAGMENT_BARRIERS or vdm_barrier == NONE),
+             * ta_status (Q10) / fragment_status+aux_fb (Q11) / per-slot
+             * scene+metrics+descriptors+stamps are isolated, and Q10/Q11
+             * implicit predecessors keep TA(N) after TA(N-1) and Frag(N) after
+             * Frag(N-1). Only serialize TA(N) behind the newest in-flight Frag
+             * using the same target_cache slot (tilemap/TPC/deflake); disjoint
+             * target slots overlap TA(N) with Frag(N-1). */
+            frag_dep_gen = 0u;
+            for (uint32_t i = 0u; i < j->inflight_count; i++)
+            {
+                const struct agxw_g17_job_inflight_entry *ie =
+                    &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+                if (ie->phase == AGXW_G17_JOB_PHASE_DRAW &&
+                    ie->target_slot == j->active_target_slot &&
+                    ie->generation > frag_dep_gen)
+                    frag_dep_gen = ie->generation;
+            }
+            if (frag_dep_gen == 0u)
+                j->early_tiling_no_barrier++;
+            else
+            {
+                j->early_tiling_slot_barrier++;
+                if (j->active_target_slot < 64u)
+                    j->target_cache_collision_mask |= (UINT64_C(1) << j->active_target_slot);
+            }
+        }
+        if (frag_dep_gen != 0u)
+        {
+            barrier_dep.queue_id = queue_ids[1];
+            barrier_dep.stamp = frag_dep_gen;
+            barrier_dep.kind = 1u;
+            o.barriers = &barrier_dep;
+            o.barrier_count = 1u;
+        }
+        else
+        {
+            o.barriers = NULL;
+            o.barrier_count = 0u;
+        }
     }
     else
     {
@@ -1816,7 +2024,7 @@ static int build_queues(struct agxw_g17_job *j)
             (status = map_kernel(j, low, &j->entries[s], &prot_lower_rw)) != 0 ||
             (status = same_backing(j, kernel, high, kernel, low, ENTRY_BYTES)) != 0)
             return status;
-        if ((status = prepare_entry(j, s, 1, 0, &prepared)) != 0)
+        if ((status = prepare_entry(j, s, 1, 0, 0, &prepared)) != 0)
             return status;
         if (prepared.offset > ENTRY_BYTES - AGXW_G17_SKSM_ENTRY_BYTES ||
             !all_zero(j->entries[s].cpu + prepared.offset, AGXW_G17_SKSM_ENTRY_BYTES))
@@ -2640,12 +2848,10 @@ static void apply_gpc_perf(struct agxw_g17_job *j, struct agxw_g17_job_generatio
 {
     const struct agxw_g17_boot_ops *o = &j->boot->ops;
     uint8_t *d = slot_desc_cpu(j, pipeline_slot(j, generation));
-    if (o->read32 == NULL || d == NULL)
+    if ((j->ops.flags & AGXW_G17_JOB_GPC_PERF) == 0u || o->read32 == NULL || d == NULL)
         return;
     g->gpc_control = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe0141cu);
     g->gpc_map = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe01480u);
-    if ((j->ops.flags & AGXW_G17_JOB_GPC_PERF) == 0u)
-        return;
     put32(d, FRAGMENT + 0x2104u, g->gpc_control & 1u);
     put32(d, FRAGMENT + 0x210cu, g->gpc_map & 0xfu);
 }
@@ -2706,7 +2912,8 @@ static void rebuild_frame(struct agxw_g17_job *j, uint32_t generation)
 }
 
 /* Item 54: graphics_queues.rs publish_next_draw, generalized to pipeline slot k. */
-static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation, int pipelined)
+static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation, int pipelined,
+                             int early_tiling)
 {
     const uint32_t slot = pipeline_slot(j, generation);
     uint8_t *q = j->queues.cpu;
@@ -2717,7 +2924,7 @@ static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation, int pi
         uint64_t addresses[3];
         const size_t kick_off = slot_kick_off(s, slot);
         int status;
-        if ((status = prepare_entry(j, s, generation, pipelined, &prepared)) != 0)
+        if ((status = prepare_entry(j, s, generation, pipelined, early_tiling, &prepared)) != 0)
             return status;
         if (prepared.offset > ENTRY_BYTES - AGXW_G17_SKSM_ENTRY_BYTES ||
             (generation < 256u &&
@@ -2817,10 +3024,23 @@ static int prepare_target(struct agxw_g17_job *j)
     struct agxw_g17_job_object *shared_status[3] = {&j->ta_status, &j->fragment_status,
                                                     &j->auxiliary};
     uint64_t sizes[6], alloc_sizes[3], cursor = j->compact_next;
-    int hit;
+    uint64_t match_mask = 0u;
+    uint32_t match_count;
+    int hit = -1;
+    int need_companion = 0;
     int status;
 
-    if (p->width == j->parameters.width && p->height == j->parameters.height &&
+    match_count = target_cache_count_matches(j, p->width, p->height, p->layers, p->utile_config,
+                                             &hit, &match_mask);
+    /* If a hot single-slot geometry hit a pipelined Early Tiling slot collision,
+     * lazily allocate (or LRU-repurpose a non-paired slot for) one ping-pong
+     * companion slot (capped at AGXW_G17_JOB_TARGET_COMPANION_MAX_PAIRS pairs
+     * out of 48) so back-to-back same-size passes overlap TA(N) with Frag(N-1)
+     * without a barrier even after transient resize geometries fill the cache. */
+    if (target_cache_needs_companion(j, match_count, match_mask))
+        need_companion = 1;
+
+    if (!need_companion && p->width == j->parameters.width && p->height == j->parameters.height &&
         p->layers == j->parameters.layers && p->utile_config == j->parameters.utile_config)
     {
         if (j->active_target_slot < j->target_cache_count)
@@ -2836,8 +3056,7 @@ static int prepare_target(struct agxw_g17_job *j)
         return AGXW_G17_JOB_ERR_STATE;
     if (!owner_retired(j))
         return AGXW_G17_JOB_ERR_BUSY;
-    hit = target_cache_find(j, p->width, p->height, p->layers, p->utile_config);
-    if (hit >= 0)
+    if (hit >= 0 && !need_companion)
     {
         j->active_target_slot = (uint32_t)hit;
         j->target_cache[hit].last_use = ++j->target_cache_use_seq;
@@ -2850,13 +3069,22 @@ static int prepare_target(struct agxw_g17_job *j)
         record_placements(j);
         return 0;
     }
+    if (need_companion)
+        j->target_cache_collision_mask &= ~match_mask;
     /* Cache miss: all refusal-only arithmetic precedes any allocation or write.
      * Quantize target (256 KiB steps) and TPC (64 KiB steps) capacities so
      * incremental window resize reuses cached slots without contiguous WC
      * reallocation, retired_targets exhaustion, or global ObjectsVerified resets. */
     if (target_object_bytes(p->width, p->height, p->layers, p->utile_width, p->utile_height,
                             sizes, &layout) != 0)
+    {
+        if (need_companion && hit >= 0)
+        {
+            j->target_cache_no_companion_mask |= match_mask;
+            goto fallback_hit;
+        }
         return AGXW_G17_JOB_ERR_TRANSLATE;
+    }
     alloc_sizes[0] = target_alloc_bucket(sizes[0], UINT64_C(0x40000));
     alloc_sizes[1] = target_alloc_bucket(sizes[1], UINT64_C(0x10000));
     alloc_sizes[2] = sizes[2];
@@ -2875,7 +3103,14 @@ static int prepare_target(struct agxw_g17_job *j)
             if (alloc_sizes[i] == 0u || (alloc_sizes[i] & (PAGE - 1u)) != 0u ||
                 va < cursor || va > COMPACT_END || reserve > COMPACT_END - va ||
                 overlaps_runs(j, va, reserve))
+            {
+                if (need_companion && hit >= 0)
+                {
+                    j->target_cache_no_companion_mask |= match_mask;
+                    goto fallback_hit;
+                }
                 return AGXW_G17_JOB_ERR_TRANSLATE;
+            }
             cursor = va + reserve;
         }
         if ((status = validate_user_objects(j)) != 0)
@@ -2892,7 +3127,8 @@ static int prepare_target(struct agxw_g17_job *j)
                                                                     : shared_status[i]->bytes));
         j->target_cache_count = new_slot + 1u;
         j->active_target_slot = new_slot;
-        j->target_cache_misses++;
+        if (!need_companion)
+            j->target_cache_misses++;
         j->parameters = j->next_parameters;
         j->layermeta_offset = layout.layermeta_offset;
         j->heapmeta_offset = layout.heapmeta_offset;
@@ -2911,36 +3147,45 @@ static int prepare_target(struct agxw_g17_job *j)
         record_placements(j);
         return 0;
     }
-    /* Cache full: evict LRU slot that already fits without growth if one exists,
-     * else evict global LRU slot and grow its target/TPC into retired_targets. */
+    /* Cache full: evict LRU slot (skipping hit when pairing a companion),
+     * preferring an unpaired slot that already fits without growth so transient
+     * animated resize geometries do not break hot ping-pong pairs. */
     {
         uint32_t victim = UINT32_MAX;
         uint64_t best_use = UINT64_MAX;
         struct agxw_g17_job_object *slot_objs[3];
         uint32_t growth = 0u;
 
-        for (uint32_t s = 0; s < AGXW_G17_JOB_TARGET_CACHE_SLOTS; s++)
+        for (unsigned pass = 0u; pass < 4u && victim == UINT32_MAX; pass++)
         {
-            const struct agxw_g17_job_object *tgt = target_slot_obj_c(j, s, 0u);
-            const struct agxw_g17_job_object *tpc = target_slot_obj_c(j, s, 1u);
-            if (tgt->bytes >= sizes[0] && tpc->bytes >= sizes[1] &&
-                j->target_cache[s].last_use < best_use)
-            {
-                best_use = j->target_cache[s].last_use;
-                victim = s;
-            }
-        }
-        if (victim == UINT32_MAX)
-        {
+            const int require_fit = (pass == 0u || pass == 1u);
+            const int require_unpaired = (pass == 0u || pass == 2u);
             best_use = UINT64_MAX;
             for (uint32_t s = 0; s < AGXW_G17_JOB_TARGET_CACHE_SLOTS; s++)
             {
+                const struct agxw_g17_job_object *tgt = target_slot_obj_c(j, s, 0u);
+                const struct agxw_g17_job_object *tpc = target_slot_obj_c(j, s, 1u);
+                if (need_companion && s < 64u && (match_mask & (UINT64_C(1) << s)) != 0u)
+                    continue;
+                if (require_fit && (tgt->bytes < sizes[0] || tpc->bytes < sizes[1]))
+                    continue;
+                if (require_unpaired && target_cache_slot_is_paired(j, s))
+                    continue;
                 if (j->target_cache[s].last_use < best_use)
                 {
                     best_use = j->target_cache[s].last_use;
                     victim = s;
                 }
             }
+        }
+        if (victim == UINT32_MAX)
+        {
+            if (need_companion && hit >= 0)
+            {
+                j->target_cache_no_companion_mask |= match_mask;
+                goto fallback_hit;
+            }
+            return AGXW_G17_JOB_ERR_TRANSLATE;
         }
         slot_objs[0] = target_slot_obj(j, victim, 0u);
         slot_objs[1] = target_slot_obj(j, victim, 1u);
@@ -2952,13 +3197,27 @@ static int prepare_target(struct agxw_g17_job *j)
                 const uint64_t reserve = alloc_sizes[i] + 2u * PAGE;
                 if (va < cursor || va > COMPACT_END || reserve > COMPACT_END - va ||
                     overlaps_runs(j, va, reserve))
+                {
+                    if (need_companion && hit >= 0)
+                    {
+                        j->target_cache_no_companion_mask |= match_mask;
+                        goto fallback_hit;
+                    }
                     return AGXW_G17_JOB_ERR_TRANSLATE;
+                }
                 cursor = va + reserve;
                 growth++;
             }
         if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS ||
             growth > AGXW_G17_JOB_RETIRED_TARGETS - j->retired_target_count)
+        {
+            if (need_companion && hit >= 0)
+            {
+                j->target_cache_no_companion_mask |= match_mask;
+                goto fallback_hit;
+            }
             return AGXW_G17_JOB_ERR_TRANSLATE;
+        }
         if (growth != 0u)
         {
             if ((status = validate_user_objects(j)) != 0)
@@ -2982,7 +3241,13 @@ static int prepare_target(struct agxw_g17_job *j)
                    (size_t)(sizes[i + 3u] < shared_status[i]->bytes ? sizes[i + 3u]
                                                                     : shared_status[i]->bytes));
         j->active_target_slot = victim;
-        j->target_cache_misses++;
+        if (victim < 64u)
+        {
+            j->target_cache_collision_mask &= ~(UINT64_C(1) << victim);
+            j->target_cache_no_companion_mask &= ~(UINT64_C(1) << victim);
+        }
+        if (!need_companion)
+            j->target_cache_misses++;
         j->parameters = j->next_parameters;
         j->layermeta_offset = layout.layermeta_offset;
         j->heapmeta_offset = layout.heapmeta_offset;
@@ -3001,6 +3266,28 @@ static int prepare_target(struct agxw_g17_job *j)
         record_placements(j);
         return 0;
     }
+fallback_hit:
+    if (need_companion && hit >= 0)
+    {
+        if (p->width == j->parameters.width && p->height == j->parameters.height &&
+            p->layers == j->parameters.layers && p->utile_config == j->parameters.utile_config)
+        {
+            if (j->active_target_slot < j->target_cache_count)
+                j->target_cache[j->active_target_slot].last_use = ++j->target_cache_use_seq;
+            return 0;
+        }
+        j->active_target_slot = (uint32_t)hit;
+        j->target_cache[hit].last_use = ++j->target_cache_use_seq;
+        j->target_cache_hits++;
+        j->parameters = j->next_parameters;
+        j->layermeta_offset = j->target_cache[hit].layermeta_offset;
+        j->heapmeta_offset = j->target_cache[hit].heapmeta_offset;
+        if ((status = apply_owned_state(j)) != 0)
+            goto failed;
+        record_placements(j);
+        return 0;
+    }
+    return AGXW_G17_JOB_ERR_TRANSLATE;
 failed:
     fault(j);
     return status;
@@ -3049,7 +3336,30 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
     }
     utile_config = ((uint64_t)(parsed.utile_width / 16u) << 12) |
                    ((uint64_t)(parsed.utile_height / 16u) << 14) | samples_log2;
-    return target_cache_find(j, parsed.width, parsed.height, parsed.layers, utile_config) >= 0;
+    {
+        uint64_t match_mask = 0u;
+        uint32_t match_count = target_cache_count_matches(
+            j, parsed.width, parsed.height, parsed.layers, utile_config, NULL, &match_mask);
+        int need_companion = target_cache_needs_companion(j, match_count, match_mask);
+        if (match_count > 0u && !need_companion)
+            return 1;
+        /* Once the 48-slot target cache is full, allow zero-growth pipelined
+         * LRU reuse of an idle (not-in-flight) slot that already fits this
+         * geometry, avoiding full depth-16 pipeline drains across animated
+         * Win+Tab/XAML thumbnail resizes or hot ping-pong companion pairing.
+         * Cold-cache fills (< 48 slots) and oversized geometries drain safely. */
+        if (j->target_cache_count == AGXW_G17_JOB_TARGET_CACHE_SLOTS)
+        {
+            uint64_t sizes[6];
+            struct agxw_g17_target_layout layout;
+            if (target_object_bytes(parsed.width, parsed.height, parsed.layers, parsed.utile_width,
+                                    parsed.utile_height, sizes, &layout) == 0 &&
+                target_cache_find_pipelined_victim(j, sizes[0], sizes[1],
+                                                   need_companion ? match_mask : 0u) >= 0)
+                return 1;
+        }
+        return 0;
+    }
 }
 
 int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *j, const void *payload,
@@ -3186,6 +3496,13 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     int pipelined;
     int reused_prepared;
     int pipe_target_slot = -1;
+    int pipe_repurpose = 0;
+    int pipe_need_companion = 0;
+    uint64_t pipe_match_mask = 0u;
+    uint64_t pipe_sizes[6] = {0};
+    struct agxw_g17_target_layout pipe_layout = {0};
+    uint8_t barriers_valid = 0u;
+    uint16_t vdm_barrier = 0u;
 
     if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
         return agxw_g15_job_submit(j, command, command_bytes, tag, expect);
@@ -3193,6 +3510,9 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
         return agxw_g14_v27_2_job_submit(j, command, command_bytes, tag, expect);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    barriers_valid = j->barriers_valid;
+    vdm_barrier = j->vdm_barrier;
+    j->barriers_valid = 0u;
     if (render_plan != NULL && render_plan->valid &&
         (render_plan->ta_minimum_bytes > USC_CAPACITY ||
          render_plan->fragment_minimum_bytes > USC_CAPACITY))
@@ -3267,12 +3587,32 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
                 if (status != 0)
                     return status;
             }
-            pipe_target_slot = target_cache_find(j, j->next_parameters.width,
-                                                 j->next_parameters.height,
-                                                 j->next_parameters.layers,
-                                                 j->next_parameters.utile_config);
-            if (pipe_target_slot < 0)
-                return AGXW_G17_JOB_ERR_STATE;
+            uint32_t match_count = target_cache_count_matches(
+                j, j->next_parameters.width, j->next_parameters.height, j->next_parameters.layers,
+                j->next_parameters.utile_config, NULL, &pipe_match_mask);
+            pipe_need_companion = target_cache_needs_companion(j, match_count, pipe_match_mask);
+            if (match_count > 0u && !pipe_need_companion)
+            {
+                pipe_target_slot = target_cache_find(j, j->next_parameters.width,
+                                                     j->next_parameters.height,
+                                                     j->next_parameters.layers,
+                                                     j->next_parameters.utile_config);
+                if (pipe_target_slot < 0)
+                    return AGXW_G17_JOB_ERR_STATE;
+            }
+            else
+            {
+                if (target_object_bytes(j->next_parameters.width, j->next_parameters.height,
+                                        j->next_parameters.layers, j->next_parameters.utile_width,
+                                        j->next_parameters.utile_height, pipe_sizes,
+                                        &pipe_layout) != 0)
+                    return AGXW_G17_JOB_ERR_STATE;
+                pipe_target_slot = target_cache_find_pipelined_victim(
+                    j, pipe_sizes[0], pipe_sizes[1], pipe_need_companion ? pipe_match_mask : 0u);
+                if (pipe_target_slot < 0)
+                    return AGXW_G17_JOB_ERR_STATE;
+                pipe_repurpose = 1;
+            }
         }
     }
     else
@@ -3320,18 +3660,59 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     {
         if (pipelined && pipe_target_slot >= 0)
         {
-            if ((uint32_t)pipe_target_slot != j->active_target_slot)
+            if (pipe_repurpose)
             {
-                j->active_target_slot = (uint32_t)pipe_target_slot;
-                j->layermeta_offset = j->target_cache[pipe_target_slot].layermeta_offset;
-                j->heapmeta_offset = j->target_cache[pipe_target_slot].heapmeta_offset;
-                j->target_cache_hits++;
+                const uint32_t victim = (uint32_t)pipe_target_slot;
+                struct agxw_g17_job_object *tgt = target_slot_obj(j, victim, 0u);
+                struct agxw_g17_job_object *tpc = target_slot_obj(j, victim, 1u);
+                /* Zero ONLY victim's idle target & TPC (never shared_status
+                 * while earlier pipelined draws are in flight); encode_deflake_slot()
+                 * rewrites victim's entire idle deflake page, and barrier(j)
+                 * before publish_next_draw() publishes all WC writes to the GPU. */
+                memset(tgt->memory.cpu, 0,
+                       (size_t)(pipe_sizes[0] < tgt->bytes ? pipe_sizes[0] : tgt->bytes));
+                memset(tpc->memory.cpu, 0,
+                       (size_t)(pipe_sizes[1] < tpc->bytes ? pipe_sizes[1] : tpc->bytes));
+                j->active_target_slot = victim;
+                if (pipe_need_companion)
+                    j->target_cache_collision_mask &= ~pipe_match_mask;
+                if (victim < 64u)
+                {
+                    j->target_cache_collision_mask &= ~(UINT64_C(1) << victim);
+                    j->target_cache_no_companion_mask &= ~(UINT64_C(1) << victim);
+                }
+                if (!pipe_need_companion)
+                    j->target_cache_misses++;
+                j->layermeta_offset = pipe_layout.layermeta_offset;
+                j->heapmeta_offset = pipe_layout.heapmeta_offset;
+                j->target_cache[victim].valid = 1u;
+                j->target_cache[victim].width = j->next_parameters.width;
+                j->target_cache[victim].height = j->next_parameters.height;
+                j->target_cache[victim].layers = j->next_parameters.layers;
+                j->target_cache[victim].utile_config = j->next_parameters.utile_config;
+                j->target_cache[victim].layermeta_offset = pipe_layout.layermeta_offset;
+                j->target_cache[victim].heapmeta_offset = pipe_layout.heapmeta_offset;
+                j->target_cache[victim].last_use = ++j->target_cache_use_seq;
+                if ((status = encode_deflake_slot(j, victim, j->next_parameters.width,
+                                                  j->next_parameters.height)) != 0)
+                    goto failed;
             }
-            j->target_cache[pipe_target_slot].last_use = ++j->target_cache_use_seq;
+            else
+            {
+                if ((uint32_t)pipe_target_slot != j->active_target_slot)
+                {
+                    j->active_target_slot = (uint32_t)pipe_target_slot;
+                    j->layermeta_offset = j->target_cache[pipe_target_slot].layermeta_offset;
+                    j->heapmeta_offset = j->target_cache[pipe_target_slot].heapmeta_offset;
+                    j->target_cache_hits++;
+                }
+                j->target_cache[pipe_target_slot].last_use = ++j->target_cache_use_seq;
+            }
         }
         j->parameters = j->next_parameters;
         j->controls = j->next_controls;
         j->sample_size = j->next_sample_size;
+        j->render_flags = j->next_render_flags;
         j->usc_required[0] = j->next_usc_required[0];
         j->usc_required[1] = j->next_usc_required[1];
         if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
@@ -3347,13 +3728,17 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
             goto failed;
         j->template_slot = slot;
     }
-    else if (j->template_slot != slot)
+    else
     {
-        if ((status = apply_owned_state_slot(j, slot)) != 0)
-            goto failed;
-        if ((status = encode_descriptors_slot(j, slot, j->descriptor_template)) != 0)
-            goto failed;
-        j->template_slot = slot;
+        j->render_flags = 0u;
+        if (j->template_slot != slot)
+        {
+            if ((status = apply_owned_state_slot(j, slot)) != 0)
+                goto failed;
+            if ((status = encode_descriptors_slot(j, slot, j->descriptor_template)) != 0)
+                goto failed;
+            j->template_slot = slot;
+        }
     }
     g->tib_blocks = (uint32_t)j->parameters.tib_blocks;
     rebuild_frame(j, generation);
@@ -3377,8 +3762,14 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
         }
     }
     barrier(j);
-    if ((status = publish_next_draw(j, generation, pipelined)) != 0)
-        goto failed;
+    {
+        const int early_tiling =
+            command != NULL &&
+            ((j->render_flags & AGXW_G17_RENDER_FRAGMENT_BARRIERS) != 0u ||
+             (barriers_valid != 0u && vdm_barrier == AGXW_G17_UAPI_BARRIER_NONE));
+        if ((status = publish_next_draw(j, generation, pipelined, early_tiling)) != 0)
+            goto failed;
+    }
     /* Item 55: fresh flags when submitting to an idle job; preserve signalled
      * flags while earlier pipelined generations are still in flight. */
     if (!pipelined)
@@ -3389,8 +3780,14 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     {
         const uint64_t t = now(j);
         g->draw_counter = t;
-        if ((status = doorbell(j)) != 0)
+        if (j->defer_doorbell && !split_delay(j))
+        {
+            j->doorbell_pending = 1u;
+        }
+        else if ((status = doorbell(j)) != 0)
+        {
             goto failed;
+        }
         j->submitted_generation = generation;
         inflight_push(j, generation,
                       split_delay(j) ? AGXW_G17_JOB_PHASE_TA : AGXW_G17_JOB_PHASE_DRAW, tag, t,
@@ -3400,6 +3797,8 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
     return 0;
 
 failed:
+    j->defer_doorbell = 0u;
+    j->doorbell_pending = 0u;
     fault(j);
     end_generation(j, g, status);
     for (uint32_t i = 0; i < j->inflight_count; i++)
@@ -3412,6 +3811,43 @@ failed:
     }
     inflight_clear(j);
     return status;
+}
+
+int agxw_g17_job_flush_doorbell(struct agxw_g17_job *j)
+{
+    int status;
+    if (j == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    j->defer_doorbell = 0u;
+    if (!j->doorbell_pending)
+        return 0;
+    j->doorbell_pending = 0u;
+    if (j->faulted || j->boot == NULL || !j->boot->running || j->boot->faulted)
+        return AGXW_G17_JOB_ERR_STATE;
+    if ((status = doorbell(j)) != 0)
+    {
+        fault(j);
+        for (uint32_t i = 0; i < j->inflight_count; i++)
+        {
+            const struct agxw_g17_job_inflight_entry *e =
+                &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+            if (e->generation != 0u &&
+                (e->phase == AGXW_G17_JOB_PHASE_TA || e->phase == AGXW_G17_JOB_PHASE_DRAW))
+                end_generation(j, &j->generations[generation_slot(e->generation)], status);
+        }
+        inflight_clear(j);
+        return status;
+    }
+    return 0;
+}
+
+void agxw_g17_job_set_barriers(struct agxw_g17_job *j, uint16_t vdm_barrier, uint16_t cdm_barrier)
+{
+    if (j == NULL)
+        return;
+    j->vdm_barrier = vdm_barrier;
+    j->cdm_barrier = cdm_barrier;
+    j->barriers_valid = 1u;
 }
 
 int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
@@ -5538,9 +5974,22 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
             return status;
         if (pipelined)
         {
-            if (target_cache_find(j, j->next_parameters.width, j->next_parameters.height,
-                                  j->next_parameters.layers, j->next_parameters.utile_config) < 0)
-                return AGXW_G17_JOB_ERR_STATE;
+            uint64_t match_mask = 0u;
+            uint32_t match_count = target_cache_count_matches(
+                j, j->next_parameters.width, j->next_parameters.height, j->next_parameters.layers,
+                j->next_parameters.utile_config, NULL, &match_mask);
+            int need_companion = target_cache_needs_companion(j, match_count, match_mask);
+            if (!(match_count > 0u && !need_companion))
+            {
+                uint64_t sizes[6];
+                struct agxw_g17_target_layout layout;
+                if (target_object_bytes(j->next_parameters.width, j->next_parameters.height,
+                                        j->next_parameters.layers, j->next_parameters.utile_width,
+                                        j->next_parameters.utile_height, sizes, &layout) != 0 ||
+                    target_cache_find_pipelined_victim(j, sizes[0], sizes[1],
+                                                       need_companion ? match_mask : 0u) < 0)
+                    return AGXW_G17_JOB_ERR_STATE;
+            }
         }
         else
         {

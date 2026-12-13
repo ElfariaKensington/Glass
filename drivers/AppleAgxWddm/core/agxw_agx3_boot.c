@@ -166,16 +166,17 @@ static const uint64_t lower_links_26b123[] = {
 #define TVB_GROW_REPLY_OPCODE 0x08u
 /* Region C per-layout offsets: common26 (26B123) shifts every field from 0x38
  * upward by +4 bytes relative to 25G76 (Linux g17/fw/m5/power.rs EFFORT /
- * EFFORT_OVERRIDE and common26 power_assert_tally at 0xe75). */
+ * EFFORT_OVERRIDE, idle_off_us at 0x7c8, and common26 power_assert_tally at 0xe75). */
 struct region_c_layout
 {
     uint32_t effort;
     uint32_t effort_override;
+    uint32_t idle_off_us;
     uint32_t power_assert_tally;
 };
 static const struct region_c_layout region_c_layouts[2] = {
-    {0xe4u, 0xe8u, 0xe71u}, /* 25G76 */
-    {0xe8u, 0xecu, 0xe75u}, /* common26 (26B123) */
+    {0xe4u, 0xe8u, 0x7c4u, 0xe71u}, /* 25G76 */
+    {0xe8u, 0xecu, 0x7c8u, 0xe75u}, /* common26 (26B123) */
 };
 #define STATUS_A_GFX 0xee40u
 #define REPORT_RECORD 0x48u
@@ -1666,16 +1667,17 @@ static int run(struct agxw_g17_boot *b)
         st32(sh, 0x5dcc, 100u);
     }
     b->perf_policy_applied = COMMON26(b) ? AGXW_G17_PERF_NATIVE : b->config.perf_policy;
-    if (b->config.idle_off_us != 0u && !COMMON26(b))
+    if (b->config.idle_off_us != 0u)
     {
         uint8_t *rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+        const uint32_t idle_off_reg = region_c_layouts[COMMON26(b)].idle_off_us;
         uint32_t clamped = b->config.idle_off_us;
         if (clamped < 1250u)
             clamped = 1250u;
         if (clamped > 1000000u)
             clamped = 1000000u;
-        if (rc != NULL && ld32(rc, 0x7c4u) == 1250u)
-            st32(rc, 0x7c4u, clamped);
+        if (rc != NULL && ld32(rc, idle_off_reg) == 1250u)
+            st32(rc, idle_off_reg, clamped);
     }
     b->current_effort = 0u;
     if ((status = service(b)) != 0)

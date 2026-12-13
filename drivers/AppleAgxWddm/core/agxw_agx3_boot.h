@@ -209,7 +209,7 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
-    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 */
+    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 (25G76) / 0x7c8 (common26) */
     /* CNTFRQ_EL0 as read by the platform, and the KMD's self-check: ops.counter
      * against KeQueryPerformanceCounter (qpc_hz) over AGXW_G17_CLOCK_WINDOWS
      * short windows, deltas only. The admit accepts a whole number of ticks

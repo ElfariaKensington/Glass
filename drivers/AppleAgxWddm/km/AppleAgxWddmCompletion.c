@@ -1877,16 +1877,14 @@ static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
            ReadULongAcquire(&Adapter->PreemptNotificationCount) == 0u;
 }
 
-_Use_decl_annotations_
-BOOLEAN AgxwPinCurrentThreadToPerfCores(PGROUP_AFFINITY PreviousAffinity)
+static KAFFINITY AgxwQueryPerfCoreMask(VOID)
 {
     KAFFINITY perfMask = 0u;
     ULONG length = 0u;
     NTSTATUS status;
 
-    if (PreviousAffinity == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return FALSE;
-    RtlZeroMemory(PreviousAffinity, sizeof(*PreviousAffinity));
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0u;
 
     status = KeQueryLogicalProcessorRelationship(
         NULL, RelationProcessorCore, NULL, &length);
@@ -2001,6 +1999,31 @@ BOOLEAN AgxwPinCurrentThreadToPerfCores(PGROUP_AFFINITY PreviousAffinity)
         }
     }
 #endif
+
+    return perfMask;
+}
+
+ULONG AgxwQueryPerfCoreCount(VOID)
+{
+    KAFFINITY mask = AgxwQueryPerfCoreMask();
+    ULONG count = 0u;
+
+    while (mask != 0u) {
+        mask &= mask - 1u;
+        count++;
+    }
+    return count;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwPinCurrentThreadToPerfCores(PGROUP_AFFINITY PreviousAffinity)
+{
+    KAFFINITY perfMask;
+
+    if (PreviousAffinity == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    RtlZeroMemory(PreviousAffinity, sizeof(*PreviousAffinity));
+    perfMask = AgxwQueryPerfCoreMask();
 
     if (perfMask != 0u) {
         GROUP_AFFINITY aff;
