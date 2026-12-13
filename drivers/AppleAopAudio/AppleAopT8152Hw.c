@@ -1585,12 +1585,15 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
     ULONG wptrOff;
     ULONG dataOff;
     ULONG rptr;
+    ULONG oldWptr;
     ULONG totalPayload;
     ULONGLONG callDeadline;
     NTSTATUS status;
 
     if (!State->AudioServiceFound || State->AfkSharedVa == NULL || !State->AfkEp.have_tx)
         return STATUS_DEVICE_NOT_READY;
+
+    (VOID)T8152PumpMailboxesOnce(State);
 
     if (ntasi_aop_call_alloc(&State->Calls, NTASI_AOP_EPIC_SUBTYPE_WRAPPED_CALL, &tag) !=
         NTASI_AOP_OK)
@@ -1601,10 +1604,15 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
     wptrOff = ntasi_aop_afk_ring_wptr_offset(tx);
     dataOff = ntasi_aop_afk_ring_data_offset(tx);
     rptr = *(volatile ULONG *)(State->AfkSharedVa + rptrOff);
-    State->AfkTxWptr = *(volatile ULONG *)(State->AfkSharedVa + wptrOff);
+    oldWptr = *(volatile ULONG *)(State->AfkSharedVa + wptrOff);
+    State->AfkTxWptr = oldWptr;
 
-    if (ntasi_aop_afk_tx_plan(tx, rptr, State->AfkTxWptr, totalPayload, &plan) !=
+    if (ntasi_aop_afk_tx_plan(tx, rptr, oldWptr, totalPayload, &plan) !=
         NTASI_AOP_OK) {
+        (VOID)ntasi_aop_call_release(&State->Calls, tag);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (plan.rewound && oldWptr + NTASI_AOP_QE_SIZE > tx->buf_size) {
         (VOID)ntasi_aop_call_release(&State->Calls, tag);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1636,6 +1644,11 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
 
     State->LastReplyValid = FALSE;
 
+    if (plan.rewound) {
+        /* Mirror the QE header at oldWptr so AOP firmware sees the oversize
+         * entry at its current rptr and rewinds to offset 0 before reading. */
+        RtlCopyMemory(State->AfkSharedVa + dataOff + oldWptr, qeHdr, sizeof(qeHdr));
+    }
     RtlCopyMemory(State->AfkSharedVa + dataOff + plan.entry_offset, qeHdr, sizeof(qeHdr));
     RtlCopyMemory(State->AfkSharedVa + dataOff + plan.payload_offset, epicHdr, sizeof(epicHdr));
     if (PayloadLen > 0u) {
@@ -4735,7 +4748,8 @@ NTSTATUS AppleAopT8152SensorEpicCall(PNTASI_AOP_T8152_STATE State,
     rptr = *(volatile ULONG *)(slot->SharedVa + rptrOff);
     wptr = *(volatile ULONG *)(slot->SharedVa + wptrOff);
 
-    if (ntasi_aop_afk_tx_plan(tx, rptr, wptr, totalPayload, &plan) != NTASI_AOP_OK) {
+    if (ntasi_aop_afk_tx_plan(tx, rptr, wptr, totalPayload, &plan) != NTASI_AOP_OK ||
+        (plan.rewound && wptr + NTASI_AOP_QE_SIZE > tx->buf_size)) {
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
