@@ -2758,8 +2758,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     UNICODE_STRING devName, symLink, sddl;
     RtlInitUnicodeString(&devName, APPLE_AVD_DEVICE_NAME);
     RtlInitUnicodeString(&symLink, APPLE_AVD_SYMLINK_NAME);
-    /* Allow Authenticated Users RW access so standard media apps can hardware-decode. */
-    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
     static const GUID devClassGuid = {
         0x4c9e7a21, 0x3b18, 0x4e64, { 0xa5, 0x19, 0x62, 0x84, 0x1f, 0xd0, 0x2c, 0x73 }
     };
