@@ -29,6 +29,7 @@
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #include "AppleDcpIomfbV26Core.h"
+#include "agxw_vsync_schedule.h"
 #endif
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
@@ -869,6 +870,7 @@ VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
+    (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
     thread_state = FreeState
                        ? (PAGXW_DISPLAY_THREAD_STATE)InterlockedExchangePointer(
                              (PVOID volatile *)&Adapter->DisplayFlipThread, NULL)
@@ -939,6 +941,7 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
                          AgxwDisplayFlipWorker, Adapter);
+    KeInitializeEvent(&Adapter->DisplayApertureRemovalEvent, NotificationEvent, FALSE);
     /* Producer S1 (I1.5, E2): the park's one-shot timer and DPC live in the
      * adapter from AddDevice on: nothing is allocated at the flip start, the
      * clock rate is not raised, and nothing is freed under a queued DPC.
@@ -1901,7 +1904,7 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
 
     if (PresentId == 0u ||
         InterlockedCompareExchange(
-            &Adapter->DisplayVsyncMpo2Enabled, 0, 0) == 0) {
+            &Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
         return FALSE;
     }
     RtlZeroMemory(&notify, sizeof(notify));
@@ -2155,7 +2158,7 @@ static LONG AgxwDisplayFlipDropReport(_Inout_ PAGXW_ADAPTER Adapter)
     if (!AgxwDisplayFlipDropPublishable(Adapter, position))
         return AGXW_FLIP_DROP_REPORT_NONE;
     if (present_id != 0u) {
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncMpo2Enabled, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
             AgxwDisplayFlipDropApply(Adapter, flags, position, cookie);
             AgxwDisplayFlipDropPop(Adapter, head, FALSE);
             return AGXW_FLIP_DROP_REPORT_NONE;
@@ -2447,7 +2450,7 @@ RetryNotify:
         RtlZeroMemory(&notify, sizeof(notify));
         notify.Adapter = adapter;
         if (InterlockedCompareExchange(
-                &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0 &&
+                &adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
             InterlockedCompareExchange(
                 &adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
             ULONG64 present_id =
@@ -2636,6 +2639,130 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
+/* FAILURE-MODES-vsync-schedule.md: the CRTC_VSYNC timer is a ONE-SHOT armed
+ * for an absolute due point on the performance counter (AgxwQpcAnyIrql).
+ * A periodic high-resolution ExTimer re-queued from its late expiry measured
+ * 8.4-8.9 ms per 8.333 ms period on J316c (114-117 Hz).  Arming only while
+ * enabled and re-checking after ExSetTimer keeps disable/stop authoritative
+ * (V1); the delay is clamped so a past due point cannot storm (V3). */
+#define AGXW_VSYNC_MIN_DELAY_100NS 1000ll
+
+/* Kept outside AGXW_ADAPTER, whose layout is frozen for the crash-snapshot
+ * decoders; one display adapter per system.  Performance-counter due point
+ * of the armed tick. */
+static volatile LONG64 g_AgxwVsyncNextDueQpc;
+static volatile LONG64 g_AgxwVsyncQpcFrequency;
+/* V7: serializes "read due point, decide, store, ExSetTimer" across the timer
+ * callback, the swap-completion re-phase and ControlInterrupt(enable), so the
+ * last due point stored is the one armed and an older callback cannot
+ * overwrite a newer re-phase.  Only ExSetTimer/ExCancelTimer run under it
+ * (V8).  Initialized once in DriverEntry, before any adapter exists. */
+static KSPIN_LOCK g_AgxwVsyncScheduleLock;
+
+VOID AgxwDisplayVsyncScheduleInit(VOID)
+{
+    KeInitializeSpinLock(&g_AgxwVsyncScheduleLock);
+}
+
+/* B2: 0 when the frequency is unknown; callers then do not arm. */
+static LONG64 AgxwVsyncQpcFrequency(VOID)
+{
+    LONG64 freq = InterlockedCompareExchange64(&g_AgxwVsyncQpcFrequency, 0, 0);
+
+    if (freq <= 0) {
+        LARGE_INTEGER f;
+
+        (VOID)KeQueryPerformanceCounter(&f);
+        freq = f.QuadPart;
+        if (freq > 0) {
+            (VOID)InterlockedExchange64(&g_AgxwVsyncQpcFrequency, freq);
+        }
+    }
+    return freq;
+}
+
+static LONGLONG AgxwVsyncPeriodQpc(LONG Period100ns, LONG64 Freq)
+{
+    return ((LONGLONG)Period100ns * Freq) / 10000000ll;
+}
+
+/* Caller holds g_AgxwVsyncScheduleLock. */
+static VOID AgxwDisplayVsyncArmAtLocked(_Inout_ PAGXW_ADAPTER Adapter,
+                                        LONGLONG DueQpc, LONGLONG NowQpc,
+                                        LONG64 Freq)
+{
+    EXT_SET_PARAMETERS timerParams;
+    LONGLONG delayQpc = DueQpc - NowQpc;
+    LONGLONG delay;
+
+    if (Adapter->DisplayVsyncTimer == NULL || Freq <= 0 ||
+        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        return;
+    }
+    /* B2: callers keep the due point within a few periods; clamp to one
+     * second anyway so the multiply cannot overflow. */
+    if (delayQpc > Freq) {
+        delayQpc = Freq;
+        DueQpc = NowQpc + Freq;
+    }
+    delay = delayQpc > 0 ? (delayQpc * 10000000ll) / Freq : 0;
+    /* V3/V9: never fire sooner than 0.1 ms, but keep the requested due point
+     * stored so the absolute schedule does not shift. */
+    if (delay < AGXW_VSYNC_MIN_DELAY_100NS) {
+        delay = AGXW_VSYNC_MIN_DELAY_100NS;
+    }
+    (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, DueQpc);
+    ExInitializeSetTimerParameters(&timerParams);
+    timerParams.NoWakeTolerance = 0;
+    (VOID)ExSetTimer(Adapter->DisplayVsyncTimer, -delay, 0, &timerParams);
+    if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+    }
+}
+
+/* Re-phase or enable: arm one period (plus Extra100ns) from now.  The newest
+ * arm always wins (V7). */
+static VOID AgxwDisplayVsyncArmFromNow(_Inout_ PAGXW_ADAPTER Adapter,
+                                       LONG Period100ns)
+{
+    const LONG64 freq = AgxwVsyncQpcFrequency();
+    KIRQL oldIrql;
+    LONGLONG nowQpc;
+
+    KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
+    nowQpc = AgxwQpcAnyIrql();
+    AgxwDisplayVsyncArmAtLocked(Adapter,
+                                nowQpc + AgxwVsyncPeriodQpc(Period100ns, freq),
+                                nowQpc, freq);
+    KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
+}
+
+/* Timer callback: advance the schedule from a due point that has passed, or
+ * re-arm a due point that is still owed (a newer re-phase, or an early
+ * expiry) unchanged (agxw_vsync_callback_next_due, V7/V9). */
+static VOID AgxwDisplayVsyncArmNextTick(_Inout_ PAGXW_ADAPTER Adapter,
+                                        LONG Period100ns)
+{
+    const LONG64 freq = AgxwVsyncQpcFrequency();
+    const LONGLONG periodQpc =
+        Period100ns > 0 ? AgxwVsyncPeriodQpc(Period100ns, freq) : 0;
+    KIRQL oldIrql;
+    LONGLONG nowQpc;
+    int64_t nextQpc = 0;
+
+    if (periodQpc <= 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
+    nowQpc = AgxwQpcAnyIrql();
+    if (agxw_vsync_callback_next_due(
+            InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0),
+            nowQpc, periodQpc, &nextQpc)) {
+        AgxwDisplayVsyncArmAtLocked(Adapter, nextQpc, nowQpc, freq);
+    }
+    KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
+}
+
 /* Phase-lock the fallback periodic VSync timer to DCP's real hardware VBlank
  * (D590 swap completion) and immediately wake the VSync worker to publish the
  * newly-latched retirement cookie.  Eliminates the ~9.3 ms double-VBlank stall
@@ -2662,21 +2789,11 @@ static VOID AgxwDisplayTriggerHardwareVsync(
     if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
         InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
         /* Give DCP's real hardware D590 a 0.75 ms grace margin past one nominal
-         * frame period (J813sServiceThread polls at 0.25 ms near VBlank) before
-         * the fallback software timer fires, eliminating spurious double-VSync
-         * storms without introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync
-         * sawtooth on idle or non-flipping frames. */
-        const LONGLONG initialDue100ns = (LONGLONG)period100ns + 7500ll;
-        EXT_SET_PARAMETERS timerParams;
-
-        ExInitializeSetTimerParameters(&timerParams);
-        timerParams.NoWakeTolerance = 0;
-        (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                         -initialDue100ns,
-                         (LONGLONG)period100ns, &timerParams);
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
-            (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
-        }
+         * frame period (typical D590 IRQ latency is ~50 us) before the fallback
+         * software timer fires, eliminating spurious double-VSync storms without
+         * introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync sawtooth on idle or
+         * non-flipping frames. */
+        AgxwDisplayVsyncArmFromNow(Adapter, period100ns + 7500);
     }
     if (AlreadyNotified &&
         InterlockedCompareExchange(
@@ -2724,6 +2841,10 @@ static VOID AgxwDisplayVsyncTimerCallback(
         !ExAcquireRundownProtection(&adapter->DisplayVsyncRundown)) {
         return;
     }
+    /* V2: schedule the next tick before any early return below. */
+    AgxwDisplayVsyncArmNextTick(
+        adapter,
+        InterlockedCompareExchange(&adapter->DisplayVsyncPeriod100ns, 0, 0));
     (VOID)InterlockedIncrement64(&adapter->DisplayVsyncCallbackCount);
     if (!AgxwDisplayVsyncCanNotify(adapter)) {
         ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
@@ -2907,13 +3028,7 @@ NTSTATUS AgxwControlDisplayVsync(
         }
         (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1);
         {
-            EXT_SET_PARAMETERS timerParams;
-
-            ExInitializeSetTimerParameters(&timerParams);
-            timerParams.NoWakeTolerance = 0;
-            (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                             -(LONGLONG)period100ns,
-                             (LONGLONG)period100ns, &timerParams);
+            AgxwDisplayVsyncArmFromNow(Adapter, period100ns);
         }
     } else {
         if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
@@ -4422,6 +4537,7 @@ VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
 {
+    (VOID)KeClearEvent(&Adapter->DisplayApertureRemovalEvent);
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 0);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 1);
@@ -4432,6 +4548,19 @@ _Use_decl_annotations_
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter)
 {
     return InterlockedCompareExchange(&Adapter->DisplayApertureRemovalState, 0, 0);
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
+{
+    LARGE_INTEGER due;
+
+    due.QuadPart = Timeout100ns < 0 ? Timeout100ns : -10000ll;
+    if (Adapter != NULL)
+        (VOID)KeWaitForSingleObject(&Adapter->DisplayApertureRemovalEvent, Executive,
+                                    KernelMode, FALSE, &due);
+    else
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
 }
 
 /* The flip worker's pass for a pending removal (it owns the surface cache and
@@ -4496,6 +4625,7 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
             KeMemoryBarrier();
             (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 3);
             (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+            (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
             return;
         }
         AgxwDisplayReleaseSurfacePages(Adapter, surface);
@@ -4507,6 +4637,7 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, lost ? 2 : 1);
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+    (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
@@ -4561,6 +4692,9 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
         while (AgxwDisplayDrainOneCompletion(adapter)) {
             /* Drain exact terminal events before starting another present. */
         }
+        /* If a deferred aperture removal was waiting on the present we just
+         * drained, finish unmapping it now so paging wakes immediately. */
+        AgxwDisplayServiceApertureRemoval(adapter);
         (VOID)InterlockedExchange(
             &adapter->DisplayRetirementReapRequested, 0);
         AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
@@ -6176,14 +6310,19 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         plane->LayerIndex != 0u ||
         (plane->InputFlags.Value & ~UINT32_C(0x0000001d)) != 0u ||
-        plane->InputFlags.FlipImmediate ||
-        !AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes)) {
+        plane->InputFlags.FlipImmediate) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&mpo_state, sizeof(mpo_state));
     mpo_state.Kind = AGXW_DISPLAY_MPO3;
     mpo_state.Enabled = plane->InputFlags.Enabled ? TRUE : FALSE;
     mpo_state.PresentId = plane->PresentId;
+    if (!plane->InputFlags.Enabled) {
+        return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
+    }
+    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes)) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (plane->PlaneAttributes.ColorSpaceType ==
         D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
         mpo_state.ColorSpaceTag = 1u;
@@ -6195,9 +6334,6 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
         mpo_state.ColorSpaceTag = 3u;
     else
         mpo_state.ColorSpaceTag = 0u;
-    if (!plane->InputFlags.Enabled) {
-        return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
-    }
     if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
         plane->ppContextData[0] == NULL)
         return STATUS_INVALID_PARAMETER;

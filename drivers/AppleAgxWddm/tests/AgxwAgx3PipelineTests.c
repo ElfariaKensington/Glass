@@ -887,8 +887,11 @@ static void test_target_geometry_cache(void)
     check(agxw_g17_job_can_pipeline(&e->job, cmds[1], sizeof(cmds[1])) == 1,
           "target cache: can_pipeline admits cached geometry slot 1 while slot 0 runs");
     check(agxw_g17_job_can_pipeline(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS],
+                                    sizeof(cmds[0])) == 1,
+          "target cache: can_pipeline admits zero-growth idle LRU reuse while in flight");
+    check(agxw_g17_job_can_pipeline(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u],
                                     sizeof(cmds[0])) == 0,
-          "target cache: can_pipeline refuses uncached geometry while in flight");
+          "target cache: can_pipeline refuses oversized geometry needing growth while in flight");
     gen++;
     check(agxw_g17_job_prepare_graphics(&e->job, cmds[1], sizeof(cmds[1])) == 0 &&
               agxw_g17_job_submit(&e->job, cmds[1], sizeof(cmds[1]), 0x2000u + gen, NULL) == 0 &&

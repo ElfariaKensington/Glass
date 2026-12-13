@@ -16,7 +16,7 @@
 #define MAX_FREQUENCY_KHZ 1578000u /* J813 M5 P12 top operating point (1578 MHz) */
 #define USC_GENERATION 3u     /* AGX3 */
 #define GPU_HAL_GENERATION 300u /* DRM_ASAHI_GPU_HAL_300 */
-#define MAX_COMMANDS 16u      /* Multi-command submissions (up to 16 hardware commands per DMA packet) */
+#define MAX_COMMANDS 64u      /* Multi-command submissions (<= AGXW_G17R_MAX_COMMANDS) */
 /* file.rs constants. */
 #define MAX_ATTACHMENTS 16u   /* microseq::MAX_ATTACHMENTS */
 #define TIMESTAMP_HZ UINT64_C(1000000000) /* "User timestamps always in nanoseconds" */
@@ -290,10 +290,12 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
      * strong completion flush on CDM streams). */
     out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                     AGXW_G17_FEATURE_RENDER_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
                     AGXW_G17_FEATURE_COMPUTE_RESOURCES |
-                    AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+                    AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+                    AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS;
     return 0;
 }
 

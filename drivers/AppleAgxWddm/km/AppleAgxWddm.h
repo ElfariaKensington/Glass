@@ -61,10 +61,10 @@
  * AppleAgxWddmHwSched.c now holds that family behind a 2.2 guard so the next
  * uplift is a change to this one number rather than new code.
  */
-#define AGXW_DDI_INTERFACE_VERSION 0x6003
+#define AGXW_DDI_INTERFACE_VERSION 0x9006
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != AGXW_DDI_INTERFACE_VERSION
-#error AppleAgxWddm must be compiled with the WDDM 2.1 DDI interface
+#error AppleAgxWddm must be compiled with the WDDM 2.4 DDI interface
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION AGXW_DDI_INTERFACE_VERSION
@@ -74,8 +74,8 @@
 #include <dispmprt.h>
 
 _Static_assert(DXGKDDI_INTERFACE_VERSION ==
-                   DXGKDDI_INTERFACE_VERSION_WDDM2_1,
-               "AppleAgxWddm DDI table must be WDDM 2.1");
+                   DXGKDDI_INTERFACE_VERSION_WDDM2_4,
+               "AppleAgxWddm DDI table must be WDDM 2.4");
 
 #include "agxw_contract.h"
 #include "agxw_dma_copy.h"
@@ -4382,6 +4382,20 @@ typedef struct _AGXW_ADAPTER {
      * Video Processing (4) at indices 0..3 (appended at 0x5c108; all earlier
      * crash-forensics offsets unchanged). */
     AGXW_VIDEO_NODE_STATE VideoNodes[AGXW_VIDEO_NODE_COUNT];
+    /* Topology-release blanking state (appended after VideoNodes so all
+     * earlier crash-forensics offsets remain frozen). */
+    KTIMER TopoBlankTimer;
+    KDPC TopoBlankDpc;
+    WORK_QUEUE_ITEM TopoBlankWork;
+    KEVENT TopoBlankIdleEvent;
+    BOOLEAN TopoBlankInit;
+    volatile LONG TopoBlankStopping;
+    volatile LONG TopoBlankSeq;
+    volatile LONG TopoBlankExpectedSeq;
+    volatile LONG TopoBlankWorkQueued;
+    /* Event-driven wake for display aperture removal (appended at tail;
+     * all earlier crash-forensics offsets unchanged). */
+    KEVENT DisplayApertureRemovalEvent;
     /* 0.1.922.0: Submit-wide scattered shadow copy-in gather queue (DeviceLock).
      * Collects isolated and cross-allocation shadow pages across the submit
      * epoch and flushes them in a single source-only reserved mapping without
@@ -4484,12 +4498,15 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
 BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set);
+BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
+/* TRUE once AgxwPrimaryWritesPublishedLocked ran on Set (FALSE for NULL). */
+BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
  * That stage is the admission close for every submit DDI, including deferred
@@ -4851,84 +4868,87 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> +0x18 across Display-following fields for J313 AppleDisplay/AppleDart
  *    direct-session T8020 DART params & stream-aware invalidate (+0x08 in
  *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime);
- * -> +0x58 after VideoNodes for 0.1.922.0/0.1.923.0 submit-wide
+ * -> +0x100 across all post-Display fields for WDDM 2.1 (0x6003) -> WDDM 2.4
+ *    (0x9006) uplift (2 * +0x80 for AGXW_ADAPTER::DxgkInterface and embedded
+ *    APPLE_DISPLAY_DEVICE::DxgkInterface, 16 callbacks added in 2.2/2.3/2.4);
+ * -> +0x58 after DisplayApertureRemovalEvent for 0.1.922.0/0.1.923.0 submit-wide
  *    ShadowCopyInQueue, shadow copy telemetry, and ShadowCopyWorkers pointer. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c120u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c220u,
                "AGXW_ADAPTER VideoNodes append offset");
-_Static_assert(sizeof(AGXW_ADAPTER) ==
-                   0x5c120u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT + 0x58u,
-               "AGXW_ADAPTER crash snapshot size");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
+                   0x5c220u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+               "AGXW_ADAPTER TopoBlank append offset");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bb10u &&
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc10u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
                "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b1a0u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2a0u,
     "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x58ff8u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x590f8u,
     "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57380u,
+    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57480u,
     "AGXW_ADAPTER CreateAllocation failure offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5090u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5190u,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x53f0u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x54f0u,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x47f10u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48010u,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4844cu,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4854cu,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x496e4u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x497e4u,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49728u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49828u,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55a30u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b30u,
                "AGXW_ADAPTER completion offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58488u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58588u,
     "AGXW_ADAPTER v119 mailbox tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x584a4u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585a4u,
     "AGXW_ADAPTER v119 mailbox tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x584a8u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585a8u,
     "AGXW_ADAPTER v120 read-set tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58e20u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f20u,
     "AGXW_ADAPTER v120 read-set tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58e28u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f28u,
     "AGXW_ADAPTER v121 preempt-tail offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
-        0x58e40u,
+        0x58f40u,
     "AGXW_ADAPTER v121 preempt-tail order-failure offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58e48u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f48u,
     "AGXW_ADAPTER v121 scheduler-worker offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e64u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58f64u,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58e68u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58f68u,
     "AGXW_ADAPTER v122 submit phases offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f50u,
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59050u,
     "AGXW_ADAPTER v122 attribution tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x58f58u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59058u,
     "AGXW_ADAPTER v123 materializer offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x58fa8u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590a8u,
     "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
@@ -5601,6 +5621,7 @@ VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 LONG AgxwCompletionThreadWakeCount(_In_opt_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwPinCurrentThreadToPerfCores(_Out_ PGROUP_AFFINITY PreviousAffinity);
+ULONG AgxwQueryPerfCoreCount(VOID);
 /* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
  * fence is still queued or running (journaled once per held fence). */
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
@@ -6341,6 +6362,7 @@ VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
 VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
@@ -6452,6 +6474,7 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
+VOID AgxwDisplayVsyncScheduleInit(VOID);
 NTSTATUS AgxwControlDisplayVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,

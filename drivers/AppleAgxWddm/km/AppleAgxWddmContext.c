@@ -807,13 +807,17 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
     backend_status = STATUS_DEVICE_BUSY;
     AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_CONTEXT_DESTROY, AGXW_KMD_CONTEXT_DESTROY_MS, 1u);
     for (;;) {
+        BOOLEAN retryable;
         AgxwContextLock(adapter);
         result = agxw_context_destroy(
             &adapter->ContextTable, &adapter->VmTable,
             &adapter->ContextBackend, context->ContextId,
             context->Generation, &backend_status);
+        retryable = AgxwContextDestroyRetryable(result, backend_status);
+        if (retryable && AgxwUsesAgx3Backend(adapter))
+            AgxwG17RenderPrepareIdleWaitLocked(adapter);
         AgxwContextUnlock(adapter);
-        if (!AgxwContextDestroyRetryable(result, backend_status)) {
+        if (!retryable) {
             if (result == AGXW_CONTEXT_OK)
                 AgxwKmdWaitDone(adapter, &wait);
             break;
@@ -824,7 +828,9 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
         /* No sleep after the last attempt: the deadline is checked first. */
         if (AgxwKmdWaitExpired(adapter, &wait))
             break;
-        {
+        if (AgxwUsesAgx3Backend(adapter)) {
+            AgxwG17RenderWaitIdleEvent(adapter, AGXW_CONTEXT_DESTROY_RETRY_100NS);
+        } else {
             LARGE_INTEGER delay;
 
             delay.QuadPart = AGXW_CONTEXT_DESTROY_RETRY_100NS;

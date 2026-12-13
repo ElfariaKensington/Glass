@@ -45,6 +45,14 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ReconfigCount;
     uint32_t        LastError;
 
+    /* T8142 DP Alt Mode state */
+    BOOLEAN         DpAuxOn;
+    BOOLEAN         DpXbarRouted;
+    BOOLEAN         DpXbarLinkUp;
+    uint8_t         DpActivePairs;
+    uint32_t        DpLinkRateMbps;
+    uint32_t        DpXbarState;
+
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
 

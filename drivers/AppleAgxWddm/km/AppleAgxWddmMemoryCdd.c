@@ -4342,6 +4342,16 @@ BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set)
     return Set != NULL && (!Set->Acquired || Set->HasStandardPrimaryPages);
 }
 
+BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set)
+{
+    return Set != NULL && Set->Published;
+}
+
+BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *Set)
+{
+    return Set != NULL && Set->Published ? TRUE : FALSE;
+}
+
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set)
 {
     if (Set != NULL) {

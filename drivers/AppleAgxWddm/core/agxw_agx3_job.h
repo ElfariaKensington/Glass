@@ -47,11 +47,12 @@ extern "C" {
 /* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
  * remains owned and participates in scrub/rebind. */
 #define AGXW_G17_JOB_RETIRED_TARGETS 24u
-/* 48-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..47
+/* 64-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..63
  * lazily allocated on geometry-switch misses to eliminate WC memset +
  * encode_deflake, full UAT re-walks, and pipeline breaks across multi-surface
- * DWM Mica/blur/shadow and WinUI 3/XAML resize workloads). */
-#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 48u
+ * DWM Mica/blur/shadow and WinUI 3/XAML resize workloads, while allowing up to
+ * 8 concurrent early-tiling companion slots per hot fullscreen geometry). */
+#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 64u
 #define AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS \
     ((AGXW_G17_JOB_TARGET_CACHE_SLOTS - 1u) * 3u)
 /* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
@@ -592,6 +593,8 @@ struct agxw_g17_job {
     uint64_t target_cache_use_seq;
     uint64_t target_cache_hits;
     uint64_t target_cache_misses;
+    uint64_t target_cache_collision_mask;
+    uint64_t target_cache_no_companion_mask;
     uint64_t layermeta_offset;
     uint64_t heapmeta_offset;
     uint64_t compact_next, auxiliary_next;
@@ -721,6 +724,20 @@ struct agxw_g17_job {
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;
+    /* Opt-in batched doorbell: while defer_doorbell != 0 (and split_delay == 0),
+     * agxw_g17_job_submit_ex queues outer ring records and sets doorbell_pending
+     * instead of ringing the ASC MMIO doorbell per command; the caller invokes
+     * agxw_g17_job_flush_doorbell once after the contiguous burst completes. */
+    uint8_t defer_doorbell;
+    uint8_t doorbell_pending;
+    uint8_t barriers_valid;
+    uint8_t reserved_barriers;
+    uint16_t vdm_barrier;
+    uint16_t cdm_barrier;
+    uint32_t render_flags;
+    uint32_t next_render_flags;
+    uint64_t early_tiling_no_barrier;
+    uint64_t early_tiling_slot_barrier;
 };
 
 enum agxw_g17_job_phase {
@@ -966,6 +983,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t co
 int agxw_g17_job_submit_ex(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                            const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
                            const struct agxw_g17_job_expect *expect);
+int agxw_g17_job_flush_doorbell(struct agxw_g17_job *job);
+void agxw_g17_job_set_barriers(struct agxw_g17_job *job, uint16_t vdm_barrier, uint16_t cdm_barrier);
 /* Translate a command; compare = 1 additionally diagnoses differences from
  * job->parameters for the historical fixed-shape refusal replay. Production
  * submit uses compare = 0 plus the owned target-rebuild admission,

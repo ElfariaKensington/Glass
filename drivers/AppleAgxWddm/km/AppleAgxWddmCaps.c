@@ -130,7 +130,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * mismatch that produced STATUS_REVISION_MISMATCH when the two last
      * disagreed in the other direction.
      */
-    caps->WDDMVersion = DXGKDDI_WDDMv2_1;
+    caps->WDDMVersion = DXGKDDI_WDDMv2_4;
 
     /* --- memory management: the load-bearing block --- */
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -4502,8 +4502,13 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
 {
     struct agxw_adapter_perfdata_caps_wire *caps;
 
+    /* dxgkrnl passes sizeof(DXGK_ADAPTER_PERFDATACAPS) == 28 bytes (packed by
+     * pshpack1.h in d3dkmdt.h), without the 4-byte trailing padding of our
+     * naturally aligned wire struct (32 bytes). Validate the exact wire prefix
+     * through TemperatureWarning, matching AgxwQueryAdapterPerfData above. */
     if (Query->OutputDataSize <
-        sizeof(struct agxw_adapter_perfdata_caps_wire)) {
+        FIELD_OFFSET(struct agxw_adapter_perfdata_caps_wire, TemperatureWarning) +
+            sizeof(caps->TemperatureWarning)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     caps = (struct agxw_adapter_perfdata_caps_wire *)Query->pOutputData;

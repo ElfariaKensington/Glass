@@ -215,7 +215,7 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
-    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 */
+    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 (25G76) / 0x7c8 (common26) */
     /* CNTFRQ_EL0 as read by the platform, and the KMD's self-check: ops.counter
      * against KeQueryPerformanceCounter (qpc_hz) over AGXW_G17_CLOCK_WINDOWS
      * short windows, deltas only. The admit accepts a whole number of ticks
@@ -906,7 +906,15 @@ enum agxw_g17_ddi_reason {
      * (each saturating); detail = count << 32 | the process id [31:0] (0
      * for a request of no process). The adapter keeps the last one's
      * process id and ordinal (AGXW_PAGING_EVIDENCE_TWINS). */
-    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52
+    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52,
+    /* SUBMIT / JOB_SUBMIT / SERVICE: a failure attributable to one device VM
+     * was confined to it (AgxwLegacyGlobalLose=0, the default) instead of
+     * losing the adapter: the VM is broken (every later submit of it is
+     * refused, so dxgkrnl puts that device in error), the shared job and
+     * every other VM go on. Journalled once per VM; status = the failure,
+     * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
+     * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
+    AGXW_G17_REASON_CONTAINED = 53
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

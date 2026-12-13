@@ -828,6 +828,10 @@ AppleCpuFreqPlanNextStep(
         uint32_t next = CurrentState + 1u;
         if (next < d->MinState)
             next = d->MinState;
+        while (next < TargetState && next < d->MaxState && next < 32u &&
+               (d->SkipStateMask & (1u << next)) != 0u) {
+            next++;
+        }
         *OutNextState = next;
         return true;
     }

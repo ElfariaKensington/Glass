@@ -1292,8 +1292,14 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
     AGXW_SNAP_HELPER_CTX *ctx = (AGXW_SNAP_HELPER_CTX *)Context;
     AGXW_G17_PRIMARY_POOL *pool = ctx->Pool;
     ULONG idx = ctx->Index;
+    GROUP_AFFINITY prevAff;
+    BOOLEAN pinned;
 
-    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    /* Pin onto performance cores at priority 24 (matching DisplayFlipThread)
+     * so snapshot copies never stall on an E-core straggler or suffer priority
+     * inversion while DisplayFlipThread holds DeviceLock. */
+    pinned = AgxwPinCurrentThreadToPerfCores(&prevAff);
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
     for (;;) {
         (VOID)KeWaitForSingleObject(&pool->SnapWakeEvents[idx], Executive,
                                     KernelMode, FALSE, NULL);
@@ -1308,19 +1314,30 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
         if (InterlockedDecrement(&pool->SnapRemaining) == 0)
             (VOID)KeSetEvent(&pool->SnapDoneEvent, IO_NO_INCREMENT, FALSE);
     }
+    if (pinned)
+        KeRevertToUserGroupAffinityThread(&prevAff);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID AgxwG17StartPrimaryPoolHelpers(AGXW_G17_PRIMARY_POOL *pool)
 {
     ULONG cpus = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    ULONG pcores = AgxwQueryPerfCoreCount();
+    ULONG target = 0u;
     ULONG created = 0u;
 
-    if (cpus < 8u)
+    if (pcores >= 2u) {
+        target = pcores - 1u;
+        if (target > AGXW_SNAP_HELPER_THREADS)
+            target = AGXW_SNAP_HELPER_THREADS;
+    } else if (pcores == 0u && cpus >= 8u) {
+        target = AGXW_SNAP_HELPER_THREADS;
+    }
+    if (target == 0u)
         return;
     KeInitializeEvent(&pool->SnapDoneEvent, SynchronizationEvent, FALSE);
     (VOID)InterlockedExchange(&pool->SnapStop, 0);
-    for (ULONG i = 0u; i < AGXW_SNAP_HELPER_THREADS; i++) {
+    for (ULONG i = 0u; i < target; i++) {
         OBJECT_ATTRIBUTES attrs;
         HANDLE handle = NULL;
         PKTHREAD thread = NULL;
@@ -1345,7 +1362,7 @@ static VOID AgxwG17StartPrimaryPoolHelpers(AGXW_G17_PRIMARY_POOL *pool)
         pool->SnapThreads[i] = thread;
         created++;
     }
-    if (created != AGXW_SNAP_HELPER_THREADS) {
+    if (created != target) {
         (VOID)InterlockedExchange(&pool->SnapStop, 1);
         for (ULONG i = 0u; i < created; i++)
             (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
@@ -1358,7 +1375,7 @@ static VOID AgxwG17StartPrimaryPoolHelpers(AGXW_G17_PRIMARY_POOL *pool)
         pool->SnapHelperCount = 0u;
         return;
     }
-    pool->SnapHelperCount = AGXW_SNAP_HELPER_THREADS;
+    pool->SnapHelperCount = target;
 }
 #endif
 
@@ -1475,9 +1492,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     }
     RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ||
-        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S ||
-        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J313)
+    if (agxw_profile_is_unified(profile))
         AgxwG17StartPrimaryPoolHelpers(pool);
 #endif
     KeMemoryBarrier();

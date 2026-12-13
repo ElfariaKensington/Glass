@@ -463,7 +463,11 @@ static void J813sMailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 static void J813sBarrier(void *Opaque)
 {
     UNREFERENCED_PARAMETER(Opaque);
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
     KeMemoryBarrier();
+#endif
 }
 
 static int J813sDartRead32(void *Context, uint32_t Offset, uint32_t *Value)
@@ -501,7 +505,11 @@ static int J813sDartReadStalled(void *Context, uint32_t Offset,
 static int J813sDartBarrier(void *Context)
 {
     UNREFERENCED_PARAMETER(Context);
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
     KeMemoryBarrier();
+#endif
     return 0;
 }
 
@@ -2348,7 +2356,7 @@ NTSTATUS AppleDisplayDirectSessionGateRun(
  * arriving inside this window piggyback the latest cursor state atomically;
  * once DWM stops flipping, standalone 120 Hz cursor swaps resume cleanly. */
 #define J813S_CURSOR_PIGGYBACK_GRACE_120HZ_US UINT64_C(22000)
-#define J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US  UINT64_C(36000)
+#define J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US  UINT64_C(19000)
 
 static BOOLEAN J813sPinCurrentThreadToPerfCores(
     _Out_ PGROUP_AFFINITY PreviousAffinity)

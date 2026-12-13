@@ -567,6 +567,57 @@ AppleSpi3EvtVhfWorkItem(
     }
 }
 
+/* K1: translate only when the keyboard declares the Apple layout the core
+ * expects: Report ID 1 and the vendor Fn item (0x00FF:0x0003, 7 bits)
+ * right after the Consumer Eject bit (the J316c internal keyboard's
+ * descriptor). */
+static BOOLEAN
+AppleSpi3KeyboardHasAppleFn(
+    const UCHAR *Descriptor,
+    USHORT Length
+    )
+{
+    static const UCHAR reportId1[] = { 0x85, 0x01 };
+    static const UCHAR fnItem[] = {
+        0x05, 0xFF, 0x09, 0x03, 0x75, 0x07, 0x95, 0x01, 0x81, 0x02
+    };
+    BOOLEAN haveId = FALSE, haveFn = FALSE;
+    USHORT i;
+
+    for (i = 0; i + sizeof(reportId1) <= Length; i++) {
+        if (RtlCompareMemory(Descriptor + i, reportId1, sizeof(reportId1)) ==
+            sizeof(reportId1))
+            haveId = TRUE;
+        if (i + sizeof(fnItem) <= Length &&
+            RtlCompareMemory(Descriptor + i, fnItem, sizeof(fnItem)) ==
+                sizeof(fnItem))
+            haveFn = TRUE;
+    }
+    return haveId && haveFn;
+}
+
+/* K6: optional Parameters\FnMode (0 off, 1 media first, 2 F-keys first). */
+static UCHAR
+AppleSpi3ReadFnMode(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    WDFKEY key = NULL;
+    ULONG value = APPLE_KBD_FN_MODE_MEDIA_FIRST;
+    UNICODE_STRING name;
+
+    UNREFERENCED_PARAMETER(Context);
+    RtlInitUnicodeString(&name, L"FnMode");
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ||
+            value > APPLE_KBD_FN_MODE_FKEYS_FIRST)
+            value = APPLE_KBD_FN_MODE_MEDIA_FIRST;
+        WdfRegistryClose(key);
+    }
+    return (UCHAR)value;
+}
+
 static NTSTATUS
 AppleSpi3CreateVhfDevice(
     PAPPLE_SPI3_DIAG_CONTEXT Context,
@@ -584,6 +635,10 @@ AppleSpi3CreateVhfDevice(
     if (Interface == APPLE_SPI_DEVICE_TRACKPAD) {
         descriptor = Context->TrackpadDescriptor;
         descriptorLength = Context->TrackpadDescriptorLength;
+    } else if (Interface == APPLE_SPI_DEVICE_KEYBOARD &&
+               Context->KeyboardFnActive) {
+        descriptor = Context->KeyboardDescriptor;
+        descriptorLength = Context->KeyboardDescriptorLength;
     }
     VHF_CONFIG_INIT(&config, WdfDeviceWdmGetDeviceObject(Context->Device),
                     descriptorLength, descriptor);
@@ -642,6 +697,36 @@ AppleSpi3StartVhf(
         SPI3_LOG(DPFLTR_INFO_LEVEL,
                  "stage=keyboard-layout success report-ids=%u\n",
                  Context->KeyboardInputLayout.UsesReportIds);
+
+        Context->KeyboardFnActive = FALSE;
+        Context->KeyboardFnMode = AppleSpi3ReadFnMode(Context);
+        AppleKeyboardFnReset(&Context->KeyboardFn, Context->KeyboardFnMode);
+        if (Context->KeyboardFnMode != APPLE_KBD_FN_MODE_DISABLED &&
+            Context->KeyboardInputLayout.UsesReportIds &&
+            AppleSpi3KeyboardHasAppleFn(keyboard->ReportDescriptor,
+                                        keyboard->ReportDescriptorLength) &&
+            keyboard->ReportDescriptorLength <=
+                sizeof(Context->KeyboardDescriptor)) {
+            size_t augmented = 0;
+
+            RtlCopyMemory(Context->KeyboardDescriptor,
+                          keyboard->ReportDescriptor,
+                          keyboard->ReportDescriptorLength);
+            if (AppleKeyboardFnAugmentDescriptor(
+                    Context->KeyboardDescriptor,
+                    keyboard->ReportDescriptorLength,
+                    sizeof(Context->KeyboardDescriptor), &augmented) &&
+                augmented <= 0xFFFFU) {
+                Context->KeyboardDescriptorLength = (USHORT)augmented;
+                Context->KeyboardFnActive = TRUE;
+            }
+        }
+        SPI3_LOG(DPFLTR_INFO_LEVEL,
+                 "stage=keyboard-fn active=%u mode=%u descriptor=%u\n",
+                 Context->KeyboardFnActive, Context->KeyboardFnMode,
+                 Context->KeyboardFnActive ?
+                     Context->KeyboardDescriptorLength :
+                     keyboard->ReportDescriptorLength);
     }
     AppleSpi3SetVhfOperationsAccepted(Context, TRUE);
     status = AppleSpi3CreateVhfDevice(Context, APPLE_SPI_DEVICE_KEYBOARD,
@@ -735,6 +820,8 @@ AppleSpi3DrainInput(
         VHFHANDLE handle;
         NTSTATUS status;
         UCHAR translatedReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+        APPLE_KBD_FN_OUTPUT fnOut;
+        BOOLEAN submitConsumer = FALSE;
 
         if (!Context->InputEnabled || !AppleSpi3IsReady(Context))
             break;
@@ -811,8 +898,29 @@ AppleSpi3DrainInput(
             }
             packet.reportBuffer = (PUCHAR)report.Data;
             packet.reportBufferLen = report.Length;
+            /* K5: only 10-byte Report ID 1 reports are translated. */
+            if (Context->KeyboardFnActive &&
+                AppleKeyboardFnTranslateReport(&Context->KeyboardFn,
+                                               report.Data, report.Length,
+                                               &fnOut)) {
+                packet.reportId = APPLE_KBD_FN_REPORT_ID_KEYBOARD;
+                packet.reportBuffer = fnOut.KeyboardReport;
+                packet.reportBufferLen = (ULONG)fnOut.KeyboardReportLength;
+                submitConsumer = fnOut.EmitConsumer != 0;
+            }
         }
         status = VhfReadReportSubmit(handle, &packet);
+        if (NT_SUCCESS(status) && submitConsumer) {
+            HID_XFER_PACKET consumer;
+
+            consumer.reportId = APPLE_KBD_FN_REPORT_ID_CONSUMER;
+            consumer.reportBuffer = fnOut.ConsumerReport;
+            consumer.reportBufferLen = (ULONG)sizeof(fnOut.ConsumerReport);
+            if (NT_SUCCESS(VhfReadReportSubmit(handle, &consumer)))
+                Context->KeyboardConsumerReports++;
+            else
+                Context->SubmitErrors++;
+        }
         if (!NT_SUCCESS(status)) {
             Context->ReportErrors++;
             Context->SubmitErrors++;

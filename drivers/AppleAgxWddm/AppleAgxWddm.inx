@@ -3476,7 +3476,7 @@ libgallium_wgl_ec.dll     = 1,,
 [AppleAgxWddm_T8103_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_T8103_Settings, AppleAgxWddm_VulkanIcd
+AddReg       = AppleAgxWddm_T8103_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
 
 [AppleAgxWddm_T8103_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
@@ -3499,7 +3499,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 [AppleAgxWddm_T6031_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_T6031_Settings, AppleAgxWddm_VulkanIcd
+AddReg       = AppleAgxWddm_T6031_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
 
 [AppleAgxWddm_T6031_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
@@ -3548,7 +3548,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 [AppleAgxWddm_T8142_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_T8142_Settings, AppleAgxWddm_VulkanIcd
+AddReg       = AppleAgxWddm_T8142_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
 
 [AppleAgxWddm_T8142_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
@@ -3571,7 +3571,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_Tunables
+AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc, AppleAgxWddm_Tunables
 DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
 
 [AppleAgxWddm_LegacyHybridSettings]
@@ -3782,6 +3782,14 @@ HKR,, AgxwStartMode,         %REG_DWORD%,    2
 ; relative path `.\vulkan_asahi.dll`.
 [AppleAgxWddm_VulkanIcd]
 HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
+
+; Apple Silicon's SPMI PMU RTC (shared with macOS and Mu's VirtualRealTimeClockLib)
+; keeps UTC time, and AppleEspNvramDxe cannot persist OS runtime SetVariable writes
+; across reboots. Tell Windows HAL the hardware RTC is in UTC so negative-UTC users
+; do not boot hours in the future and suffer a backward NTP jump that traps Edge and
+; SearchHost identity telemetry timers in a 100% CPU loop.
+[AppleAgxWddm_RtcUtc]
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","RealTimeIsUniversal",%REG_DWORD%,1
 
 [Strings]
 ProviderString                = "Aurora Silicon"
