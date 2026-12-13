@@ -152,6 +152,7 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     BOOLEAN SourceVisible;
     D3DDDI_VIDEO_PRESENT_SOURCE_ID CommittedSourceId;
     BOOLEAN Committed;
+    BOOLEAN BlankedForTopologyRelease;
     /* Monotonic: set at the FIRST successful CommitVidPn and NEVER cleared --
      * NOT even by a NumPaths==0 display release (which does clear Committed).
      * dxgkrnl re-runs EnumVidPnCofuncModality on the still-live committed path

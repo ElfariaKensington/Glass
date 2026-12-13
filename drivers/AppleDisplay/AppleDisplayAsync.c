@@ -1259,6 +1259,11 @@ NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
          * (DIRECT-GATE-FAILURE-MODEL.md items 30-32). */
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
             BOOLEAN PowerOn = DevicePowerState == PowerDeviceD0 ? TRUE : FALSE;
+            if (PowerOn && Device->BlankedForTopologyRelease) {
+                /* Internal panel was released by topology (e.g. Second screen
+                 * only); keep it dark until CommitVidPn restores the path. */
+                goto Exit;
+            }
             (VOID)AppleDisplayDirectOwnerSetPanelPower(PowerOn);
             if (PowerOn && Device->BrightnessInterfaceEnabled &&
                 Device->BrightnessUpdatePending) {

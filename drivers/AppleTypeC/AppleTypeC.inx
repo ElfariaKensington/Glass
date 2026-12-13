@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/09/2026,0.3.0.7
+DriverVer = 12/10/2026,0.3.1.0
 CatalogFile = AppleTypeC.cat
 PnpLockdown = 1
 
@@ -44,7 +44,7 @@ ServiceBinary = %13%\AppleTypeC.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
+ProviderName = "Aurora Silicon - modified by Jackson"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple Type-C Controller Driver"
 AppleTypeC.DeviceDesc = "Apple Silicon USB-C PD & ATCPHY Controller"

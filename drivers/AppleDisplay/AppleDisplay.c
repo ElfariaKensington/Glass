@@ -5325,6 +5325,7 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
             Device->FullscreenPresentPending = FALSE;
             InterlockedExchange(&Device->CurrentRotation,
                                 (LONG)D3DKMDT_VPPR_IDENTITY);
+
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return Status;
@@ -5428,6 +5429,7 @@ ReleaseSourceModeSet:
         Status = ReleaseStatus;
     }
     if (NT_SUCCESS(Status)) {
+        BOOLEAN DidWakePanel = FALSE;
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         /* The pinned modes and path validated above: dxgkrnl will now treat
          * source0/target0 as a LIVE committed path, so the cofunc rotation
@@ -5453,8 +5455,21 @@ ReleaseSourceModeSet:
              * the complete physical image; move/dirty deltas describe the
              * old orientation and are not sufficient by themselves. */
             Device->FullscreenPresentPending = TRUE;
+#if APPLE_DISPLAY_DIRECT_SESSION
+            if (Device->BlankedForTopologyRelease &&
+                AppleDisplayDirectOwnerActive()) {
+                Device->BlankedForTopologyRelease = FALSE;
+                (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+                DidWakePanel = TRUE;
+            }
+#endif
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (DidWakePanel && AppleDisplayDirectOwnerActive()) {
+            AppleDisplayDirectOwnerDeliverPending();
+        }
+#endif
     }
     return Status;
 }
@@ -6579,6 +6594,36 @@ BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context)
         return AppleDisplayDirectOwnerPanelOn();
 #endif
     return Device->DcpPlatform.Rtkit.PanelPowered != FALSE;
+}
+
+BOOLEAN AppleDisplayLibraryIsCommitted(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    return (Device != NULL && Device->Committed) ? TRUE : FALSE;
+}
+
+VOID AppleDisplayLibraryBlankForTopologyRelease(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    BOOLEAN DidBlank = FALSE;
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (Device->Started && !Device->Committed && !Device->BlankedForTopologyRelease) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (AppleDisplayDirectOwnerActive()) {
+            (VOID)AppleDisplayDirectOwnerSetPanelPower(FALSE);
+            Device->BlankedForTopologyRelease = TRUE;
+            DidBlank = TRUE;
+        }
+#endif
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (DidBlank && AppleDisplayDirectOwnerActive()) {
+        AppleDisplayDirectOwnerDeliverPending();
+    }
+#endif
 }
 
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)

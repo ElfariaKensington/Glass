@@ -1244,6 +1244,15 @@ typedef struct _AGXW_ADAPTER {
     APPLE_DISPLAY_DEVICE Display;
     BOOLEAN DisplayInitialized;
     BOOLEAN DisplayStarted;
+    KTIMER TopoBlankTimer;
+    KDPC TopoBlankDpc;
+    WORK_QUEUE_ITEM TopoBlankWork;
+    KEVENT TopoBlankIdleEvent;
+    BOOLEAN TopoBlankInit;
+    volatile LONG TopoBlankStopping;
+    volatile LONG TopoBlankSeq;
+    volatile LONG TopoBlankExpectedSeq;
+    volatile LONG TopoBlankWorkQueued;
     /* SetVidPnSourceAddress may run at DIRQL. Immutable preallocated slots
      * form a ticket-ordered bounded FIFO without a spin lock whose PASSIVE
      * owner could be interrupted on the same CPU. The high bit closes

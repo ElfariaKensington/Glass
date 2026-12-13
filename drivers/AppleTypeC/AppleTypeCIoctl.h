@@ -118,6 +118,7 @@ typedef struct _AURA_USB4_PCIE_POLICY {
 #define APPLE_TYPEC_MODE_USB2   2u
 #define APPLE_TYPEC_MODE_USB3   3u
 #define APPLE_TYPEC_MODE_USB4   4u
+#define APPLE_TYPEC_MODE_DP     5u
 
 /* PIPEHANDLER mux targets */
 #define APPLE_TYPEC_PIPE_DUMMY  0u
@@ -212,3 +213,45 @@ typedef struct _APPLE_TYPEC_CMD_RESPONSE {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_FORCE_POLL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _APPLE_TYPEC_DP_STATE_REQUEST {
+    uint32_t PortIndex;
+} APPLE_TYPEC_DP_STATE_REQUEST;
+
+typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
+    uint32_t PortIndex;
+    uint32_t DpConn;
+    uint32_t Flipped;
+    uint32_t AuxOn;
+    uint32_t ActivePairs;     /* bitmask: bit0=pair0, bit1=pair1 */
+    uint32_t MaxLanes;        /* 2 (USB3+DP) or 4 (DP-only) */
+    uint32_t LinkRateMbps;    /* 0, 1620, 2700, 5400, 8100 */
+    uint32_t XbarState;       /* 2 (dcpext0) or 4 (dcpext1) */
+    uint32_t XbarLinkUp;
+    uint32_t RegPclkStatus;
+    uint32_t RegAuxPwr;
+    uint32_t RegAuxCtrl;
+} APPLE_TYPEC_DP_STATE_RESPONSE;
+
+typedef struct _APPLE_TYPEC_DP_RATE_REQUEST {
+    uint32_t PortIndex;
+    uint32_t LinkRateMbps;    /* 0=stop, 1620, 2700, 5400, 8100 */
+    uint32_t BringXbarUp;     /* 1=also manage T8142 dpxbar link down/up */
+} APPLE_TYPEC_DP_RATE_REQUEST;
+
+typedef struct _APPLE_TYPEC_DP_DRIVE_REQUEST {
+    uint32_t PortIndex;
+    uint32_t LaneCount;       /* 1..4 */
+    uint8_t  Voltage[4];      /* 0..3 */
+    uint8_t  PreEmph[4];      /* 0..3 */
+} APPLE_TYPEC_DP_DRIVE_REQUEST;
+
+typedef struct _APPLE_TYPEC_DP_XBAR_REQUEST {
+    uint32_t PortIndex;
+    uint32_t Up;              /* 1=link up, 0=link down */
+} APPLE_TYPEC_DP_XBAR_REQUEST;
+
+#define IOCTL_APPLE_TYPEC_DP_GET_STATE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_DP_SET_RATE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_DP_SET_DRIVE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_DP_XBAR_LINK     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
