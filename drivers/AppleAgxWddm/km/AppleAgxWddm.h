@@ -1244,15 +1244,6 @@ typedef struct _AGXW_ADAPTER {
     APPLE_DISPLAY_DEVICE Display;
     BOOLEAN DisplayInitialized;
     BOOLEAN DisplayStarted;
-    KTIMER TopoBlankTimer;
-    KDPC TopoBlankDpc;
-    WORK_QUEUE_ITEM TopoBlankWork;
-    KEVENT TopoBlankIdleEvent;
-    BOOLEAN TopoBlankInit;
-    volatile LONG TopoBlankStopping;
-    volatile LONG TopoBlankSeq;
-    volatile LONG TopoBlankExpectedSeq;
-    volatile LONG TopoBlankWorkQueued;
     /* SetVidPnSourceAddress may run at DIRQL. Immutable preallocated slots
      * form a ticket-ordered bounded FIFO without a spin lock whose PASSIVE
      * owner could be interrupted on the same CPU. The high bit closes
@@ -4391,6 +4382,17 @@ typedef struct _AGXW_ADAPTER {
      * Video Processing (4) at indices 0..3 (appended at 0x5c108; all earlier
      * crash-forensics offsets unchanged). */
     AGXW_VIDEO_NODE_STATE VideoNodes[AGXW_VIDEO_NODE_COUNT];
+    /* Topology-release blanking state (appended after VideoNodes so all
+     * earlier crash-forensics offsets remain frozen). */
+    KTIMER TopoBlankTimer;
+    KDPC TopoBlankDpc;
+    WORK_QUEUE_ITEM TopoBlankWork;
+    KEVENT TopoBlankIdleEvent;
+    BOOLEAN TopoBlankInit;
+    volatile LONG TopoBlankStopping;
+    volatile LONG TopoBlankSeq;
+    volatile LONG TopoBlankExpectedSeq;
+    volatile LONG TopoBlankWorkQueued;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4823,8 +4825,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime). */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c120u,
                "AGXW_ADAPTER VideoNodes append offset");
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c120u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
-               "AGXW_ADAPTER crash snapshot size");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
+                   0x5c120u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+               "AGXW_ADAPTER TopoBlank append offset");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
