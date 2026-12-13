@@ -20,6 +20,8 @@
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "../AppleI2c/AppleI2cCore.h"
+#include "../AppleMcaAudio/AppleMcaIoctl.h"
+#include "../AppleMcaAudio/AppleMcaSgv2Core.h"
 
 /* Forward declaration of parent adapter context. */
 typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
@@ -283,17 +285,32 @@ typedef struct _NTASI_AOP_T8152_STATE {
     BOOLEAN            JackHeadsetMicPresent;
     LONG               JackDacVolHalfDb;
 
-    /* 6x SN012776 Speakers & in-kernel AppleSpeakerSafetyCore */
+    /* SN012776 Speakers: J804 in-kernel supervisor, J813 speakerguardd v2 interlock */
     BOOLEAN            AmpsReady;
     BOOLEAN            AmpsSdzHigh;
     BOOLEAN            AmpsSenseArmed;
     BOOLEAN            AmpsOutputActive;
-    ULONG              SpeakerAudibleReg;   /* Registry DWORD SpeakerAudible (default 0) */
-    ULONG              EffectiveDvcFloor;   /* max(handoff.dvc_floor, 40) */
+    ULONG              SpeakerAudibleReg;      /* Registry DWORD SpeakerAudible (default 0) */
+    ULONG              SpeakerguardRequiredReg;/* Registry DWORD SpeakerguardRequired (default 1) */
+    ULONG              EffectiveDvcFloor;      /* max(handoff.dvc_floor, 40) */
+    ULONG              AmpGainMax;             /* effective CHNL_0 gain ceiling (<= 15) */
+    ULONG              AmpProbeMask;           /* bitmask of verified SN012776 amps */
     UCHAR              AmpDvcCurrent[NTASI_T8152_AMP_COUNT];
+    UCHAR              AmpGainReadback[NTASI_T8152_AMP_COUNT];
     UCHAR              AmpDieTempRaw[NTASI_T8152_AMP_COUNT];
     UCHAR              AmpLastFault[NTASI_T8152_AMP_COUNT];
     struct ntasi_spksafe_supervisor Supervisor;
+    struct ntasi_sgv2_interlock     Sgv2;
+    CHAR               AdtBoard[NTASI_SGV2_BOARD_MAX];
+    UCHAR              AdtUnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
+    ULONG              AdtSpeakerId;
+    BOOLEAN            AdtBoardValid;
+    BOOLEAN            AdtUnitIdValid;
+    BOOLEAN            AdtSpeakerIdValid;
+    ULONG              Sgv2ProvisionedUnit;
+    ULONGLONG          SpeakerFramesWritten;
+    ULONG              SpeakerAuthDenied;
+    ULONG              SpeakerUnderruns;
     INT16             *SenseStaging;        /* 4096 * 12 int16 = 98304 B non-paged */
     ULONG              SenseStagingFrames;
     BOOLEAN            NeedEmergencyCutoff;
@@ -330,7 +347,28 @@ BOOLEAN  AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter);
+
+/* speakerguardd v2 Windows kernel interlock (IOCTL 0x810..0x816) */
+VOID     AppleAopT8152Sgv2OnFileClose(PNTASI_AOP_T8152_STATE State,
+                                      uintptr_t OwnerToken);
+NTSTATUS AppleAopT8152Sgv2GetInfo(PNTASI_AOP_T8152_STATE State,
+                                  PNTASI_MCA_SGV2_INFO Info);
+NTSTATUS AppleAopT8152Sgv2Acquire(PNTASI_AOP_T8152_STATE State,
+                                  uintptr_t OwnerToken);
+NTSTATUS AppleAopT8152Sgv2ProvisionProfile(PNTASI_AOP_T8152_STATE State,
+                                           uintptr_t OwnerToken,
+                                           const NTASI_MCA_SGV2_PROFILE_PROVISION *Prov);
+NTSTATUS AppleAopT8152Sgv2SetCrossover(PNTASI_AOP_T8152_STATE State,
+                                       uintptr_t OwnerToken,
+                                       const NTASI_MCA_SGV2_CROSSOVER_REQ *Req);
+NTSTATUS AppleAopT8152Sgv2RenewLease(PNTASI_AOP_T8152_STATE State,
+                                     uintptr_t OwnerToken,
+                                     const NTASI_MCA_SGV2_LEASE_REQ *Req,
+                                     PNTASI_MCA_SGV2_LEASE_RESP Resp);
+NTSTATUS AppleAopT8152Sgv2ReleaseLease(PNTASI_AOP_T8152_STATE State,
+                                       uintptr_t OwnerToken);
 
 NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
                                   NTASI_T8152_STREAM_KIND Kind);

@@ -16,12 +16,15 @@
  *   - Paged ADMAC (admac_leap_s RX2 + admac_base_ns TX1/RX1/TX5/RX5 w/ mutual exclusion)
  *   - CS42L84 init, plug/headset detect sync & polling, playback & capture
  *   - 6x SN012776 NB_IF init + readback audit + in-kernel AppleSpeakerSafetyCore
- *     with 250 ms lease, 50 ms die-temp/fault watchdog, SpeakerAudible registry
- *     gate (default 0), and instant DISPATCH_LEVEL SDZ GPIO 202 emergency cutoff
+ *   - J813 (T8142): 4x SN012776 gated by speakerguardd v2 Windows kernel
+ *     interlock (AppleMcaSgv2Core, IOCTL 0x810..0x816), SpeakerAudible opt-in
+ *     (default 0), mandatory DVC readback verify, 50 ms die-temp/fault watchdog,
+ *     and instant SDZ GPIO 151 emergency cutoff.
  */
 
 #include "AppleAopAudio.h"
 #include "AppleAopT8152.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 #define T8152_LOG(lvl, fmt, ...) \
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, (lvl), "AppleAopT8152: " fmt "\n", ##__VA_ARGS__)
@@ -2410,6 +2413,122 @@ static ULONG T8152ReadSpeakerAudibleRegistry(WDFDEVICE Device)
     return value;
 }
 
+static ULONG T8152ReadSpeakerguardRequiredRegistry(WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    ULONG value = 1u;
+    DECLARE_CONST_UNICODE_STRING(name, L"SpeakerguardRequired");
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+                                                KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value))) {
+            WdfRegistryClose(key);
+            return value;
+        }
+        WdfRegistryClose(key);
+    }
+
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
+            value = 1u;
+        WdfRegistryClose(key);
+    }
+    return value;
+}
+
+typedef struct _NTASI_T8152_ADT_IDENTITY_CTX {
+    PNTASI_AOP_T8152_STATE State;
+    BOOLEAN                HasAuroraSpeakerId;
+} NTASI_T8152_ADT_IDENTITY_CTX;
+
+static int T8152AdtIdentityCallback(const char *const *path,
+                                    const uint32_t *pathLen,
+                                    uint32_t depth,
+                                    const char *propName,
+                                    const uint8_t *propVal,
+                                    uint32_t propSize,
+                                    uint32_t propRawSize,
+                                    void *userCtx)
+{
+    NTASI_T8152_ADT_IDENTITY_CTX *ictx = (NTASI_T8152_ADT_IDENTITY_CTX *)userCtx;
+    PNTASI_AOP_T8152_STATE st = ictx->State;
+
+    UNREFERENCED_PARAMETER(propRawSize);
+
+    if (depth == 0u) {
+        if (!st->AdtBoardValid && AppleAdtStrEq(propName, 32u, "target-type")) {
+            if (ntasi_sgv2_board_from_target_type(propVal, propSize, st->AdtBoard)) {
+                st->AdtBoardValid = TRUE;
+            }
+        } else if (!st->AdtUnitIdValid && AppleAdtStrEq(propName, 32u, "serial-number")) {
+            if (ntasi_sgv2_compute_unit_id(propVal, propSize, st->AdtUnitIdSha256)) {
+                st->AdtUnitIdValid = TRUE;
+            }
+        }
+    } else if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
+        if (AppleAdtStrEq(propName, 32u, "aurora,speaker-id") && propSize == 4u) {
+            st->AdtSpeakerId = ((ULONG)propVal[0] << 24) | ((ULONG)propVal[1] << 16) |
+                               ((ULONG)propVal[2] << 8) | (ULONG)propVal[3];
+            st->AdtSpeakerIdValid = TRUE;
+            ictx->HasAuroraSpeakerId = TRUE;
+        } else if (!ictx->HasAuroraSpeakerId &&
+                   AppleAdtStrEq(propName, 32u, "asahi,speaker-id") && propSize == 4u) {
+            st->AdtSpeakerId = ((ULONG)propVal[0] << 24) | ((ULONG)propVal[1] << 16) |
+                               ((ULONG)propVal[2] << 8) | (ULONG)propVal[3];
+            st->AdtSpeakerIdValid = TRUE;
+        }
+    }
+    return 1;
+}
+
+static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
+{
+    PHYSICAL_ADDRESS pa;
+    PVOID probeMap;
+    uint32_t chipId;
+    uint32_t fullSize;
+    PVOID fullMap;
+    NTASI_T8152_ADT_IDENTITY_CTX ictx;
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
+#endif
+
+    pa.QuadPart = (LONGLONG)adtPa;
+    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probeMap != NULL) {
+        chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
+        MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
+        if (chipId != 0u) {
+            fullSize = AppleAdtMapBytesForChip(chipId);
+            fullMap = MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
+            if (fullMap != NULL) {
+                RtlZeroMemory(&ictx, sizeof(ictx));
+                ictx.State = State;
+                (VOID)AppleAdtWalkProps((const uint8_t *)fullMap, fullSize,
+                                        T8152AdtIdentityCallback, &ictx);
+                MmUnmapIoSpace(fullMap, fullSize);
+            }
+        }
+    }
+
+    if (!State->AdtBoardValid) {
+        if (State->Prof.Board == NtasiAopBoardJ813) {
+            RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            State->AdtBoardValid = TRUE;
+        } else {
+            RtlCopyMemory(State->AdtBoard, "j804\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            State->AdtBoardValid = TRUE;
+        }
+    }
+}
+
 static VOID T8152AmpClearLatches(PNTASI_AOP_T8152_STATE State, UCHAR Addr)
 {
     UCHAR clkCfg = 0x19u;
@@ -2480,12 +2599,15 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
     NTSTATUS status;
 
     State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
+    State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
     State->EffectiveDvcFloor = ntasi_t8152_clamp_dvc(0u, State->Handoff.dvc_floor);
 
     gainMax = (State->Handoff.amp_gain_max > 0u &&
                State->Handoff.amp_gain_max <= NTASI_TAS2764_AMP_GAIN_MAX)
                   ? State->Handoff.amp_gain_max
                   : NTASI_TAS2764_AMP_GAIN_MAX;
+    State->AmpGainMax = gainMax;
+    State->AmpProbeMask = 0u;
     bopValid = ((State->Handoff.flags & J804_AUDIO_FLAG_BOP_VALID) != 0u);
     bopPtr = bopValid ? State->Handoff.bop_config : ntasi_tas2764_bop_presets;
 
@@ -2575,11 +2697,13 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
         }
 
         State->AmpDvcCurrent[i] = rbDvc;
+        State->AmpGainReadback[i] = rbChnl0;
+        State->AmpProbeMask |= (1u << i);
     }
 
     /* Initialize in-kernel AppleSpeakerSafetyCore (assume_hot = TRUE).
      * When SpeakerAudible == 0 or BOP_VALID == 0, base_dvc stays 0xC8! */
-    baseDvc = T8152SpeakerOutputPermitted(State)
+    baseDvc = (State->Prof.Board == NtasiAopBoardJ804 && T8152SpeakerOutputPermitted(State))
                   ? (UCHAR)State->EffectiveDvcFloor
                   : (UCHAR)NTASI_TAS2764_DVC_LOCKED;
 
@@ -2588,12 +2712,39 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
                                   ntasi_t8152_j804_speakers,
                                   baseDvc, true, T8152Now100ns());
 
+    WdfSpinLockAcquire(State->DmaLock);
+    ntasi_sgv2_set_audible_opt_in(&State->Sgv2,
+                                  T8152SpeakerOutputPermitted(State) != FALSE);
+    WdfSpinLockRelease(State->DmaLock);
+
     State->AmpsReady = TRUE;
     T8152_LOG(DPFLTR_INFO_LEVEL,
-              "%ux SN012776 ready (SpeakerAudible=%u, bopValid=%u, dvcFloor=%u, baseDvc=%u)",
-              State->Prof.AmpCount, State->SpeakerAudibleReg, bopValid ? 1u : 0u,
-              State->EffectiveDvcFloor, baseDvc);
+              "%ux SN012776 ready (SpeakerAudible=%u, SpeakerguardRequired=%u, bopValid=%u, dvcFloor=%u, gainMax=%u)",
+              State->Prof.AmpCount, State->SpeakerAudibleReg, State->SpeakerguardRequiredReg,
+              bopValid ? 1u : 0u, State->EffectiveDvcFloor, State->AmpGainMax);
     return STATUS_SUCCESS;
+}
+
+/*
+ * Mandatory DVC readback verification for J813 speakerguardd v2 hardware output:
+ * if a DVC write did not take, latch a hard fault and drop SDZ immediately.
+ */
+static NTSTATUS T8152VerifyDvc(PNTASI_AOP_T8152_STATE State, ULONG Amp, UCHAR Want)
+{
+    UCHAR rb = 0u;
+    NTSTATUS status = T8152AmpReadReg(State, State->Prof.Amps[Amp].i2c_addr,
+                                      NTASI_TAS2764_REG_DVC, &rb);
+
+    if (NT_SUCCESS(status) && rb == Want)
+        return STATUS_SUCCESS;
+
+    T8152_LOG(DPFLTR_ERROR_LEVEL, "amp %u DVC readback 0x%02x != 0x%02x (status=0x%08x)",
+              Amp, rb, Want, status);
+    WdfSpinLockAcquire(State->DmaLock);
+    ntasi_sgv2_on_hard_fault(&State->Sgv2);
+    WdfSpinLockRelease(State->DmaLock);
+    T8152EmergencyDropSdz(State, "DVC readback mismatch");
+    return STATUS_IO_DEVICE_ERROR;
 }
 
 static NTSTATUS T8152AmpsEnterMuteWithSense(PNTASI_AOP_T8152_STATE State)
@@ -2635,26 +2786,52 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
     if (!T8152SpeakerOutputPermitted(State))
         return STATUS_ACCESS_DENIED;
 
+    if (State->Prof.Board == NtasiAopBoardJ813) {
+        BOOLEAN leaseOk;
+
+        WdfSpinLockAcquire(State->DmaLock);
+        leaseOk = ntasi_sgv2_audible_permitted(&State->Sgv2, T8152Now100ns()) ? TRUE : FALSE;
+        WdfSpinLockRelease(State->DmaLock);
+        if (!leaseOk)
+            return STATUS_ACCESS_DENIED;
+    }
+
     for (i = 0u; i < State->Prof.AmpCount; i++) {
         struct ntasi_tas2764_write script[4];
         size_t count = 0u;
         UCHAR wantDvc;
 
         WdfSpinLockAcquire(State->DmaLock);
-        wantDvc = ntasi_spksafe_supervisor_dvc(&State->Supervisor, i);
+        if (State->Prof.Board == NtasiAopBoardJ813) {
+            wantDvc = ntasi_t8142_dvc_for_ceiling(State->Sgv2.granted_ceiling_cdb,
+                                                  State->EffectiveDvcFloor);
+        } else {
+            wantDvc = ntasi_spksafe_supervisor_dvc(&State->Supervisor, i);
+        }
         WdfSpinLockRelease(State->DmaLock);
         wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
 
         if (ntasi_tas2764_build_output_enable_script(wantDvc, script,
                                                      RTL_NUMBER_OF(script), &count) !=
             NTASI_TAS2764_OK) {
+            WdfSpinLockAcquire(State->DmaLock);
+            ntasi_sgv2_on_hard_fault(&State->Sgv2);
+            WdfSpinLockRelease(State->DmaLock);
             T8152EmergencyDropSdz(State, "amp output-enable script failed");
             return STATUS_INTERNAL_ERROR;
         }
         status = T8152AmpRunScript(State, i, script, count);
         if (!NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(State->DmaLock);
+            ntasi_sgv2_on_hard_fault(&State->Sgv2);
+            WdfSpinLockRelease(State->DmaLock);
             T8152EmergencyDropSdz(State, "amp output-enable I2C write failed");
             return status;
+        }
+        if (State->Prof.Board == NtasiAopBoardJ813) {
+            status = T8152VerifyDvc(State, i, wantDvc);
+            if (!NT_SUCCESS(status))
+                return status;
         }
         State->AmpDvcCurrent[i] = wantDvc;
     }
@@ -2663,6 +2840,70 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
     State->AmpsOutputActive = TRUE;
     T8152_LOG(DPFLTR_INFO_LEVEL, "%ux SN012776 entered ACTIVE (DVC0=%u)", State->Prof.AmpCount,
               State->AmpDvcCurrent[0]);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Synchronize J813 SN012776 hardware state (MUTE vs ACTIVE + DVC ceiling)
+ * with the speakerguardd v2 interlock. Caller holds CtrlLock at PASSIVE_LEVEL.
+ */
+static NTSTATUS T8152Sgv2SyncHardwareLocked(PNTASI_AOP_T8152_STATE State)
+{
+    ULONGLONG now;
+    BOOLEAN audible;
+    BOOLEAN hardFault;
+    UCHAR wantDvc;
+    ULONG i;
+
+    if (State == NULL || State->Prof.Board != NtasiAopBoardJ813 ||
+        !State->AmpsReady || !State->AmpsSdzHigh)
+        return STATUS_SUCCESS;
+
+    now = T8152Now100ns();
+    WdfSpinLockAcquire(State->DmaLock);
+    (VOID)ntasi_sgv2_tick(&State->Sgv2, now);
+    hardFault = (State->Sgv2.hard_fault || State->Supervisor.tripped) ? TRUE : FALSE;
+    audible = (!hardFault &&
+               T8152SpeakerOutputPermitted(State) &&
+               ntasi_sgv2_audible_permitted(&State->Sgv2, now))
+                  ? TRUE : FALSE;
+    wantDvc = ntasi_t8142_dvc_for_ceiling(State->Sgv2.granted_ceiling_cdb,
+                                          State->EffectiveDvcFloor);
+    WdfSpinLockRelease(State->DmaLock);
+
+    if (hardFault || State->NeedEmergencyCutoff) {
+        T8152EmergencyDropSdz(State, "speakerguardd v2 hard fault");
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+
+    if (State->SpeakerRenderRunning && State->AmpsSenseArmed && audible) {
+        if (!State->AmpsOutputActive) {
+            return T8152AmpsEnterActive(State);
+        }
+        for (i = 0u; i < State->Prof.AmpCount; i++) {
+            if (wantDvc != State->AmpDvcCurrent[i]) {
+                NTSTATUS wStatus = T8152AmpWriteReg(State,
+                                                    State->Prof.Amps[i].i2c_addr,
+                                                    NTASI_TAS2764_REG_DVC, wantDvc);
+                if (NT_SUCCESS(wStatus))
+                    wStatus = T8152VerifyDvc(State, i, wantDvc);
+                if (!NT_SUCCESS(wStatus)) {
+                    WdfSpinLockAcquire(State->DmaLock);
+                    ntasi_sgv2_on_hard_fault(&State->Sgv2);
+                    WdfSpinLockRelease(State->DmaLock);
+                    T8152EmergencyDropSdz(State, "DVC update I2C failure");
+                    return STATUS_IO_DEVICE_ERROR;
+                }
+                State->AmpDvcCurrent[i] = wantDvc;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
+    if (State->AmpsOutputActive) {
+        return T8152AmpsEnterMuteWithSense(State);
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2814,40 +3055,59 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         }
     }
 
-    /* Run speaker safety lease watchdog tick right here too! */
-    if (st->AmpsReady && (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
+    /* Run speaker safety / speakerguardd v2 lease watchdog tick right here too! */
+    if (st->Prof.Board == NtasiAopBoardJ813) {
+        (VOID)ntasi_sgv2_tick(&st->Sgv2, now100ns);
+        if ((st->Supervisor.tripped || st->Sgv2.hard_fault) && st->AmpsSdzHigh) {
+            ntasi_sgv2_on_hard_fault(&st->Sgv2);
+            T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
+        }
+    } else if (st->AmpsReady && (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
         (VOID)ntasi_spksafe_supervisor_tick(&st->Supervisor, now100ns);
         if (st->Supervisor.tripped && st->AmpsSdzHigh) {
             T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
         }
     }
 
-    /* 3. Speaker playback (admac_base_ns TX1) */
+    /* 3. Speaker playback (admac_base_ns TX1/TX0) */
     if (st->ChSpkr.Active) {
         done = T8152DrainReportsLocked(st, &st->ChSpkr);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChSpkr.NextCompleteIdx;
             PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)slot * st->ChSpkr.PeriodBytes;
-            BOOLEAN permitted = T8152SpeakerOutputPermitted(st) &&
-                                st->AmpsOutputActive &&
-                                ntasi_spksafe_render_permitted(&st->Supervisor, now100ns);
+            BOOLEAN permitted;
+
+            if (st->Prof.Board == NtasiAopBoardJ813) {
+                permitted = T8152SpeakerOutputPermitted(st) &&
+                            st->AmpsOutputActive &&
+                            !st->Supervisor.tripped &&
+                            ntasi_sgv2_audible_permitted(&st->Sgv2, now100ns);
+            } else {
+                permitted = T8152SpeakerOutputPermitted(st) &&
+                            st->AmpsOutputActive &&
+                            ntasi_spksafe_render_permitted(&st->Supervisor, now100ns);
+            }
 
             if (permitted && st->StreamHooks[NtasiT8152StreamSpkr] != NULL) {
                 ULONG produced = AppleAopT8152AcxFetchRenderLocked(
                     st->StreamHooks[NtasiT8152StreamSpkr], ptr,
                     NTASI_T8152_SPKR_PERIOD_FRAMES, NtasiT8152StreamSpkr);
+                st->SpeakerFramesWritten += produced;
                 if (produced < NTASI_T8152_SPKR_PERIOD_FRAMES) {
                     RtlZeroMemory(ptr + (SIZE_T)produced * st->Prof.SpkrFrameBytes,
                                   (SIZE_T)(NTASI_T8152_SPKR_PERIOD_FRAMES - produced) *
                                       st->Prof.SpkrFrameBytes);
+                    st->SpeakerUnderruns++;
                 }
             } else {
                 /* Even when muted (safe dry-run), advance ACX client packets cleanly
-                 * so apps don't stall, while writing strict digital silence to DMA! */
+                 * so apps and sgv2_apo.dll don't stall, while writing strict digital silence! */
                 if (st->StreamHooks[NtasiT8152StreamSpkr] != NULL) {
                     (VOID)AppleAopT8152AcxFetchRenderLocked(
                         st->StreamHooks[NtasiT8152StreamSpkr], ptr,
                         NTASI_T8152_SPKR_PERIOD_FRAMES, NtasiT8152StreamSpkr);
+                    if (st->SpeakerRenderRunning)
+                        st->SpeakerAuthDenied++;
                 }
                 RtlZeroMemory(ptr, st->ChSpkr.PeriodBytes);
             }
@@ -2964,11 +3224,16 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
         }
 
         WdfSpinLockAcquire(st->DmaLock);
-        trippedNow = st->Supervisor.tripped ? TRUE : FALSE;
+        trippedNow = (st->Supervisor.tripped || st->Sgv2.hard_fault) ? TRUE : FALSE;
+        if (trippedNow && st->Prof.Board == NtasiAopBoardJ813)
+            ntasi_sgv2_on_hard_fault(&st->Sgv2);
         WdfSpinLockRelease(st->DmaLock);
 
         if (trippedNow || st->NeedEmergencyCutoff) {
             T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
+        } else if (st->Prof.Board == NtasiAopBoardJ813) {
+            /* J813: speakerguardd v2 owns MUTE <-> ACTIVE and DVC ceiling. */
+            (VOID)T8152Sgv2SyncHardwareLocked(st);
         } else if (st->SpeakerRenderRunning && T8152SpeakerOutputPermitted(st)) {
             BOOLEAN armed = FALSE;
 
@@ -3310,7 +3575,7 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
 
     case NtasiT8152StreamSpkr: {
         if (!State->SvcSpkr.Attached || !State->AmpsReady || !State->AmpsSdzHigh ||
-            State->Supervisor.tripped) {
+            State->Supervisor.tripped || State->Sgv2.hard_fault) {
             status = STATUS_DEVICE_NOT_READY;
             break;
         }
@@ -3388,6 +3653,9 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
                 }
             }
             if (State->Supervisor.tripped) {
+                WdfSpinLockAcquire(State->DmaLock);
+                ntasi_sgv2_on_hard_fault(&State->Sgv2);
+                WdfSpinLockRelease(State->DmaLock);
                 T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
                 status = STATUS_IO_DEVICE_ERROR;
                 goto fail_spkr_pwrd;
@@ -3395,8 +3663,8 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         }
 
         /* 3. Bring amps SHUTDOWN -> MUTE (I/V sense ON, DVC = 0xC8).
-         * Watchdog will transition MUTE -> ACTIVE ONLY if SpeakerAudible == 1,
-         * BOP_VALID == 1, and AppleSpeakerSafetyCore arms cleanly! */
+         * J804: AppleSpeakerSafetyCore arms and unmutes; J813: speakerguardd v2
+         * lease gates MUTE -> ACTIVE (sync right away if lease is already held). */
         status = T8152AmpsEnterMuteWithSense(State);
         if (!NT_SUCCESS(status)) {
             State->StreamDiag[7] = 0x304u;
@@ -3426,6 +3694,9 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
                 }
             }
             if (State->Supervisor.tripped) {
+                WdfSpinLockAcquire(State->DmaLock);
+                ntasi_sgv2_on_hard_fault(&State->Sgv2);
+                WdfSpinLockRelease(State->DmaLock);
                 T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
                 status = STATUS_IO_DEVICE_ERROR;
                 goto fail_spkr_pwrd;
@@ -3437,6 +3708,8 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         WdfSpinLockRelease(State->DmaLock);
 
         State->SvcSpkr.Running = TRUE;
+        if (State->Prof.Board == NtasiAopBoardJ813)
+            (VOID)T8152Sgv2SyncHardwareLocked(State);
         break;
 
     fail_spkr_pwrd:
@@ -3584,6 +3857,9 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
                 }
             }
             if (realFault) {
+                WdfSpinLockAcquire(State->DmaLock);
+                ntasi_sgv2_on_hard_fault(&State->Sgv2);
+                WdfSpinLockRelease(State->DmaLock);
                 T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
             }
         }
@@ -4072,8 +4348,10 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     if ((st->Handoff.flags & J804_AUDIO_FLAG_JACK_READY) != 0u)
         (VOID)T8152JackInit(st);
 
-    /* Probe & init 6x SN012776 on I2C3 + AppleSpeakerSafetyCore (non-fatal to mics/jack). */
+    /* Probe & init SN012776 amps on I2C3 + live ADT identity for speakerguardd v2. */
     st->Stage = 6u;
+    ntasi_sgv2_init(&st->Sgv2);
+    T8152ReadAdtIdentity(st);
     if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u)
         (VOID)T8152AmpsInit(st);
 
@@ -4124,12 +4402,28 @@ fail:
     return status;
 }
 
+VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter)
+{
+    PNTASI_AOP_T8152_STATE st = (Adapter != NULL) ? Adapter->T8152 : NULL;
+
+    if (st == NULL)
+        return;
+
+    WdfSpinLockAcquire(st->DmaLock);
+    ntasi_sgv2_on_resume(&st->Sgv2);
+    WdfSpinLockRelease(st->DmaLock);
+}
+
 VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter)
 {
     PNTASI_AOP_T8152_STATE st = (Adapter != NULL) ? Adapter->T8152 : NULL;
 
     if (st == NULL)
         return;
+
+    WdfSpinLockAcquire(st->DmaLock);
+    ntasi_sgv2_on_resume(&st->Sgv2);
+    WdfSpinLockRelease(st->DmaLock);
 
     AppleAopT8152StreamStop(st, NtasiT8152StreamSpkr);
     AppleAopT8152StreamStop(st, NtasiT8152StreamCout);
@@ -4565,4 +4859,315 @@ NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
     }
     WdfWaitLockRelease(State->CtrlLock);
     return STATUS_SUCCESS;
+}
+
+/* ======================================================================== */
+/*  speakerguardd v2 Windows Kernel Interlock (IOCTL 0x810..0x816)          */
+/* ======================================================================== */
+
+C_ASSERT(sizeof(NTASI_MCA_SGV2_INFO) == 496u);
+C_ASSERT(sizeof(NTASI_MCA_SGV2_PROFILE_PROVISION) == 32u);
+C_ASSERT(sizeof(NTASI_MCA_SGV2_CROSSOVER_REQ) == 16u);
+C_ASSERT(sizeof(NTASI_MCA_SGV2_LEASE_REQ) == 24u);
+C_ASSERT(sizeof(NTASI_MCA_SGV2_LEASE_RESP) == 24u);
+
+static NTSTATUS T8152Sgv2StatusToNt(int Rc)
+{
+    switch (Rc) {
+    case NTASI_SGV2_OK:                return STATUS_SUCCESS;
+    case NTASI_SGV2_ERR_ARGUMENT:      return STATUS_INVALID_PARAMETER;
+    case NTASI_SGV2_ERR_BUSY:          return STATUS_SHARING_VIOLATION;
+    case NTASI_SGV2_ERR_NOT_OWNER:     return STATUS_ACCESS_DENIED;
+    case NTASI_SGV2_ERR_LAPSED:        return STATUS_IO_TIMEOUT;
+    case NTASI_SGV2_ERR_FAULT:         return STATUS_DEVICE_HARDWARE_ERROR;
+    case NTASI_SGV2_ERR_NOT_PROVISIONED:
+                                       return STATUS_DEVICE_NOT_READY;
+    default:                           return STATUS_UNSUCCESSFUL;
+    }
+}
+
+VOID AppleAopT8152Sgv2OnFileClose(PNTASI_AOP_T8152_STATE State, uintptr_t OwnerToken)
+{
+    BOOLEAN revoked = FALSE;
+
+    if (State == NULL || OwnerToken == 0u)
+        return;
+
+    WdfSpinLockAcquire(State->DmaLock);
+    revoked = ntasi_sgv2_on_owner_close(&State->Sgv2, OwnerToken) ? TRUE : FALSE;
+    WdfSpinLockRelease(State->DmaLock);
+
+    if (revoked && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WdfWaitLockAcquire(State->CtrlLock, NULL);
+        (VOID)T8152Sgv2SyncHardwareLocked(State);
+        WdfWaitLockRelease(State->CtrlLock);
+    }
+}
+
+NTSTATUS AppleAopT8152Sgv2GetInfo(PNTASI_AOP_T8152_STATE State, PNTASI_MCA_SGV2_INFO Info)
+{
+    ULONGLONG now;
+    ULONG i;
+
+    if (State == NULL || Info == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    /* Refresh SpeakerAudible at PASSIVE_LEVEL so a registry toggle is visible immediately. */
+    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
+    State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
+
+    now = T8152Now100ns();
+    RtlZeroMemory(Info, sizeof(*Info));
+    Info->Version = NTASI_MCA_SGV2_VERSION;
+    Info->Size = sizeof(*Info);
+
+    if (State->AdtBoardValid) {
+        RtlCopyMemory(Info->Board, State->AdtBoard, NTASI_MCA_SGV2_BOARD_LEN);
+        Info->BoardValid = 1u;
+    }
+    if (State->AdtUnitIdValid) {
+        RtlCopyMemory(Info->UnitIdSha256, State->AdtUnitIdSha256,
+                      NTASI_MCA_SGV2_UNIT_ID_LEN);
+        Info->UnitIdValid = 1u;
+    }
+    Info->SpeakerId = State->AdtSpeakerId;
+    Info->SpeakerIdValid = State->AdtSpeakerIdValid ? 1u : 0u;
+
+    Info->AmpFamily = NTASI_MCA_SGV2_AMP_SN012776;
+    Info->AmpCount = State->Prof.AmpCount;
+    Info->AmpProbeMask = State->AmpProbeMask;
+    Info->Channels = State->Prof.SpkrSlots;
+    Info->SampleRate = 48000u;
+    Info->HardwareReady = (State->Parent != NULL && State->Parent->HardwareReady) ? 1u : 0u;
+    Info->AmpsInitialised = State->AmpsReady ? 1u : 0u;
+    Info->AmpsOutputActive = State->AmpsOutputActive ? 1u : 0u;
+    Info->RenderPortConnected = State->AmpsOutputActive ? 1u : 0u;
+    Info->SpeakerAudibleOptIn = T8152SpeakerOutputPermitted(State) ? 1u : 0u;
+    Info->DvcFloorRaw = State->EffectiveDvcFloor;
+    Info->DvcLockedRaw = NTASI_TAS2764_DVC_LOCKED;
+    Info->AmpGainCeilingRaw = State->AmpGainMax;
+
+    WdfSpinLockAcquire(State->DmaLock);
+    ntasi_sgv2_set_audible_opt_in(&State->Sgv2, Info->SpeakerAudibleOptIn != 0u);
+    (VOID)ntasi_sgv2_tick(&State->Sgv2, now);
+
+    Info->RenderPermitted =
+        (State->AmpsReady && State->AmpsSdzHigh && !State->Supervisor.tripped &&
+         !State->Sgv2.hard_fault) ? 1u : 0u;
+    Info->StreamDemand = State->SpeakerRenderRunning ? 1u : 0u;
+    Info->OwnerConnected = (State->Sgv2.owner_token != 0u) ? 1u : 0u;
+    Info->LeaseActive = ntasi_sgv2_render_lease_valid(&State->Sgv2, now) ? 1u : 0u;
+    Info->LeaseAudible = ntasi_sgv2_audible_permitted(&State->Sgv2, now) ? 1u : 0u;
+    Info->LeaseLapsed = State->Sgv2.lease_lapsed ? 1u : 0u;
+    Info->LeaseRemainingMs = ntasi_sgv2_remaining_ms(&State->Sgv2, now);
+    Info->CrossoverDeclared = State->Sgv2.crossover_declared ? 1u : 0u;
+    Info->AtspProvisioned = State->Sgv2.atsp_provisioned ? 1u : 0u;
+    Info->HardFaultLatched =
+        (State->Supervisor.tripped || State->Sgv2.hard_fault || !State->AmpsSdzHigh) ? 1u : 0u;
+    Info->ProvisionedCrc = State->Sgv2.provisioned_crc;
+    Info->GrantedCeilingCdb = State->Sgv2.granted_ceiling_cdb;
+    Info->RenewCount = State->Sgv2.renew_count;
+    Info->ReleaseCount = State->Sgv2.release_count;
+    Info->LapseCount = State->Sgv2.lapse_count;
+    Info->RenderFramesWritten = State->SpeakerFramesWritten;
+    Info->RenderAuthDenied = State->SpeakerAuthDenied;
+    Info->RenderUnderruns = State->SpeakerUnderruns;
+    WdfSpinLockRelease(State->DmaLock);
+
+    for (i = 0u; i < State->Prof.AmpCount && i < NTASI_MCA_SGV2_MAX_AMPS; i++) {
+        PNTASI_MCA_SGV2_AMP_STATUS a = &Info->Amps[i];
+        ULONG gainRaw = (State->AmpGainReadback[i] & NTASI_TAS2764_CHNL_0_GAIN_MASK) >>
+                        NTASI_TAS2764_CHNL_0_GAIN_SHIFT;
+        ULONG dvcRaw = State->AmpDvcCurrent[i];
+        ULONG ceilDvc = ntasi_t8142_dvc_for_ceiling(Info->GrantedCeilingCdb,
+                                                    State->EffectiveDvcFloor);
+
+        a->Index = i;
+        a->Probed = ((State->AmpProbeMask >> i) & 1u) ? 1u : 0u;
+        a->GainRaw = gainRaw;
+        a->GainCentiDb = 1100 + (LONG)(gainRaw * 50u);
+        a->GainStepCentiDb = 50;
+        a->DvcRaw = dvcRaw;
+        a->DvcStepCentiDb = 50;
+        a->DvcCeilingCentiDb = -(LONG)(ceilDvc * 50u);
+        a->DvcCentiDb = (dvcRaw >= NTASI_TAS2764_DVC_LOCKED)
+                            ? NTASI_MCA_SGV2_DVC_MUTED_CDB
+                            : -(LONG)(dvcRaw * 50u);
+        a->LatchedFaultBits = State->AmpLastFault[i];
+        a->TempRaw = State->AmpDieTempRaw[i];
+        a->GroupOff = State->AmpsSdzHigh ? 0u : 1u;
+    }
+
+    WdfWaitLockRelease(State->CtrlLock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleAopT8152Sgv2Acquire(PNTASI_AOP_T8152_STATE State, uintptr_t OwnerToken)
+{
+    int rc;
+
+    if (State == NULL || OwnerToken == 0u)
+        return STATUS_INVALID_HANDLE;
+
+    WdfSpinLockAcquire(State->DmaLock);
+    rc = ntasi_sgv2_acquire(&State->Sgv2, OwnerToken);
+    WdfSpinLockRelease(State->DmaLock);
+    return T8152Sgv2StatusToNt(rc);
+}
+
+NTSTATUS AppleAopT8152Sgv2ProvisionProfile(PNTASI_AOP_T8152_STATE State,
+                                          uintptr_t OwnerToken,
+                                          const NTASI_MCA_SGV2_PROFILE_PROVISION *Prov)
+{
+    NTSTATUS status;
+
+    if (State == NULL || Prov == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (OwnerToken == 0u)
+        return STATUS_INVALID_HANDLE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    if (Prov->Version != NTASI_MCA_SGV2_VERSION ||
+        Prov->Size != sizeof(*Prov) ||
+        Prov->ParamsCrc == 0u ||
+        Prov->Channels != State->Prof.SpkrSlots ||
+        Prov->SampleRate != 48000u ||
+        (Prov->UnitKind != NTASI_MCA_SGV2_UNIT_ATSP &&
+         Prov->UnitKind != NTASI_MCA_SGV2_UNIT_SPP3 &&
+         Prov->UnitKind != NTASI_MCA_SGV2_UNIT_LSM2)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->AdtBoardValid &&
+        RtlCompareMemory(Prov->Board, State->AdtBoard, NTASI_MCA_SGV2_BOARD_LEN) !=
+            NTASI_MCA_SGV2_BOARD_LEN) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    WdfSpinLockAcquire(State->DmaLock);
+    if (State->Sgv2.owner_token != 0u &&
+        !ntasi_sgv2_is_owner(&State->Sgv2, OwnerToken)) {
+        status = STATUS_ACCESS_DENIED;
+    } else if (State->Sgv2.lease_active || State->AmpsOutputActive) {
+        status = STATUS_SHARING_VIOLATION;
+    } else {
+        ntasi_sgv2_set_provisioned(&State->Sgv2, Prov->ParamsCrc, true);
+        State->Sgv2ProvisionedUnit = Prov->UnitKind;
+        status = STATUS_SUCCESS;
+    }
+    WdfSpinLockRelease(State->DmaLock);
+    WdfWaitLockRelease(State->CtrlLock);
+    return status;
+}
+
+NTSTATUS AppleAopT8152Sgv2SetCrossover(PNTASI_AOP_T8152_STATE State,
+                                      uintptr_t OwnerToken,
+                                      const NTASI_MCA_SGV2_CROSSOVER_REQ *Req)
+{
+    int rc;
+
+    if (State == NULL || Req == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (OwnerToken == 0u)
+        return STATUS_INVALID_HANDLE;
+    if (Req->Version != NTASI_MCA_SGV2_VERSION || Req->Size != sizeof(*Req))
+        return STATUS_INVALID_PARAMETER;
+
+    WdfSpinLockAcquire(State->DmaLock);
+    rc = ntasi_sgv2_set_crossover(&State->Sgv2, OwnerToken,
+                                  (Req->Declared != 0u) ? true : false);
+    WdfSpinLockRelease(State->DmaLock);
+    return T8152Sgv2StatusToNt(rc);
+}
+
+NTSTATUS AppleAopT8152Sgv2RenewLease(PNTASI_AOP_T8152_STATE State,
+                                    uintptr_t OwnerToken,
+                                    const NTASI_MCA_SGV2_LEASE_REQ *Req,
+                                    PNTASI_MCA_SGV2_LEASE_RESP Resp)
+{
+    ULONGLONG now;
+    int rc;
+    NTSTATUS status;
+    NTSTATUS syncStatus;
+
+    if (State == NULL || Req == NULL || Resp == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (OwnerToken == 0u)
+        return STATUS_INVALID_HANDLE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Req->Version != NTASI_MCA_SGV2_VERSION || Req->Size != sizeof(*Req))
+        return STATUS_INVALID_PARAMETER;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    /* Re-read SpeakerAudible opt-in at PASSIVE_LEVEL so live changes take effect cleanly. */
+    State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
+
+    WdfSpinLockAcquire(State->DmaLock);
+    ntasi_sgv2_set_audible_opt_in(&State->Sgv2,
+                                  T8152SpeakerOutputPermitted(State) != FALSE);
+    now = T8152Now100ns();
+    rc = ntasi_sgv2_renew(
+        &State->Sgv2, OwnerToken, now, Req->LeaseMs,
+        ((Req->Flags & NTASI_MCA_SGV2_LEASE_FLAG_AUDIBLE) != 0u) ? true : false,
+        Req->ParamsCrc, Req->CeilingCentiDb);
+    status = T8152Sgv2StatusToNt(rc);
+    WdfSpinLockRelease(State->DmaLock);
+
+    syncStatus = T8152Sgv2SyncHardwareLocked(State);
+    if (!NT_SUCCESS(status)) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return status;
+    }
+    if (!NT_SUCCESS(syncStatus)) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return syncStatus;
+    }
+
+    WdfSpinLockAcquire(State->DmaLock);
+    now = T8152Now100ns();
+    RtlZeroMemory(Resp, sizeof(*Resp));
+    Resp->Version = NTASI_MCA_SGV2_VERSION;
+    Resp->Size = sizeof(*Resp);
+    Resp->LeaseActive = ntasi_sgv2_render_lease_valid(&State->Sgv2, now) ? 1u : 0u;
+    Resp->LeaseAudible = ntasi_sgv2_audible_permitted(&State->Sgv2, now) ? 1u : 0u;
+    Resp->LeaseRemainingMs = ntasi_sgv2_remaining_ms(&State->Sgv2, now);
+    Resp->ActiveCeilingCentiDb = Resp->LeaseAudible
+        ? -(LONG)(ntasi_t8142_dvc_for_ceiling(State->Sgv2.granted_ceiling_cdb,
+                                              State->EffectiveDvcFloor) * 50u)
+        : NTASI_MCA_SGV2_DVC_MUTED_CDB;
+    WdfSpinLockRelease(State->DmaLock);
+
+    WdfWaitLockRelease(State->CtrlLock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleAopT8152Sgv2ReleaseLease(PNTASI_AOP_T8152_STATE State, uintptr_t OwnerToken)
+{
+    int rc;
+    NTSTATUS status;
+
+    if (State == NULL || OwnerToken == 0u)
+        return STATUS_INVALID_HANDLE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    WdfSpinLockAcquire(State->DmaLock);
+    rc = ntasi_sgv2_release(&State->Sgv2, OwnerToken);
+    WdfSpinLockRelease(State->DmaLock);
+    status = T8152Sgv2StatusToNt(rc);
+    if (NT_SUCCESS(status)) {
+        (VOID)T8152Sgv2SyncHardwareLocked(State);
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+    return status;
 }

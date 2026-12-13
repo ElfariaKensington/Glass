@@ -283,7 +283,9 @@ static void test_j813_amps(void)
     }
 
     assert(!ntasi_t8142_speaker_output_permitted(0u, true));
-    assert(!ntasi_t8142_speaker_output_permitted(1u, true));
+    assert(ntasi_t8142_speaker_output_permitted(1u, true));
+    assert(!ntasi_t8142_speaker_output_permitted(1u, false));
+    assert(!ntasi_t8142_speaker_output_permitted(2u, true));
     assert(!ntasi_t8142_speaker_output_permitted(0xFFFFFFFFu, true));
 }
 

@@ -78,6 +78,7 @@ sources=(
     "$driver/../AppleMcaAudio/AppleTas2764Core.c"
     "$driver/../AppleMcaAudio/AppleCs42l84Core.c"
     "$driver/../AppleMcaAudio/AppleSpeakerSafetyCore.c"
+    "$driver/../AppleMcaAudio/AppleMcaSgv2Core.c"
 )
 objects=()
 for source in $sources; do

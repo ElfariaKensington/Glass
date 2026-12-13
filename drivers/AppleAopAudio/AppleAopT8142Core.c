@@ -233,9 +233,44 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
 
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid)
 {
-    (void)speaker_audible_reg;
-    (void)bop_valid;
-    return false;
+    /* Exactly 1: a stray nonzero DWORD (0xFFFFFFFF, a typo) is not consent. */
+    return speaker_audible_reg == 1u && bop_valid;
+}
+
+uint8_t ntasi_t8142_dvc_for_ceiling(int32_t ceiling_cdb, uint32_t dvc_floor)
+{
+    uint32_t min_dvc = ntasi_t8152_clamp_dvc(0u, dvc_floor);
+    uint32_t steps;
+
+    if (ceiling_cdb >= 0)
+        return (uint8_t)min_dvc;
+    if (ceiling_cdb <= -10000)
+        return (uint8_t)NTASI_TAS2764_DVC_LOCKED;
+
+    /* Round toward quieter attenuation (ceiling division by 50 cdB/step). */
+    steps = (uint32_t)((-ceiling_cdb + 49) / 50);
+    if (steps < min_dvc)
+        steps = min_dvc;
+    if (steps > NTASI_TAS2764_DVC_LOCKED)
+        steps = NTASI_TAS2764_DVC_LOCKED;
+    return (uint8_t)steps;
+}
+
+void ntasi_t8142_convert_4ch_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,
+                                            size_t frames, uint32_t src_bits)
+{
+    size_t f;
+    uint32_t bytes = src_bits / 8u;
+
+    if (src == NULL || dst_4ch_s32 == NULL || (bytes != 2u && bytes != 3u && bytes != 4u))
+        return;
+    for (f = 0u; f < frames; f++) {
+        /* Reuse the verified S24_LE conversion 2 samples at a time: (LW, RW) then (LT, RT). */
+        const uint8_t *frame = src + f * 4u * bytes;
+        ntasi_t8152_convert_to_cout_frames(frame, dst_4ch_s32 + f * 4u, 1u, src_bits);
+        ntasi_t8152_convert_to_cout_frames(frame + 2u * bytes, dst_4ch_s32 + f * 4u + 2u, 1u,
+                                           src_bits);
+    }
 }
 
 void ntasi_t8142_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,

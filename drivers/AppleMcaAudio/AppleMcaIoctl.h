@@ -98,6 +98,19 @@
 #define IOCTL_NTASI_MCA_SGV2_RELEASE_LEASE                                               \
     CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x815, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/*
+ * Register a verified non-ATSP protection profile (e.g. LSM2 or SPP3 running
+ * in userspace sgv2_apo.dll on J813 AppleAopAudio) with the kernel interlock.
+ * Binds Board, ParamsCrc, UnitKind, Channels, and SampleRate; refused while
+ * a lease is active or amplifiers are unmuted.
+ */
+#define IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE                                           \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x816, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define NTASI_MCA_SGV2_UNIT_ATSP          1u
+#define NTASI_MCA_SGV2_UNIT_SPP3          2u
+#define NTASI_MCA_SGV2_UNIT_LSM2          3u
+
 #define NTASI_MCA_SGV2_VERSION            1u
 #define NTASI_MCA_SGV2_MAX_AMPS           6u
 #define NTASI_MCA_SGV2_BOARD_LEN          8u
@@ -195,6 +208,16 @@ typedef struct _NTASI_MCA_SGV2_ATSP_PROVISION {
     ULONG GainLinkAll;
     NTASI_MCA_SGV2_ATSP_SLOT Slots[2];
 } NTASI_MCA_SGV2_ATSP_PROVISION, *PNTASI_MCA_SGV2_ATSP_PROVISION;
+
+typedef struct _NTASI_MCA_SGV2_PROFILE_PROVISION {
+    ULONG Version;
+    ULONG Size;
+    UCHAR Board[NTASI_MCA_SGV2_BOARD_LEN];
+    ULONG ParamsCrc;
+    ULONG UnitKind;
+    ULONG Channels;
+    ULONG SampleRate;
+} NTASI_MCA_SGV2_PROFILE_PROVISION, *PNTASI_MCA_SGV2_PROFILE_PROVISION;
 
 typedef struct _NTASI_MCA_SGV2_CROSSOVER_REQ {
     ULONG Version;

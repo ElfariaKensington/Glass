@@ -217,14 +217,25 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
                                       size_t capacity, size_t *out_count);
 
 /*
- * The J813 speaker output gate. AppleSpeakerSafetyCore models J804's six
- * speakers and twelve sense words; J813 has four and eight, and no J813
- * thermal model is validated. Until one is, nothing opens this gate: the
- * amps stay in MUTE (DVC 0xc8) with sense armed whatever SpeakerAudible says.
+ * The J813 speaker authorisation gate: SpeakerAudible must be exactly 1 and
+ * the ADT's bop-config must have reached the amps. This is only the opt-in
+ * half; hardware output additionally requires an active, non-lapsed audible
+ * speakerguardd v2 lease (AppleMcaSgv2Core) and untripped amp watchdog.
  */
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid);
 
-/* Host stereo PCM (16/24/32-bit) -> 4 x s32 slots L, R, L, R. */
+/*
+ * Convert a speakerguardd v2 ceiling (centi-dB, <= 0, 50 cdB/step on SN012776)
+ * into a raw DVC register value clamped to [max(dvc_floor, DVC_FLOOR), DVC_LOCKED].
+ * Rounds toward quieter attenuation when not an exact 0.5 dB step.
+ */
+uint8_t ntasi_t8142_dvc_for_ceiling(int32_t ceiling_cdb, uint32_t dvc_floor);
+
+/* Host 4-channel PCM (LW, RW, LT, RT; 16/24/32-bit) -> 4 x s32 S24_LE TDM words. */
+void ntasi_t8142_convert_4ch_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,
+                                            size_t frames, uint32_t src_bits);
+
+/* Host stereo PCM (16/24/32-bit) -> 4 x s32 slots L, R, L, R (fallback). */
 void ntasi_t8142_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,
                                         size_t frames, uint32_t src_bits);
 

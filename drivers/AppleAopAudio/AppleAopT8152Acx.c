@@ -7,8 +7,8 @@
  *   1. "Apple Internal Microphones"      (Capture, hpai,  48 kHz 2ch/3ch PCM & Float)
  *   2. "Apple 3.5mm Headphones"          (Render,  cout,  48 kHz 2ch 16/24/32 PCM + ACXJACK)
  *   3. "Apple 3.5mm Headset Microphone"  (Capture, cin,   48 kHz 1ch 16/24/32 PCM + ACXJACK)
- *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch 16/24/32 PCM -> 6ch TDM;
- *                                          J813: 4 slots, "(Muted)", amps never leave MUTE)
+ *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch PCM -> 6ch TDM on J804;
+ *                                          J813: 4ch PCM -> 4ch TDM gated by speakerguardd v2)
  *
  * Pure integer conversion throughout (zero FPU/NEON instructions).
  */
@@ -229,7 +229,10 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
             RtlZeroMemory(dst, (SIZE_T)chunkFrames * slots * sizeof(int32_t));
             Hook->UnderrunFrames += chunkFrames;
         } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_SPKR_SLOTS) {
-            ntasi_t8142_convert_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+            if (Hook->Channels == NTASI_T8142_SPKR_SLOTS)
+                ntasi_t8142_convert_4ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
+            else
+                ntasi_t8142_convert_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
         } else if (Kind == NtasiT8152StreamSpkr) {
             ntasi_t8152_convert_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
         } else {
@@ -316,11 +319,15 @@ static NTSTATUS T8152AddFormat(WDFDEVICE Device, ACXDATAFORMATLIST List,
     return status;
 }
 
-static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND Kind,
+static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
+                                        NTASI_T8152_STREAM_KIND Kind,
                                         ACXDATAFORMATLIST List)
 {
+    WDFDEVICE Device = State->Device;
     NTSTATUS status;
     const DWORD maskStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    const DWORD maskQuad = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
+                           SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
     const DWORD maskTri = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
 
     switch (Kind) {
@@ -337,7 +344,6 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
         break;
 
     case NtasiT8152StreamCout:
-    case NtasiT8152StreamSpkr:
         /* Stereo 48 kHz: 32-bit (24 valid) default, 32-bit (32 valid), 24-bit, 16-bit. */
         status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
         if (NT_SUCCESS(status))
@@ -346,6 +352,28 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
             status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
         if (NT_SUCCESS(status))
             status = T8152AddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, FALSE);
+        break;
+
+    case NtasiT8152StreamSpkr:
+        if (State->Prof.Board == NtasiAopBoardJ813) {
+            /* J813: 4 distinct speaker lanes (LW, RW, LT, RT) fed by sgv2_apo.dll. */
+            status = T8152AddFormat(Device, List, 4u, 32u, 24u, maskQuad, FALSE, TRUE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 4u, 32u, 32u, maskQuad, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 4u, 24u, 24u, maskQuad, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 4u, 16u, 16u, maskQuad, FALSE, FALSE);
+        } else {
+            /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32, 24/24, 16/16. */
+            status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 24u, 24u, maskStereo, FALSE, FALSE);
+            if (NT_SUCCESS(status))
+                status = T8152AddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, FALSE);
+        }
         break;
 
     case NtasiT8152StreamCin:
@@ -365,9 +393,11 @@ static NTSTATUS T8152PopulateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIN
     return status;
 }
 
-static NTSTATUS T8152CreateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND Kind,
+static NTSTATUS T8152CreateFormatList(PNTASI_AOP_T8152_STATE State,
+                                      NTASI_T8152_STREAM_KIND Kind,
                                       ACXDATAFORMATLIST *OutList)
 {
+    WDFDEVICE Device = State->Device;
     ACX_DATAFORMAT_LIST_CONFIG listCfg;
     WDF_OBJECT_ATTRIBUTES attrs;
     ACXDATAFORMATLIST list = NULL;
@@ -380,7 +410,7 @@ static NTSTATUS T8152CreateFormatList(WDFDEVICE Device, NTASI_T8152_STREAM_KIND 
     if (!NT_SUCCESS(status))
         return status;
 
-    status = T8152PopulateFormatList(Device, Kind, list);
+    status = T8152PopulateFormatList(State, Kind, list);
     if (!NT_SUCCESS(status))
         return status;
     *OutList = list;
@@ -778,8 +808,15 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
                                           (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
             return STATUS_NOT_SUPPORTED;
         }
-    } else if (kind == NtasiT8152StreamCout || kind == NtasiT8152StreamSpkr) {
+    } else if (kind == NtasiT8152StreamCout) {
         if (isFloat || channels != 2u || (bits != 16u && bits != 24u && bits != 32u)) {
+            AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
+                                          (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
+            return STATUS_NOT_SUPPORTED;
+        }
+    } else if (kind == NtasiT8152StreamSpkr) {
+        ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? NTASI_T8142_SPKR_SLOTS : 2u;
+        if (isFloat || channels != wantCh || (bits != 16u && bits != 24u && bits != 32u)) {
             AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
                                           (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));
             return STATUS_NOT_SUPPORTED;
@@ -939,7 +976,7 @@ static NTSTATUS T8152CreateOneCircuit(PNTASI_AOP_T8152_STATE State,
     cctx->State = State;
     cctx->Kind = Kind;
 
-    status = T8152CreateFormatList(device, Kind, &fmtList);
+    status = T8152CreateFormatList(State, Kind, &fmtList);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -955,11 +992,16 @@ static NTSTATUS T8152CreateOneCircuit(PNTASI_AOP_T8152_STATE State,
     if (!NT_SUCCESS(status))
         return status;
 
-    /* Populate BOTH the built-in RAW data format list and DEFAULT mode list. */
-    {
+    /*
+     * Populate the built-in RAW data format list on endpoints that do not
+     * require an EFX protection APO.  J813 speakers route through speakerguardd's
+     * DEFAULT-mode EFX APO (matching AppleMcaAcxRender.c), so leaving RAW empty
+     * prevents clients from bypassing the protection APO via RAW mode.
+     */
+    if (!(State->Prof.Board == NtasiAopBoardJ813 && Kind == NtasiT8152StreamSpkr)) {
         ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pins[0]);
         if (rawList != NULL) {
-            status = T8152PopulateFormatList(device, Kind, rawList);
+            status = T8152PopulateFormatList(State, Kind, rawList);
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -1041,8 +1083,6 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     DECLARE_CONST_UNICODE_STRING(nameCout, L"Apple 3.5mm Headphones");
     DECLARE_CONST_UNICODE_STRING(nameCin,  L"Apple 3.5mm Headset Microphone");
     DECLARE_CONST_UNICODE_STRING(nameSpkr, L"Apple Internal Speakers");
-    /* J813: the amps never leave MUTE in this build; say so where users look. */
-    DECLARE_CONST_UNICODE_STRING(nameSpkrMuted, L"Apple Internal Speakers (Muted)");
 
     if (State == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1079,8 +1119,7 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     if (State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
                                        &GUID_APPLE_T8152_SPKR_COMPONENT,
-                                       (State->Prof.Board == NtasiAopBoardJ813) ? &nameSpkrMuted
-                                                                                : &nameSpkr,
+                                       &nameSpkr,
                                        TRUE, &KSNODETYPE_SPEAKER, FALSE,
                                        &State->CircuitSpkr, NULL);
         if (!NT_SUCCESS(status))
