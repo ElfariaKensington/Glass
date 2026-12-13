@@ -900,7 +900,15 @@ enum agxw_g17_ddi_reason {
      * (each saturating); detail = count << 32 | the process id [31:0] (0
      * for a request of no process). The adapter keeps the last one's
      * process id and ordinal (AGXW_PAGING_EVIDENCE_TWINS). */
-    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52
+    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52,
+    /* SUBMIT / JOB_SUBMIT / SERVICE: a failure attributable to one device VM
+     * was confined to it (AgxwLegacyGlobalLose=0, the default) instead of
+     * losing the adapter: the VM is broken (every later submit of it is
+     * refused, so dxgkrnl puts that device in error), the shared job and
+     * every other VM go on. Journalled once per VM; status = the failure,
+     * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
+     * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
+    AGXW_G17_REASON_CONTAINED = 53
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

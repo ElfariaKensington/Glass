@@ -4458,6 +4458,8 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
+/* TRUE once AgxwPrimaryWritesPublishedLocked ran on Set (FALSE for NULL). */
+BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
  * That stage is the admission close for every submit DDI, including deferred

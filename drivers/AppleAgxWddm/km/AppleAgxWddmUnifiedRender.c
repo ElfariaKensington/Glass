@@ -222,6 +222,13 @@ typedef struct _AGXW_G17R_VM {
      * whether the first service pass after it was journaled. */
     UINT JournaledFence;
     BOOLEAN FirstPassJournaled;
+    /* Containment (AgxwLegacyGlobalLose=0): this VM's failure was confined to
+     * it and journalled (CONTAINED, once per VM); and the newest fence of this
+     * VM with a non-final command that reached the firmware, so a refused
+     * later command of it knows whether the GPU wrote through its write set. */
+    BOOLEAN ContainedNoted;
+    BOOLEAN RanFenceValid;
+    UINT RanFence;
     /* 0.51.0.0: per-VM PTE-change vs TLB-flush sequence numbers (DeviceLock). */
     ULONGLONG LastPteChangeSeq;
     ULONGLONG LastTlbFlushSeq;
@@ -442,6 +449,19 @@ typedef struct _AGXW_G17R_STATE {
     uint32_t SharedObjectCount;
     volatile LONG HandOffSwitches; /* persisted as AgxwHandOffSwitches */
     volatile LONG FaultPid;        /* active/inflight owner PID latched on GPU loss */
+    /* Containment: AgxwLegacyGlobalLose (driver key DWORD, default 0). 0: a
+     * failure attributable to one device VM breaks that VM only
+     * (AgxwG17rContainLocked); 1: every such failure loses the adapter, as
+     * before. Persisted with the boot-2 counts: AgxwContainedLoses (VMs
+     * contained), AgxwContainedCommands (accepted commands dropped by a
+     * containment), AgxwGlobalLoses (AgxwG17rLose calls), AgxwContainedLastPid,
+     * AgxwContainedLastSite and the effective AgxwLegacyGlobalLose. */
+    BOOLEAN LegacyGlobalLose;
+    volatile LONG ContainedLoses;
+    volatile LONG ContainedCommands;
+    volatile LONG GlobalLoses;
+    volatile LONG ContainedLastPid;
+    volatile LONG ContainedLastSite;
     /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
     KEVENT WorkRetiredEvent;
     /* Live G17 per-submit performance telemetry (persisted in driver key). */
@@ -1573,14 +1593,16 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
  *   refusals, reason 45); AgxwBindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[12] = {
+    static const PCWSTR names[18] = {
         L"AgxwWalkedSlotsRetired",   L"AgxwWalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
         L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
         L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwNoProducerRefused",
-        L"AgxwBindsDroppedRefused",  L"AgxwPersistRefusedKept",    L"AgxwHandOffSwitches"};
+        L"AgxwBindsDroppedRefused",  L"AgxwPersistRefusedKept",    L"AgxwHandOffSwitches",
+        L"AgxwContainedLoses",       L"AgxwContainedCommands",     L"AgxwGlobalLoses",
+        L"AgxwContainedLastPid",     L"AgxwContainedLastSite",     L"AgxwLegacyGlobalLose"};
     PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
-    ULONG values[12];
+    ULONG values[18];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
@@ -1597,6 +1619,12 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     values[9] = (ULONG)InterlockedCompareExchange(&St->BindsDroppedRefused, 0, 0);
     values[10] = (ULONG)InterlockedCompareExchange(&St->PersistRefusedKept, 0, 0); /* L8 */
     values[11] = (ULONG)InterlockedCompareExchange(&St->HandOffSwitches, 0, 0);
+    values[12] = (ULONG)InterlockedCompareExchange(&St->ContainedLoses, 0, 0);
+    values[13] = (ULONG)InterlockedCompareExchange(&St->ContainedCommands, 0, 0);
+    values[14] = (ULONG)InterlockedCompareExchange(&St->GlobalLoses, 0, 0);
+    values[15] = (ULONG)InterlockedCompareExchange(&St->ContainedLastPid, 0, 0);
+    values[16] = (ULONG)InterlockedCompareExchange(&St->ContainedLastSite, 0, 0);
+    values[17] = St->LegacyGlobalLose ? 1u : 0u;
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -3678,6 +3706,8 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
             st->BoostEffort = value > AGXW_G17_EFFORT_MAX ? AGXW_G17_EFFORT_MAX : value;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwIdleEffortMs", &value))
             st->IdleEffortHoldMs = value > 1000u ? 1000u : value;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwLegacyGlobalLose", &value))
+            st->LegacyGlobalLose = value != 0u;
         /* AgxwReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
@@ -5139,11 +5169,182 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
             (VOID)InterlockedCompareExchange(&St->FaultPid,
                                              (LONG)(ULONG_PTR)proc->OwnerProcessId, 0);
     }
+    (VOID)InterlockedIncrement(&St->GlobalLoses);
     AgxwG17rCaptureFaultVdmLocked(St->Adapter, Job, FALSE);
     AgxwG17rHaltLocked(St, Result, AGXW_G17R_HALT_LOSE);
     (VOID)InterlockedExchange(&St->Lost, 1);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
     AgxwG17rSchedulePersist(St, Job, Result);
+}
+
+/* ---- Containment: one process's failure must not lose the adapter -----------------
+ *
+ * Every client VM shares one job and one TTBAT slot, and AgxwG17rLose powers
+ * the GPU off until reboot (there is no G17 engine reset: AgxwG17RenderTimeout
+ * only confirms the GPU off). Before containment, four failures attributable
+ * to one device reached it: a refused cross-VM drain or hand-off, a driver
+ * object found unmapped in one VM after prepare, command N of a submit
+ * refused after commands 0..N-1 were published, and a queued command refused
+ * at publication. A broken VM also counted as "GPU may use this process's
+ * memory" for ever (AgxwG17RenderProcessInflightLocked), so the next page-
+ * table change of that process waited 11 s and then took the GPU off
+ * (AgxwPagingWalkedIdleWaitLocked), and as "CPU access not ready" for the
+ * whole adapter (AgxwG17RenderCpuAccessReadyLocked).
+ *
+ * Contained, the VM is broken (JobBroken): each later submit of it is refused
+ * with the DDI's one legal rejection, so dxgkrnl puts that device, and only
+ * it, in error. Nothing of it is in flight once its accepted work drained, so
+ * a broken VM no longer counts as busy. The shared job goes on: a refusal
+ * writes nothing to the firmware, and the next hand-off re-verifies every
+ * driver object in the incoming VM.
+ *
+ * Still global (AgxwG17rLose), because nothing here can stop or recover the
+ * shared job without the GPU off: a faulted job or session (firmware crash,
+ * GPU fault, TA fault, retirement that cannot be proven), a TTBAT write the
+ * hardware refused, a TDR, a device whose work does not drain at destroy, a
+ * VidMm change that cut a driver mapping under work in flight, a driver
+ * object of work already in flight found unmapped, and a refused command
+ * whose primary write set cannot be completed through the work that ran.
+ * AgxwLegacyGlobalLose=1 restores the old behaviour everywhere. */
+enum agxw_g17r_contain_site {
+    AGXW_G17R_CONTAIN_HANDOFF = 1,    /* hand-off to the VM refused (TTBAT roots, rebind, objects) */
+    AGXW_G17R_CONTAIN_OBJECTS = 2,    /* a new driver object not mapped in the VM after prepare */
+    AGXW_G17R_CONTAIN_MULTI = 3,      /* command N of a submit refused after 0..N-1 published */
+    AGXW_G17R_CONTAIN_DRAIN = 4,      /* a queued command refused at the cross-VM drain */
+    AGXW_G17R_CONTAIN_REFILL = 5,     /* a queued command refused at the same-VM refill */
+    AGXW_G17R_CONTAIN_VM_PENDING = 6  /* a queued command refused at the per-VM drain */
+};
+
+/* DeviceLock held: the session and the shared job are healthy, so a failure
+ * can be confined to one VM. FALSE under AgxwLegacyGlobalLose. */
+static BOOLEAN AgxwG17rContainableLocked(AGXW_G17R_STATE *St, const struct agxw_g17_job *Job)
+{
+    return !St->LegacyGlobalLose && St->Boot != NULL && St->Boot->running &&
+           !St->Boot->faulted && (Job == NULL || !Job->faulted) &&
+           (St->SharedJob == NULL || !St->SharedJob->faulted) &&
+           InterlockedCompareExchange(&St->Lost, 0, 0) == 0 &&
+           InterlockedCompareExchange(&St->TimeoutPending, 0, 0) == 0 &&
+           (St->Adapter == NULL ||
+            InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) == 0);
+}
+
+/* DeviceLock held: break Vm (NULL: a queued command of a VM that is gone),
+ * count, latch its process and journal once per VM. Dropped: an accepted
+ * command will never run. */
+static VOID AgxwG17rContainLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
+                                  ULONG Site, LONG Result, UINT Fence, BOOLEAN Dropped)
+{
+    if (Dropped)
+        (VOID)InterlockedIncrement(&St->ContainedCommands);
+    if (Vm == NULL)
+        return;
+    Vm->JobBroken = TRUE;
+    if (Vm->ContainedNoted)
+        return;
+    Vm->ContainedNoted = TRUE;
+    {
+        const LONG count = InterlockedIncrement(&St->ContainedLoses);
+        PAGXW_PROCESS proc = (PAGXW_PROCESS)Vm->Process;
+
+        if (proc != NULL && proc->Magic == AGXW_PROCESS_MAGIC)
+            (VOID)InterlockedExchange(&St->ContainedLastPid,
+                                      (LONG)(ULONG_PTR)proc->OwnerProcessId);
+        (VOID)InterlockedExchange(&St->ContainedLastSite, (LONG)((Site << 8) | (Slot & 0xffu)));
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_CONTAINED, Result,
+                       AGXW_G17R_WHERE(Slot, Vm->Context, Site),
+                       ((ULONGLONG)(ULONG)count << 32) | Fence);
+    }
+}
+
+/* The newest generation of Vm in flight for Fence, or NULL. */
+static AGXW_G17R_INFLIGHT_SLOT *AgxwG17rLastInflightOfFence(AGXW_G17R_VM *Vm, UINT Fence)
+{
+    if (Vm == NULL)
+        return NULL;
+    for (uint32_t i = Vm->InflightCount; i > 0u; i--)
+    {
+        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        if (Vm->InflightSlots[idx].Fence == Fence)
+            return &Vm->InflightSlots[idx];
+    }
+    return NULL;
+}
+
+/* DeviceLock held, containment: the refused command's primary write set.
+ * - Some command of the fence still in flight: the set rides on its newest
+ *   generation (validated and published first if it was not) and completes
+ *   when that retires, as a final command's would.
+ * - Nothing of the fence ever reached the firmware (Ran FALSE): cancelled,
+ *   as for a submit refused before publication.
+ * - Otherwise (work of it ran and retired through a set never completed):
+ *   FALSE, the caller loses the adapter as before; a cancel would skip the
+ *   shadow copy-out and a quarantine stops CPU access adapter-wide. */
+static BOOLEAN AgxwG17rContainWritesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UINT Fence,
+                                           BOOLEAN Ran, AGXW_PRIMARY_WRITE_SET **Set)
+{
+    AGXW_G17R_INFLIGHT_SLOT *last;
+
+    if (Set == NULL || *Set == NULL)
+        return TRUE;
+    last = AgxwG17rLastInflightOfFence(Vm, Fence);
+    if (last != NULL)
+    {
+        if (last->PrimaryWrites != NULL)
+            return FALSE;
+        if (!AgxwPrimaryWritesPublished(*Set))
+        {
+            if (!NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *Set, TRUE)))
+                return FALSE;
+            AgxwPrimaryWritesPublishedLocked(*Set);
+        }
+        last->PrimaryWrites = *Set;
+        *Set = NULL;
+        return TRUE;
+    }
+    if (Ran || AgxwPrimaryWritesPublished(*Set))
+        return FALSE;
+    AgxwPrimaryWritesCancelLocked(St->Adapter, Set);
+    return TRUE;
+}
+
+/* DeviceLock held, containment: accepted fence Fence of Slot loses its
+ * remaining commands. It is reported completed (never as a fault, which
+ * resets the adapter) only once the GPU is done with every command of it
+ * that ran: the newest of them in flight becomes its final generation;
+ * with none in flight, at once. */
+static VOID AgxwG17rAbandonFenceLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                       UINT Fence)
+{
+    struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_find(&St->Fences, Fence, Slot);
+    AGXW_G17R_INFLIGHT_SLOT *last = AgxwG17rLastInflightOfFence(Vm, Fence);
+
+    if (last != NULL)
+    {
+        last->FinalInSubmit = TRUE;
+        if (f != NULL && f->state == AGXW_VM_G17_FENCE_QUEUED)
+            f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+        return;
+    }
+    if (f != NULL && f->state == AGXW_VM_G17_FENCE_QUEUED)
+    {
+        f->state = AGXW_VM_G17_FENCE_RETIRED;
+        AgxwG17rSyncOutstanding(St);
+    }
+}
+
+/* DeviceLock held: a non-final command of Vm's Fence reached the firmware. */
+static VOID AgxwG17rNoteRanLocked(AGXW_G17R_VM *Vm, UINT Fence, BOOLEAN Final)
+{
+    if (Vm != NULL && !Final)
+    {
+        Vm->RanFence = Fence;
+        Vm->RanFenceValid = TRUE;
+    }
+}
+
+static BOOLEAN AgxwG17rFenceRanLocked(const AGXW_G17R_VM *Vm, UINT Fence)
+{
+    return Vm != NULL && Vm->RanFenceValid && Vm->RanFence == Fence;
 }
 
 /*
@@ -5796,6 +5997,16 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
     result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
     if (result != 0)
     {
+        /* Containment: ARGUMENT is the incoming VM's own roots, refused
+         * before the handoff lock or any TTBAT write; the GPU is idle
+         * (handoff_ready) and TTBAT still names the outgoing VM or the empty
+         * root, so the job can go to any other VM. Lock timeouts, readback
+         * mismatches and an unusable session are the hardware's: lost. */
+        if (result == AGXW_G17_BOOT_ERR_ARGUMENT && AgxwG17rContainableLocked(St, job))
+        {
+            Vm->JobBroken = TRUE;
+            return STATUS_INVALID_PARAMETER;
+        }
         if (Lost != NULL)
             *Lost = TRUE;
         return STATUS_DEVICE_HARDWARE_ERROR;
@@ -6141,11 +6352,19 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 }
             }
             Vm->ObjectCount = newCount;
+            /* Containment: nothing of this command reached the firmware and
+             * the check broke this VM (JobBroken). Objects appended by this
+             * prepare are used by no generation in flight, so a failed slice
+             * is a refusal; a failed full census may name objects of work in
+             * flight in this VM, so it is one only with nothing in flight.
+             * Every other VM re-verifies at its next hand-off (cleared above). */
             if (prefixUnchanged && newCount > prevCount)
             {
                 if (!AgxwG17rObjectsSliceIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u,
                                                      prevCount, newCount - prevCount))
                 {
+                    if (AgxwG17rContainableLocked(St, Vm->Job))
+                        return STATUS_INVALID_PARAMETER;
                     *Lost = TRUE;
                     return STATUS_DEVICE_HARDWARE_ERROR;
                 }
@@ -6155,6 +6374,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
                 if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
                 {
+                    if (Vm->InflightCount == 0u && AgxwG17rContainableLocked(St, Vm->Job))
+                        return STATUS_INVALID_PARAMETER;
                     *Lost = TRUE;
                     return STATUS_DEVICE_HARDWARE_ERROR;
                 }
@@ -6393,7 +6614,11 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 
         if (vm->Process != Process || (!vm->Assigned && !vm->Retained))
             continue;
-        if (vm->Inflight || vm->PendingCount != 0u || (vm->JobBroken && !vm->Recovered))
+        /* Containment: a broken VM is busy only through what follows (work
+         * in flight or queued, a job not proven retired or faulted); broken
+         * alone, it made the process's next page-table change wait 11 s and
+         * then take the GPU off (AgxwPagingWalkedIdleWaitLocked). */
+        if (vm->Inflight || vm->PendingCount != 0u || (vm->JobBroken && st->LegacyGlobalLose && !vm->Recovered))
             return TRUE;
         if (vm->Job != NULL &&
             (lost || vm->Job->faulted || !agxw_g17_job_retirement_proven(vm->Job)))
@@ -7069,7 +7294,14 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             return status;
         }
         if (!NT_SUCCESS(status))
+        {
+            /* A refused hand-off broke this VM only (nothing published). */
+            if (vm->JobBroken && !st->LegacyGlobalLose)
+                AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                      AGXW_G17R_CONTAIN_HANDOFF, (LONG)status,
+                                      SubmissionFenceId, FALSE);
             return status;
+        }
     }
 
     status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes, &primaryWrites);
@@ -7176,6 +7408,32 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 !AgxwPrimaryWritesHasStandardPrimary(cmdPrimary), isFinal, &lost);
             if (!NT_SUCCESS(status))
             {
+                /* Containment of command i > 0 refused after 0..i-1 were
+                 * published (not lost: nothing of command i was written).
+                 * Refusing the DDI now would let dxgkrnl complete the fence
+                 * after the earlier packets while 0..i-1 still run, so the
+                 * submit is accepted instead: its fence completes when the
+                 * newest published command retires (it becomes the final
+                 * one, and carries the write set), the rest never runs, and
+                 * the VM is broken so this device's next submit is refused. */
+                AGXW_G17R_INFLIGHT_SLOT *lastRan =
+                    publishedAny ? AgxwG17rLastInflightOfFence(vm, SubmissionFenceId) : NULL;
+                if (!lost && lastRan != NULL && AgxwG17rContainableLocked(st, vm->Job) &&
+                    AgxwG17rContainWritesLocked(st, vm, SubmissionFenceId, TRUE, &primaryWrites))
+                {
+                    lastRan->FinalInSubmit = TRUE;
+                    (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                                 AGXW_VM_G17_FENCE_PUBLISHED);
+                    AgxwG17rSyncOutstanding(st);
+                    AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
+                    AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                          AGXW_G17R_CONTAIN_MULTI, (LONG)status,
+                                          SubmissionFenceId, TRUE);
+                    *ArmPoll = TRUE;
+                    if (WakeTaWatch != NULL && AgxwG17RenderHasTaWatch(Adapter))
+                        *WakeTaWatch = TRUE;
+                    return STATUS_SUCCESS;
+                }
                 if (lost || publishedAny)
                 {
                     if (primaryWrites != NULL)
@@ -7191,6 +7449,11 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 else
                 {
                     AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
+                    /* A mapping check broke the VM (Publish): refused alone. */
+                    if (vm->JobBroken && !st->LegacyGlobalLose)
+                        AgxwG17rContainLocked(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                              AGXW_G17R_CONTAIN_OBJECTS, (LONG)status,
+                                              SubmissionFenceId, FALSE);
                 }
                 return status;
             }
@@ -7198,6 +7461,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 AgxwPrimaryWritesPublishedLocked(primaryWrites);
             if (wasPipelined)
                 (VOID)InterlockedIncrement(&st->PipelineHits);
+            AgxwG17rNoteRanLocked(vm, SubmissionFenceId, isFinal);
             if (isFinal)
                 primaryWrites = NULL;
             publishedAny = TRUE;
@@ -7546,8 +7810,10 @@ BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter)
         return FALSE;
     for (ULONG i = 0; i < AGXW_G17R_SLOTS; i++) {
         AGXW_G17R_VM *vm = &st->Vm[i];
+        /* Containment: a broken but drained VM does not hold CPU access back
+         * for the whole adapter (AgxwG17RenderProcessInflightLocked). */
         if (vm->Inflight || vm->PendingCount != 0 || AgxwG17rVmHasPrimaryWrites(vm) ||
-            (vm->JobBroken && !vm->Recovered) ||
+            (vm->JobBroken && st->LegacyGlobalLose && !vm->Recovered) ||
             (vm->Job != NULL && !agxw_g17_job_retirement_proven(vm->Job)))
             return FALSE;
     }
@@ -7762,10 +8028,21 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         {
             if (f != NULL && pFinal)
                 f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+            AgxwG17rNoteRanLocked(vm, p->Fence, pFinal);
             (VOID)InterlockedIncrement(&St->PipelineHits);
             St->LastServiceDrainedPending = TRUE;
             published = TRUE;
             continue;
+        }
+        /* Containment: a refusal (not lost) of one VM's queued command. */
+        if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
+            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(vm, p->Fence),
+                                        &primaryWrites))
+        {
+            AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE, AGXW_G17R_CONTAIN_REFILL,
+                                  (LONG)status, p->Fence, TRUE);
+            AgxwG17rAbandonFenceLocked(St, vm, Slot, p->Fence);
+            return 0; /* the rest of its queue is refused at the drain */
         }
         vm->JobBroken = TRUE;
         if (lost)
@@ -7846,11 +8123,27 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                 AgxwPrimaryWritesPublishedLocked(prepPrimary);
             if (f != NULL && pFinal)
                 f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+            AgxwG17rNoteRanLocked(nextVm, p->Fence, pFinal);
             St->LastServiceDrainedPending = TRUE;
             published = TRUE;
             refill = AgxwG17rRefillPipelineLocked(St, nextSlot);
             if (refill < 0)
                 return refill;
+            continue;
+        }
+        /* Containment: a hand-off or publication refused for one VM's queued
+         * command (not lost). Nothing is in flight (InflightSlot == 0), so
+         * its fence completes at once; its prep set, if any, is owned by the
+         * fence's final entry. A VM that is gone (NULL, unassigned) only
+         * drops the command. */
+        if (!lost && AgxwG17rContainableLocked(St, St->SharedJob) &&
+            AgxwG17rContainWritesLocked(St, nextVm, p->Fence,
+                                        AgxwG17rFenceRanLocked(nextVm, p->Fence), &primaryWrites))
+        {
+            AgxwG17rContainLocked(St, nextVm != NULL && nextVm->Assigned ? nextVm : NULL,
+                                  nextSlot, AGXW_G17_DDI_SERVICE, AGXW_G17R_CONTAIN_DRAIN,
+                                  (LONG)status, p->Fence, TRUE);
+            AgxwG17rAbandonFenceLocked(St, nextVm, nextSlot, p->Fence);
             continue;
         }
         /* An accepted packet the job could not run: report it as a fault (TDR)
@@ -8228,9 +8521,20 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
                 AgxwPrimaryWritesPublishedLocked(prepPrimary);
             if (f != NULL && pFinal)
                 f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+            AgxwG17rNoteRanLocked(vm, p->Fence, pFinal);
             if (wasPipelined)
                 (VOID)InterlockedIncrement(&St->PipelineHits);
             St->LastServiceDrainedPending = TRUE;
+            continue;
+        }
+        /* Containment, as at the cross-VM drain. */
+        if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
+            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(vm, p->Fence),
+                                        &primaryWrites))
+        {
+            AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE,
+                                  AGXW_G17R_CONTAIN_VM_PENDING, (LONG)status, p->Fence, TRUE);
+            AgxwG17rAbandonFenceLocked(St, vm, Slot, p->Fence);
             continue;
         }
         /* An accepted packet the job could not run: report it as a fault (TDR)
