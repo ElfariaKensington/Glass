@@ -38,6 +38,8 @@ typedef struct _APPLE_PEP_CPU {
     BOOLEAN Registered;
     ULONG Domain;
     POHANDLE KernelHandle;
+    volatile LONG DesiredState;
+    volatile LONG IsIdle;
 } APPLE_PEP_CPU;
 
 typedef struct _APPLE_PEP_DOMAIN {
@@ -342,6 +344,8 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
         }
         gCpus[uid].Domain = domain;
         gCpus[uid].KernelHandle = p->KernelHandle;
+        gCpus[uid].DesiredState = 0;
+        gCpus[uid].IsIdle = 0;
         if (!gCpus[uid].Registered) {
             gCpus[uid].Registered = TRUE;
             InterlockedIncrement(&gRegisteredProcessors);
@@ -485,14 +489,18 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
         if (p->ProcessorState == 0u &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            InterlockedExchange(&cpu->IsIdle, 1);
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+            InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
         if (gDeepWfiSupported && p->ProcessorState == 1u &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            InterlockedExchange(&cpu->IsIdle, 1);
             ExecuteAuraDeepWfi();
+            InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -590,17 +598,36 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         if (desiredState > d->MaxState)
             desiredState = d->MaxState;
 
+        InterlockedExchange(&cpu->DesiredState, (LONG)desiredState);
+        InterlockedExchange(&cpu->IsIdle, 0);
+
         {
             KIRQL oldIrql;
             ULONG thermalCap;
+            ULONG aggState = desiredState;
             ULONG targetState;
+            ULONG i;
 
             KeAcquireSpinLock(&d->Lock, &oldIrql);
-            d->LastDesiredState = desiredState;
+            /* SW_ANY cluster aggregation: never let an idle or low-load sibling
+             * core slam a shared clock domain down while another active core in
+             * the same cluster still wants a higher P-state (e.g. dwm.exe on
+             * one P-core while the other 3 P-cores are idle at 1308 MHz). */
+            for (i = 0u; i < gProfile->MaxCpus && i < APPLE_CPUFREQ_CORE_MAX_CPUS; i++) {
+                if (gCpus[i].Registered && gCpus[i].Domain == cpu->Domain &&
+                    &gCpus[i] != cpu &&
+                    InterlockedCompareExchange(&gCpus[i].IsIdle, 0, 0) == 0) {
+                    ULONG siblingState =
+                        (ULONG)InterlockedCompareExchange(&gCpus[i].DesiredState, 0, 0);
+                    if (siblingState > aggState && siblingState <= d->MaxState)
+                        aggState = siblingState;
+                }
+            }
+            d->LastDesiredState = aggState;
             thermalCap = (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
             if (thermalCap < d->MinState || thermalCap > d->MaxState)
                 thermalCap = d->MaxState;
-            targetState = (desiredState < thermalCap) ? desiredState : thermalCap;
+            targetState = (aggState < thermalCap) ? aggState : thermalCap;
             st = ApplyDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
             d->Requests++;
