@@ -335,6 +335,9 @@ BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter);
 VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va);
+VOID AgxwFlushPublishedUserUatProcessLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Process);
 NTSTATUS AgxwPagingWalkedIdleWaitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld);
 NTSTATUS AgxwApertureRequestLocked(

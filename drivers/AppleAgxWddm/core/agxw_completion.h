@@ -250,6 +250,10 @@ int agxw_completion_notification_commit(
     struct agxw_completion_store *store,
     const struct agxw_completion_notification *notification);
 
+bool agxw_completion_reset_owns_halt(
+    bool g13, enum agxw_completion_timeout_decision decision,
+    const struct agxw_completion_timeout_identity *identity);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -20,11 +20,11 @@
 
 #include "agx_carveout.h"
 #include "agx_dsd.h"
+#include "agxw_tdr_policy.h"
 
 #define AGXW_OS_RANGE_POOL_TAG 'CWGA'
 #define AGXW_MAX_OS_PHYSICAL_RANGES 4096u
 #define AGXW_ASC_POLL_LIMIT 200000u
-#define AGXW_ASC_STALE_DRAIN_LIMIT 4096u
 #define AGXW_SGX_START_POKE_OFFSET UINT64_C(0xd14000)
 #define AGXW_SGX_START_POKE_VALUE UINT32_C(0x70001)
 #define AGXW_SGX_ID_VERSION UINT64_C(0xd04000)
@@ -1492,7 +1492,7 @@ static uint32_t AgxwAscMailboxRead32(void *Context, uint32_t Offset)
          * one raw message directly so the synchronous HELLO handshake cannot
          * be converted into 200,000 fabricated EMPTY reads. This path is
          * closed before boot returns and is never available at runtime. */
-        if (InterlockedCompareExchange(
+        if (!adapter->Started && InterlockedCompareExchange(
                 &adapter->MailboxBootPolling, 0, 0) != 0 &&
             AgxwMailboxReceiveRaw(
                 adapter, &adapter->MailboxReplayMessage)) {
@@ -1716,6 +1716,20 @@ static uint32_t AgxwAscMailboxControlReadRaw(PAGXW_ADAPTER Adapter,
     return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwAscMailboxA2iEmpty(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !Adapter->PowerDomainsAcquired ||
+        !Adapter->GpuPower.active ||
+        Adapter->AscTransport.hw != &ntasi_asc_hw_v4 ||
+        !AgxwPmgrGfxIsClockedActive(Adapter)) {
+        return TRUE;
+    }
+    return (AgxwAscMailboxControlReadRaw(
+                Adapter, ntasi_asc_hw_v4.a2i_control) &
+            NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u;
+}
+
 static uint32_t AgxwPmgrReadForTrace(
     PAGXW_ADAPTER Adapter,
     enum apple_pmgr_gpu_domain Domain)
@@ -1723,6 +1737,17 @@ static uint32_t AgxwPmgrReadForTrace(
     volatile ULONG *reg = AgxwPmgrRegister(Adapter, Domain);
 
     return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwPmgrGfxIsClockedActive(PAGXW_ADAPTER Adapter)
+{
+    uint32_t reg = 0u;
+
+    if (Adapter == NULL ||
+        AgxwPmgrRead(Adapter, APPLE_PMGR_GPU_GFX, &reg) != 0)
+        return FALSE;
+    return agxw_pmgr_gfx_is_clocked_active(reg) != 0u;
 }
 
 static VOID AgxwAscBootTraceBegin(PAGXW_ADAPTER Adapter,
@@ -1808,21 +1833,23 @@ VOID AgxwAscBootTraceCaptureTerminal(PAGXW_ADAPTER Adapter)
     }
     trace->valid = 0u;
     KeMemoryBarrier();
-    trace->cpu_control_terminal =
-        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
-    trace->cpu_status_terminal =
-        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
-    trace->a2i_control_terminal = AgxwAscMailboxControlReadRaw(
-        Adapter, ntasi_asc_hw_v4.a2i_control);
-    trace->i2a_control_terminal = AgxwAscMailboxControlReadRaw(
-        Adapter, ntasi_asc_hw_v4.i2a_control);
+    if (AgxwPmgrGfxIsClockedActive(Adapter)) {
+        trace->cpu_control_terminal =
+            AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
+        trace->cpu_status_terminal =
+            AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
+        trace->a2i_control_terminal = AgxwAscMailboxControlReadRaw(
+            Adapter, ntasi_asc_hw_v4.a2i_control);
+        trace->i2a_control_terminal = AgxwAscMailboxControlReadRaw(
+            Adapter, ntasi_asc_hw_v4.i2a_control);
+        trace->sgx_poke_terminal = READ_REGISTER_ULONG(sgx_poke);
+    }
     trace->pmgr_gpx_terminal =
         AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GPX);
     trace->pmgr_afr_terminal =
         AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
     trace->pmgr_gfx_terminal =
         AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
-    trace->sgx_poke_terminal = READ_REGISTER_ULONG(sgx_poke);
     trace->sample_flags |= AGXW_ASC_BOOT_TRACE_FLAG_BOOT_TERMINAL;
     KeMemoryBarrier();
     trace->valid = 1u;
@@ -1906,71 +1933,512 @@ static int32_t AgxwReleaseAscCpu(void *Context)
         if (!adapter->SgxPokeWritten) {
             return 0;
         }
-        sgx_poke = AgxwSgxStartPoke(adapter);
-        if (sgx_poke == NULL) {
+        if (!adapter->PowerDomainsAcquired || !adapter->GpuPower.active ||
+            adapter->GpuPower.recovery_required)
             return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+        if (AgxwPmgrGfxIsClockedActive(adapter)) {
+            sgx_poke = AgxwSgxStartPoke(adapter);
+            if (sgx_poke == NULL) {
+                return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
         }
-        WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
         adapter->SgxPokeWritten = FALSE;
         RtlZeroMemory(&adapter->AscTransport,
                       sizeof(adapter->AscTransport));
         return 0;
     }
 
-    ntasi_asc_cpu_stop(&adapter->AscTransport);
-    if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
-        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
-    }
-    adapter->AscCpuStarted = FALSE;
-    if (adapter->SgxPokeWritten) {
-        sgx_poke = AgxwSgxStartPoke(adapter);
-        if (sgx_poke == NULL) {
+    if (AgxwPmgrGfxIsClockedActive(adapter)) {
+        ntasi_asc_cpu_stop(&adapter->AscTransport);
+        if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
             return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
         }
-        WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
-        adapter->SgxPokeWritten = FALSE;
+        if (adapter->SgxPokeWritten) {
+            sgx_poke = AgxwSgxStartPoke(adapter);
+            if (sgx_poke == NULL) {
+                return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
+        }
     }
+    adapter->AscCpuStarted = FALSE;
+    adapter->SgxPokeWritten = FALSE;
     RtlZeroMemory(&adapter->AscTransport, sizeof(adapter->AscTransport));
     return 0;
+}
+
+typedef struct {
+    PAGXW_ADAPTER Adapter;
+    volatile ULONG *A2i;
+    volatile ULONG *I2a;
+    ULONG A2iObserved;
+    ULONG I2aObserved;
+    BOOLEAN StartAttempted;
+} AGXW_ASC_RESTART_SYNC;
+
+static BOOLEAN AgxwQuiesceStoppedAscForPowerCycleSynchronized(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct ntasi_asc_message discarded;
+    ULONG count;
+
+    if (adapter == NULL || adapter->AscCpuStarted)
+        return FALSE;
+    /* Only touch ASC mailbox MMIO while GFX is clocked ACTIVE (PS_ACTUAL ==
+     * ACTIVE, PWG_MODE == OFF, not CLKGATE/PWRGATE); otherwise PMGR auto-PM
+     * causes an EL2 synchronous External Abort. */
+    if (AgxwPmgrGfxIsClockedActive(adapter)) {
+        for (count = 0u; count < 64u; count++) {
+            if (!AgxwMailboxReceiveForSilence(adapter, &discarded))
+                break;
+        }
+    }
+    /* Hide the power-domain gate from the vector-0 ISR before PMGR gates GFX
+     * so AgxwMailboxReceiveForSilence never reads unclocked ASC MMIO. */
+    adapter->PowerDomainsAcquired = FALSE;
+    adapter->Pmgr = NULL;
+    KeMemoryBarrier();
+    return TRUE;
+}
+
+/* Pulse PMGR DEV_DISABLE + RESET on GFX matching m1n1/aura pmgr_reset_device
+ * and Linux apple-pmgr-pwrstate. Only run while PS_ACTUAL is ACTIVE: J316s
+ * PMGR rules forbid asserting reset while clocks/power are gated. */
+static VOID AgxwPulseGfxReset(PAGXW_ADAPTER Adapter)
+{
+    struct apple_pmgr_gpu_io io;
+    uint32_t reg = 0u;
+    uint32_t base = 0u;
+    uint32_t cur = 0u;
+    uint32_t observed = 0u;
+    uint32_t poll;
+
+    if (Adapter == NULL ||
+        AgxwPmgrRead(Adapter, APPLE_PMGR_GPU_GFX, &reg) != 0 ||
+        agxw_pmgr_gfx_is_clocked_active(reg) == 0u)
+        return;
+    base = reg & ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED |
+                   APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_DEV_DISABLE |
+                   APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET);
+    if (AgxwPmgrWrite(Adapter, APPLE_PMGR_GPU_GFX,
+                      base | APPLE_PMGR_DEV_DISABLE) != 0)
+        return;
+    for (poll = 0u; poll < 500u; poll++) {
+        if (AgxwPmgrRead(Adapter, APPLE_PMGR_GPU_GFX, &cur) != 0)
+            break;
+        if ((cur & APPLE_PMGR_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(1u);
+    }
+    (VOID)AgxwPmgrWrite(
+        Adapter, APPLE_PMGR_GPU_GFX,
+        base | APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_RESET);
+    KeStallExecutionProcessor(100u);
+    (VOID)AgxwPmgrWrite(
+        Adapter, APPLE_PMGR_GPU_GFX,
+        base | APPLE_PMGR_DEV_DISABLE);
+    KeStallExecutionProcessor(20u);
+    (VOID)AgxwPmgrWrite(Adapter, APPLE_PMGR_GPU_GFX, base);
+    KeStallExecutionProcessor(50u);
+    AgxwPmgrInitializeIo(Adapter, &io);
+    (VOID)apple_pmgr_gpu_drive_bounded(
+        &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+        AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+        &observed);
+    KeStallExecutionProcessor(100u);
+}
+
+/* Drain any unread I2A mailbox words while vector-0 ISR ownership is quiesced
+ * (PowerDomainsAcquired == FALSE) and GFX is clocked ACTIVE. */
+static VOID AgxwDrainI2aMailboxRaw(
+    PAGXW_ADAPTER Adapter, volatile ULONG *I2aControl)
+{
+    volatile ULONG64 *receive0;
+    volatile ULONG64 *receive1;
+    ULONG count;
+
+    if (Adapter == NULL || I2aControl == NULL)
+        return;
+    receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*receive0));
+    receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*receive1));
+    if (receive0 == NULL || receive1 == NULL)
+        return;
+    for (count = 0u; count < 64u; count++) {
+        ULONG ctl = READ_REGISTER_ULONG(I2aControl);
+        if (ctl == UINT32_MAX || (ctl & NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+            break;
+        (VOID)READ_REGISTER_ULONG64(receive0);
+        (VOID)READ_REGISTER_ULONG64(receive1);
+        KeMemoryBarrier();
+    }
+}
+
+/* After stopping ASC, the short initial-boot timeout can roll GFX straight
+ * back to PWRGATE, and GFX is a PMGR child of AFR. Activate AFR first, then
+ * drive GFX to manual ACTIVE before invoking the boot power journal or SGX. */
+static BOOLEAN AgxwHoldRestartGfx(
+    struct apple_pmgr_gpu_io *Io, uint32_t *Observed)
+{
+    uint32_t afr_observed = 0u;
+    uint32_t gfx_observed = 0u;
+
+    if (Observed != NULL)
+        *Observed = 0u;
+    if (apple_pmgr_gpu_drive_bounded(
+            Io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_ACTIVE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &afr_observed) != APPLE_PMGR_TRANSITION_OK) {
+        if (Observed != NULL)
+            *Observed = afr_observed;
+        return FALSE;
+    }
+    if (apple_pmgr_gpu_drive_bounded(
+            Io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &gfx_observed) != APPLE_PMGR_TRANSITION_OK) {
+        if (Observed != NULL)
+            *Observed = gfx_observed;
+        return FALSE;
+    }
+    if (Observed != NULL)
+        *Observed = gfx_observed;
+    return agxw_pmgr_gfx_restart_ready(gfx_observed) != 0u;
+}
+
+static NTSTATUS AgxwSynchronizeRestart(
+    PAGXW_ADAPTER Adapter, PKSYNCHRONIZE_ROUTINE Routine,
+    PVOID Context, PBOOLEAN Result);
+
+static BOOLEAN AgxwRestorePowerDomainsSynchronized(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL || !AgxwPmgrGfxIsClockedActive(adapter))
+        return FALSE;
+    adapter->Pmgr = &adapter->GpuPower;
+    adapter->PowerDomainsAcquired = TRUE;
+    KeMemoryBarrier();
+    return TRUE;
+}
+
+static NTSTATUS AgxwPowerCycleGpuDomainsForTdr(PAGXW_ADAPTER Adapter)
+{
+    struct apple_pmgr_gpu_io io;
+    uint32_t observed = 0u;
+    int down_rc;
+    int result;
+
+    /* GFX is about to cycle off. Never preserve a stale poke latch or call
+     * apple_pmgr_gpu_power_down (whose 100 us rollback re-enables AUTO_ENABLE
+     * and races with our reset). Drive PWRGATE directly with bounded 40 ms
+     * polling. */
+    Adapter->SgxPokeWritten = FALSE;
+    RtlZeroMemory(&Adapter->GpuPower, sizeof(Adapter->GpuPower));
+    RtlZeroMemory(&Adapter->GpuPowerTrace, sizeof(Adapter->GpuPowerTrace));
+    AgxwPmgrInitializeIo(Adapter, &io);
+
+    down_rc = apple_pmgr_gpu_drive_bounded(
+        &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+        AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+        &observed);
+    if (down_rc != APPLE_PMGR_TRANSITION_OK) {
+        /* Only pulse DEV_DISABLE + RESET while GFX PS_ACTUAL is ACTIVE. */
+        if (!AgxwPmgrGfxIsClockedActive(Adapter)) {
+            (VOID)apple_pmgr_gpu_drive_bounded(
+                &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+                AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+                &observed);
+        }
+        if (AgxwPmgrGfxIsClockedActive(Adapter))
+            AgxwPulseGfxReset(Adapter);
+        down_rc = apple_pmgr_gpu_drive_bounded(
+            &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &observed);
+        if (down_rc != APPLE_PMGR_TRANSITION_OK) {
+            Adapter->GpuPower.recovery_required = true;
+            Adapter->GpuPowerTrace.step = 0x2401u;
+            Adapter->GpuPowerTrace.observed = observed;
+            Adapter->GpuPowerTrace.rc = down_rc;
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                "AppleAgxWddm: TDR PMGR GFX power-down failed "
+                "down_rc=%d observed=%08lx\n",
+                down_rc, (ULONG)observed);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+    if ((io.flags & APPLE_PMGR_GPU_IO_AFR_SHARED) == 0u) {
+        down_rc = apple_pmgr_gpu_drive_bounded(
+            &io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_PWRGATE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &observed);
+        if (down_rc != APPLE_PMGR_TRANSITION_OK) {
+            Adapter->GpuPower.recovery_required = true;
+            Adapter->GpuPowerTrace.step = 0x2402u;
+            Adapter->GpuPowerTrace.observed = observed;
+            Adapter->GpuPowerTrace.rc = down_rc;
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                "AppleAgxWddm: TDR PMGR AFR power-down failed "
+                "down_rc=%d observed=%08lx\n",
+                down_rc, (ULONG)observed);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+
+    /* Hold GFX power-gated long enough for internal power rails, ASC wrap,
+     * and both mailbox FIFO reset latches to discharge cleanly. */
+    KeStallExecutionProcessor(2000u);
+
+    if (!AgxwHoldRestartGfx(&io, &observed)) {
+        if (AgxwPmgrGfxIsClockedActive(Adapter))
+            AgxwPulseGfxReset(Adapter);
+        if (apple_pmgr_gpu_drive_bounded(
+                &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+                AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+                &observed) == APPLE_PMGR_TRANSITION_OK) {
+            KeStallExecutionProcessor(2000u);
+        }
+        if (!AgxwHoldRestartGfx(&io, &observed)) {
+            Adapter->GpuPower.recovery_required = true;
+            Adapter->GpuPowerTrace.step = 0x2403u;
+            Adapter->GpuPowerTrace.observed = observed;
+            Adapter->GpuPowerTrace.rc = APPLE_PMGR_TRANSITION_TIMEOUT;
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                "AppleAgxWddm: TDR PMGR restart hold failed "
+                "observed=%08lx\n",
+                (ULONG)observed);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+
+    result = apple_pmgr_gpu_power_up_traced(
+        &io, &Adapter->GpuPower, &Adapter->GpuPowerTrace);
+    if (result == APPLE_PMGR_TRANSITION_TIMEOUT ||
+        result == APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED) {
+        int gfx_rc;
+
+        RtlZeroMemory(&Adapter->GpuPower, sizeof(Adapter->GpuPower));
+        if ((io.flags & APPLE_PMGR_GPU_IO_AFR_SHARED) == 0u) {
+            (VOID)apple_pmgr_gpu_drive_bounded(
+                &io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_ACTIVE,
+                AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+                &observed);
+        }
+        gfx_rc = apple_pmgr_gpu_drive_bounded(
+            &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &observed);
+        if (gfx_rc != APPLE_PMGR_TRANSITION_OK) {
+            if (AgxwPmgrGfxIsClockedActive(Adapter))
+                AgxwPulseGfxReset(Adapter);
+            if (apple_pmgr_gpu_drive_bounded(
+                    &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+                    AGXW_PMGR_ESCALATED_DRIVE_US,
+                    AGXW_PMGR_ESCALATED_INTERVAL_US,
+                    &observed) == APPLE_PMGR_TRANSITION_OK) {
+                KeStallExecutionProcessor(1000u);
+                (VOID)apple_pmgr_gpu_drive_bounded(
+                    &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+                    AGXW_PMGR_ESCALATED_DRIVE_US,
+                    AGXW_PMGR_ESCALATED_INTERVAL_US, &observed);
+            }
+        }
+        result = apple_pmgr_gpu_power_up_traced(
+            &io, &Adapter->GpuPower, &Adapter->GpuPowerTrace);
+        if (result == APPLE_PMGR_TRANSITION_OK) {
+            Adapter->GpuPower.active = true;
+            Adapter->GpuPower.recovery_required = false;
+        }
+    }
+    if (result != APPLE_PMGR_TRANSITION_OK ||
+        !AgxwPmgrGfxIsClockedActive(Adapter)) {
+        if (AgxwPmgrGfxIsClockedActive(Adapter) &&
+            (Adapter->GpuPower.active || Adapter->GpuPower.recovery_required)) {
+            BOOLEAN restored = FALSE;
+            (VOID)AgxwSynchronizeRestart(
+                Adapter, AgxwRestorePowerDomainsSynchronized, Adapter,
+                &restored);
+        } else {
+            Adapter->Pmgr = NULL;
+            Adapter->PowerDomainsAcquired = FALSE;
+            Adapter->GpuPower.active = false;
+            Adapter->GpuPower.recovery_required = true;
+        }
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxWddm: TDR PMGR GFX power-up failed rc=%d step=%lu "
+            "observed=%08lx\n",
+            result, (ULONG)Adapter->GpuPowerTrace.step,
+            (ULONG)Adapter->GpuPowerTrace.observed);
+        return result != APPLE_PMGR_TRANSITION_OK ?
+            AgxwPmgrStatus(result) : STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Adapter->GpuPower.active = true;
+    Adapter->GpuPower.recovery_required = false;
+    KeStallExecutionProcessor(100u);
+    return STATUS_SUCCESS;
+}
+
+/* While vector zero is excluded, only the host can drain I2A.
+ * A2I must empty as a result of reset. Never accept a dead aperture. */
+static BOOLEAN AgxwRestartMailboxReady(
+    PAGXW_ADAPTER Adapter, volatile ULONG *A2i, volatile ULONG *I2a)
+{
+    ULONG tx;
+    ULONG rx;
+
+    AgxwDrainI2aMailboxRaw(Adapter, I2a);
+    tx = READ_REGISTER_ULONG(A2i);
+    rx = READ_REGISTER_ULONG(I2a);
+    return tx != UINT32_MAX && rx != UINT32_MAX &&
+        (tx & rx & NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u;
+}
+
+static BOOLEAN AgxwEnsureMailboxEmptyAfterPowerCycle(
+    PAGXW_ADAPTER Adapter, volatile ULONG *A2iControl,
+    volatile ULONG *I2aControl)
+{
+    struct apple_pmgr_gpu_io io;
+    uint32_t observed = 0u;
+    ULONG attempt;
+
+    if (Adapter == NULL || A2iControl == NULL || I2aControl == NULL)
+        return FALSE;
+    AgxwPmgrInitializeIo(Adapter, &io);
+    for (attempt = 0u; attempt < 3u; ++attempt) {
+        if (attempt == 1u)
+            AgxwPulseGfxReset(Adapter);
+        if (attempt == 2u) {
+            if (apple_pmgr_gpu_drive_bounded(
+                    &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+                    AGXW_PMGR_ESCALATED_DRIVE_US,
+                    AGXW_PMGR_ESCALATED_INTERVAL_US,
+                    &observed) != APPLE_PMGR_TRANSITION_OK)
+                break;
+            KeStallExecutionProcessor(2000u);
+        }
+        if (!AgxwHoldRestartGfx(&io, &observed))
+            break;
+        /* Mailbox reset can trail the PMGR ACTIVE indication. */
+        for (ULONG poll = 0u; poll < 100u; ++poll) {
+            KeStallExecutionProcessor(10u);
+            if (!agxw_pmgr_gfx_restart_ready(
+                    AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX)))
+                break;
+            if (AgxwRestartMailboxReady(Adapter, A2iControl, I2aControl))
+                return TRUE;
+        }
+    }
+    Adapter->GpuPower.active = false;
+    Adapter->GpuPower.recovery_required = true;
+    return FALSE;
+}
+
+/* Vector zero owns both RECV registers, including while ASC is stopped.
+ * Re-publish PowerDomainsAcquired and receive ownership in the same interrupt
+ * exclusion interval as START so the first HELLO cannot be lost. */
+static BOOLEAN AgxwStartRetainedAscSynchronized(PVOID Context)
+{
+    AGXW_ASC_RESTART_SYNC *sync = (AGXW_ASC_RESTART_SYNC *)Context;
+    PAGXW_ADAPTER adapter = sync->Adapter;
+    struct ntasi_asc_message discarded;
+    ULONG count;
+
+    adapter->Pmgr = &adapter->GpuPower;
+    adapter->PowerDomainsAcquired = TRUE;
+    KeMemoryBarrier();
+    for (count = 0u; count < 64u; count++) {
+        if (!AgxwMailboxReceiveForSilence(adapter, &discarded))
+            break;
+    }
+    sync->A2iObserved = READ_REGISTER_ULONG(sync->A2i);
+    sync->I2aObserved = READ_REGISTER_ULONG(sync->I2a);
+    if (adapter->AscCpuStarted ||
+        !InterlockedCompareExchange(&adapter->MailboxQuiescing, 0, 0) ||
+        sync->A2iObserved == UINT32_MAX || sync->I2aObserved == UINT32_MAX ||
+        (sync->A2iObserved & NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u ||
+        (sync->I2aObserved & NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
+        return FALSE;
+    sync->StartAttempted = TRUE;
+    (VOID)InterlockedExchange(&adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    ntasi_asc_cpu_start(&adapter->AscTransport);
+    if (!ntasi_asc_cpu_running(&adapter->AscTransport)) {
+        ntasi_asc_cpu_stop(&adapter->AscTransport);
+        return FALSE;
+    }
+    adapter->AscCpuStarted = TRUE;
+    (VOID)InterlockedExchange(&adapter->MailboxOverflow, 0);
+    (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
+    return TRUE;
+}
+
+/* A VSync producer can briefly own the try-only interrupt mutex. Bound
+ * contention retries and never repeat a callback that touched hardware. */
+typedef struct {
+    PKSYNCHRONIZE_ROUTINE Routine;
+    PVOID Context;
+    BOOLEAN Ran;
+} AGXW_RESTART_CALL;
+
+static BOOLEAN AgxwRunRestartCall(PVOID Context)
+{
+    AGXW_RESTART_CALL *call = (AGXW_RESTART_CALL *)Context;
+
+    call->Ran = TRUE;
+    return call->Routine(call->Context);
+}
+
+static NTSTATUS AgxwSynchronizeRestart(
+    PAGXW_ADAPTER Adapter, PKSYNCHRONIZE_ROUTINE Routine,
+    PVOID Context, PBOOLEAN Result)
+{
+    AGXW_RESTART_CALL call = { Routine, Context, FALSE };
+    ULONG attempt;
+    NTSTATUS status;
+
+    for (attempt = 0u; ; ++attempt) {
+        status = AgxwSynchronizeDxgkInterrupt(
+            Adapter, AgxwRunRestartCall, &call, 0u, Result);
+        if (status != STATUS_DEVICE_BUSY || call.Ran ||
+            Adapter->Stopping || attempt >= 15u)
+            return status;
+        KeStallExecutionProcessor(20u);
+    }
 }
 
 _Use_decl_annotations_
 NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
 {
-    volatile ULONG *a2i_control;
-    volatile ULONG *i2a_control;
-    volatile ULONG64 *i2a_receive0;
-    volatile ULONG64 *i2a_receive1;
-    uint32_t discarded;
-    int result;
+    AGXW_ASC_RESTART_SYNC sync;
+    volatile ULONG *sgx_poke;
+    BOOLEAN quiesced = FALSE;
+    BOOLEAN started = FALSE;
+    NTSTATUS status;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
-        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
         Adapter->GpuPower.recovery_required ||
         !Adapter->RtkitInitialized || Adapter->FirmwareBooted ||
-        Adapter->AscCpuStarted || !Adapter->SgxPokeWritten ||
+        Adapter->AscCpuStarted ||
         InterlockedCompareExchange(
             &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
-        AgxwSgxStartPoke(Adapter) == NULL)
+        (sgx_poke = AgxwSgxStartPoke(Adapter)) == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* The verified ASC STOP cleared CPU_CONTROL.START while the outer GPU
-     * power transaction and SGX release poke remained continuously owned.
-     * Rebuild only the host ASC transport and assert START again.  RTKit points
-     * at this stable embedded address and its next boot must observe a fresh
-     * HELLO; no undocumented PMGR GFX/AFR reset is involved. */
-    RtlZeroMemory(&Adapter->AscTransport, sizeof(Adapter->AscTransport));
-    result = ntasi_asc_init_variant(
-        &Adapter->AscTransport, &AgxwAscOps, &ntasi_asc_hw_v4, Adapter,
-        AGXW_ASC_POLL_LIMIT);
-    if (result != NTASI_ASC_OK)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
-        RtlZeroMemory(&Adapter->AscTransport,
-                      sizeof(Adapter->AscTransport));
-        return STATUS_DEVICE_BUSY;
-    }
+    /* Keep the initialized transport intact while the stopped-ASC ISR
+     * still needs its MMIO accessors to deassert the mailbox line. Only touch
+     * ASC registers while PMGR GFX is genuinely clocked active. */
+    if (Adapter->AscTransport.hw != &ntasi_asc_hw_v4 ||
+        (AgxwPmgrGfxIsClockedActive(Adapter) &&
+         ntasi_asc_cpu_running(&Adapter->AscTransport)))
+        return STATUS_INVALID_DEVICE_STATE;
     Adapter->MailboxReplayActive = FALSE;
     Adapter->MailboxReplayConsumed = FALSE;
     RtlZeroMemory(&Adapter->MailboxReplayMessage,
@@ -1979,54 +2447,182 @@ NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->MailboxRingTail, 0);
     (VOID)InterlockedExchange(&Adapter->ApplicationRingHead, 0);
     (VOID)InterlockedExchange(&Adapter->ApplicationRingTail, 0);
-    (VOID)InterlockedExchange(&Adapter->MailboxOverflow, 0);
-    KeMemoryBarrier();
-
-    /* CPU_CONTROL.START is clear and every AP producer is poisoned.  Prove
-     * that no AP->IOP message survived the old epoch (there is no safe AP-side
-     * operation that can consume that FIFO), then discard the bounded stale
-     * IOP->AP tail while the stopped ASC cannot race us.  Otherwise an old
-     * message could be mistaken for the fresh RTKit HELLO below. */
-    a2i_control = (volatile ULONG *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.a2i_control, sizeof(*a2i_control));
-    i2a_control = (volatile ULONG *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(*i2a_control));
-    i2a_receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*i2a_receive0));
-    i2a_receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
-        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*i2a_receive1));
-    if (a2i_control == NULL || i2a_control == NULL ||
-        i2a_receive0 == NULL || i2a_receive1 == NULL)
+    RtlZeroMemory(&sync, sizeof(sync));
+    sync.Adapter = Adapter;
+    sync.A2i = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.a2i_control, sizeof(ULONG));
+    sync.I2a = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(ULONG));
+    if (sync.A2i == NULL || sync.I2a == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if ((READ_REGISTER_ULONG(a2i_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
-        return STATUS_DEVICE_BUSY;
-    for (discarded = 0u; discarded < AGXW_ASC_STALE_DRAIN_LIMIT;
-         discarded++) {
-        if ((READ_REGISTER_ULONG(i2a_control) &
-             NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
-            break;
-        (VOID)READ_REGISTER_ULONG64(i2a_receive0);
-        (VOID)READ_REGISTER_ULONG64(i2a_receive1);
-        KeMemoryBarrier();
-    }
-    if ((READ_REGISTER_ULONG(i2a_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u ||
-        (READ_REGISTER_ULONG(a2i_control) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
-        return STATUS_DEVICE_PROTOCOL_ERROR;
 
-    (VOID)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    /* Record only always-on PMGR registers before power-cycling GFX.
+     * APPLE_PMGR_AUTO_ENABLE may have clock/power-gated GFX before TDR runs, so
+     * any SGX/ASC read prior to AgxwPowerCycleGpuDomainsForTdr risks an EL2
+     * External Abort. */
+    RtlZeroMemory(&Adapter->AscBootTrace, sizeof(Adapter->AscBootTrace));
+    Adapter->AscBootTrace.magic = AGXW_ASC_BOOT_TRACE_MAGIC;
+    Adapter->AscBootTrace.version = AGXW_ASC_BOOT_TRACE_VERSION;
+    Adapter->AscBootTrace.struct_size =
+        (uint32_t)sizeof(Adapter->AscBootTrace);
+    Adapter->AscBootTrace.pmgr_gpx_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GPX);
+    Adapter->AscBootTrace.pmgr_afr_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
+    Adapter->AscBootTrace.pmgr_gfx_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
+    Adapter->AscBootTrace.sample_flags = AGXW_ASC_BOOT_TRACE_FLAG_PRE_RELEASE;
     KeMemoryBarrier();
-    ntasi_asc_cpu_start(&Adapter->AscTransport);
-    if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
-        ntasi_asc_cpu_stop(&Adapter->AscTransport);
+    Adapter->AscBootTrace.valid = 1u;
+
+    /* Clearing and re-setting CPU_CONTROL.START alone cannot drain an
+     * unconsumed A2I doorbell left by a hung IOP or cold-boot AGX firmware
+     * into a fresh UAT/RTKit epoch. Gate and re-activate PMGR GFX (the same
+     * sequence proven on PnP restart) so ASC and both mailbox FIFOs reset. */
+    status = AgxwSynchronizeRestart(
+        Adapter, AgxwQuiesceStoppedAscForPowerCycleSynchronized, Adapter,
+        &quiesced);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!quiesced)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    (VOID)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_POWER_CYCLE);
+    status = AgxwPowerCycleGpuDomainsForTdr(Adapter);
+    if (!NT_SUCCESS(status)) {
+        /* Never read SGX/ASC MMIO if GFX remained power-gated; PMGR is always
+         * clocked so record the PMGR state and GpuPowerTrace safely. */
+        if (AgxwPmgrGfxIsClockedActive(Adapter)) {
+            AgxwAscBootTraceCapturePostRelease(Adapter, sgx_poke);
+            AgxwAscBootTraceCaptureTerminal(Adapter);
+        } else {
+            Adapter->AscBootTrace.pmgr_afr_terminal =
+                AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
+            Adapter->AscBootTrace.pmgr_gfx_terminal =
+                AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
+            Adapter->AscBootTrace.cpu_status_terminal =
+                Adapter->GpuPowerTrace.step;
+            Adapter->AscBootTrace.reserved_tail =
+                Adapter->GpuPowerTrace.observed;
+            Adapter->AscBootTrace.sample_flags |=
+                AGXW_ASC_BOOT_TRACE_FLAG_BOOT_TERMINAL;
+            KeMemoryBarrier();
+            Adapter->AscBootTrace.valid = 1u;
+        }
+        if (Adapter->PhysicalDeviceObject != NULL)
+            AgxwWriteAscBootTrace(Adapter->PhysicalDeviceObject,
+                                  &Adapter->AscBootTrace);
+        return status;
+    }
+
+    (VOID)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_DRAIN);
+    if (!AgxwEnsureMailboxEmptyAfterPowerCycle(Adapter, sync.A2i, sync.I2a)) {
+        Adapter->AscBootTrace.pmgr_afr_terminal =
+            AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
+        Adapter->AscBootTrace.pmgr_gfx_terminal =
+            AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
+        if (AgxwPmgrGfxIsClockedActive(Adapter)) {
+            Adapter->AscBootTrace.a2i_control_terminal =
+                AgxwAscMailboxControlReadRaw(
+                    Adapter, ntasi_asc_hw_v4.a2i_control);
+            Adapter->AscBootTrace.i2a_control_terminal =
+                AgxwAscMailboxControlReadRaw(
+                    Adapter, ntasi_asc_hw_v4.i2a_control);
+        }
+        Adapter->AscBootTrace.sample_flags |=
+            AGXW_ASC_BOOT_TRACE_FLAG_BOOT_TERMINAL;
+        KeMemoryBarrier();
+        Adapter->AscBootTrace.valid = 1u;
+        if (Adapter->PhysicalDeviceObject != NULL)
+            AgxwWriteAscBootTrace(Adapter->PhysicalDeviceObject,
+                                  &Adapter->AscBootTrace);
+        if (AgxwPmgrGfxIsClockedActive(Adapter)) {
+            BOOLEAN restored = FALSE;
+            (VOID)AgxwSynchronizeRestart(
+                Adapter, AgxwRestorePowerDomainsSynchronized, Adapter,
+                &restored);
+            if (!restored) {
+                Adapter->Pmgr = NULL;
+                Adapter->PowerDomainsAcquired = FALSE;
+                Adapter->GpuPower.active = false;
+                Adapter->GpuPower.recovery_required = true;
+            }
+        } else {
+            Adapter->Pmgr = NULL;
+            Adapter->PowerDomainsAcquired = FALSE;
+            Adapter->GpuPower.active = false;
+            Adapter->GpuPower.recovery_required = true;
+        }
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    Adapter->AscCpuStarted = TRUE;
-    return STATUS_SUCCESS;
+    if (!AgxwPmgrGfxIsClockedActive(Adapter)) {
+        Adapter->Pmgr = NULL;
+        Adapter->PowerDomainsAcquired = FALSE;
+        Adapter->GpuPower.active = false;
+        Adapter->GpuPower.recovery_required = true;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Adapter->AscBootTrace.cpu_control_before =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
+    Adapter->AscBootTrace.cpu_status_before =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
+    Adapter->AscBootTrace.a2i_control_before = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.a2i_control);
+    Adapter->AscBootTrace.i2a_control_before = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.i2a_control);
+    Adapter->AscBootTrace.sgx_poke_before = READ_REGISTER_ULONG(sgx_poke);
+    if (ntasi_asc_cpu_running(&Adapter->AscTransport))
+        ntasi_asc_cpu_stop(&Adapter->AscTransport);
+
+    WRITE_REGISTER_ULONG(sgx_poke, AGXW_SGX_START_POKE_VALUE);
+    Adapter->SgxPokeWritten = TRUE;
+
+    (VOID)InterlockedExchange(&Adapter->TdrInPlaceRecoveryStage,
+                              AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_PROOF);
+    status = AgxwSynchronizeRestart(
+        Adapter, AgxwStartRetainedAscSynchronized, &sync, &started);
+    if (!NT_SUCCESS(status)) {
+        if (AgxwPmgrGfxIsClockedActive(Adapter)) {
+            BOOLEAN restored = FALSE;
+            (VOID)AgxwSynchronizeRestart(
+                Adapter, AgxwRestorePowerDomainsSynchronized, Adapter,
+                &restored);
+            if (!restored) {
+                Adapter->Pmgr = NULL;
+                Adapter->PowerDomainsAcquired = FALSE;
+                Adapter->GpuPower.active = false;
+                Adapter->GpuPower.recovery_required = true;
+            } else {
+                AgxwAscBootTraceCapturePostRelease(Adapter, sgx_poke);
+                AgxwAscBootTraceCaptureTerminal(Adapter);
+            }
+        } else {
+            Adapter->Pmgr = NULL;
+            Adapter->PowerDomainsAcquired = FALSE;
+            Adapter->GpuPower.active = false;
+            Adapter->GpuPower.recovery_required = true;
+        }
+        if (Adapter->PhysicalDeviceObject != NULL)
+            AgxwWriteAscBootTrace(Adapter->PhysicalDeviceObject,
+                                  &Adapter->AscBootTrace);
+        return status;
+    }
+    AgxwAscBootTraceCapturePostRelease(Adapter, sgx_poke);
+    if (!started) {
+        AgxwAscBootTraceCaptureTerminal(Adapter);
+        if (Adapter->PhysicalDeviceObject != NULL)
+            AgxwWriteAscBootTrace(Adapter->PhysicalDeviceObject,
+                                  &Adapter->AscBootTrace);
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxWddm: TDR ASC restart refused a2i=%08lx i2a=%08lx "
+            "start_attempted=%u\n",
+            sync.A2iObserved, sync.I2aObserved,
+            sync.StartAttempted ? 1u : 0u);
+    }
+    return started ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 _Use_decl_annotations_

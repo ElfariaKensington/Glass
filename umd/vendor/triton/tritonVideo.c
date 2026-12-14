@@ -211,8 +211,10 @@ static HRESULT APIENTRY tritonVideoCreateProcessorEnum(
     (void)hEnum;
     (void)hRuntimeEnum;
     /* Returning S_OK with zeroed caps causes d3d11.dll to treat the enum as a
-     * UMD contract violation and remove the device (DXGI_ERROR_DEVICE_REMOVED).
-     * Report E_NOTIMPL so Media Foundation cleanly uses software conversion. */
+     * UMD contract violation (DXGI_ERROR_DEVICE_REMOVED) and causes
+     * Chromium/Edge DCompPresenter to fail CreateVideoProcessor(enum, 0).
+     * Report E_NOTIMPL so Media Foundation and Chromium fall back cleanly to
+     * shader / CPU conversion. */
     return E_NOTIMPL;
 }
 
@@ -435,9 +437,11 @@ HRESULT APIENTRY tritonRetrieveSubObject(
      * processing.  Advertising the video sub-object with zeroed capabilities or
      * E_NOTIMPL from CreateVideoProcessorEnum causes d3d11.dll to treat the
      * UMD as broken and remove the device (DXGI_ERROR_DEVICE_REMOVED), which
-     * breaks Media Foundation / Windows Camera preview.  Return E_NOINTERFACE
-     * here so ID3D11Device::QueryInterface(IID_ID3D11VideoDevice) fails
-     * cleanly and callers use the standard D3D11 shader / CPU path. */
+     * breaks Media Foundation / Windows Camera preview, and causes Chromium/Edge
+     * DirectComposition to crash-loop in SwapChainPresenter::
+     * InitializeVideoProcessor.  Return E_NOINTERFACE here (matching WARP /
+     * Basic Display Adapter) so ID3D11Device::QueryInterface(IID_ID3D11VideoDevice)
+     * fails cleanly and callers use the standard D3D11 shader / CPU path. */
     (void)tritonFillVideo11_1;
 #if D3D11DDI_MINOR_HEADER_VERSION >= 5
     (void)tritonFillVideoWddm2_0;

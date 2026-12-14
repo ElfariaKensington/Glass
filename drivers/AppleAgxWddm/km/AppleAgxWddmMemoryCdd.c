@@ -1510,13 +1510,12 @@ NTSTATUS AgxwG17InitializeLocalPool(PAGXW_ADAPTER Adapter)
     return STATUS_SUCCESS;
 }
 
-/* Map at most one WDDM large page from the VidMm-owned local range. The range
- * has no permanent KMD alias; this temporary mapping exists only for a paging
- * transfer or fill and uses the allocation's declared cache class. */
-static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
+/* Only the local fill paths use the larger scratch MDL. Transfers and
+ * scanout retain their original one-large-page alias bound. */
+static NTSTATUS AgxwMapLocalWindowLocked(
     PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
     uint64_t PhysicalAddress,
-    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    SIZE_T RequestedBytes, PMDL Mdl, SIZE_T PageCapacity,
     PAGXW_CDD_MAPPED_SPAN Span)
 {
     SIZE_T page_offset;
@@ -1527,7 +1526,7 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
     SIZE_T index;
     PHYSICAL_ADDRESS mapping_physical;
 
-    if (Adapter == NULL || Allocation == NULL || Storage == NULL ||
+    if (Adapter == NULL || Allocation == NULL || Mdl == NULL ||
         Span == NULL || RequestedBytes == 0u)
         return STATUS_INVALID_PARAMETER;
     /* Option A (S8): G17 local pool pages are strictly write-combined; never
@@ -1553,19 +1552,19 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
 
     page_offset = (SIZE_T)(PhysicalAddress & (PAGE_SIZE - 1u));
     maximum_bytes =
-        (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE - page_offset;
+        (SIZE_T)PageCapacity * PAGE_SIZE - page_offset;
     if (RequestedBytes > maximum_bytes)
         RequestedBytes = maximum_bytes;
     page_count =
         (page_offset + RequestedBytes + PAGE_SIZE - 1u) / PAGE_SIZE;
     if (page_count == 0u ||
-        page_count > (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY)
+        page_count > (SIZE_T)PageCapacity)
         return STATUS_INVALID_ADDRESS;
 
     mapping_bytes = page_count * PAGE_SIZE;
     mapping_physical.QuadPart = (LONGLONG)(
         PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u));
-    RtlZeroMemory(Storage, sizeof(*Storage));
+    RtlZeroMemory(Mdl, sizeof(MDL));
     RtlZeroMemory(Span, sizeof(*Span));
     Span->Mapping = MmMapIoSpaceEx(
         mapping_physical, mapping_bytes,
@@ -1574,11 +1573,11 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
             : PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (Span->Mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    MmInitializeMdl(&Storage->Mdl, Span->Mapping, (ULONG)mapping_bytes);
-    Storage->Mdl.MdlFlags |=
+    MmInitializeMdl(Mdl, Span->Mapping, (ULONG)mapping_bytes);
+    Mdl->MdlFlags |=
         MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA;
-    Storage->Mdl.MappedSystemVa = Span->Mapping;
-    pfns = MmGetMdlPfnArray(&Storage->Mdl);
+    Mdl->MappedSystemVa = Span->Mapping;
+    pfns = MmGetMdlPfnArray(Mdl);
     for (index = 0u; index < page_count; index++) {
         uint64_t page_physical =
             (PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u)) +
@@ -1587,7 +1586,7 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
         if (page_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
             MmUnmapIoSpace(Span->Mapping, mapping_bytes);
             RtlZeroMemory(Span, sizeof(*Span));
-            RtlZeroMemory(Storage, sizeof(*Storage));
+            RtlZeroMemory(Mdl, sizeof(MDL));
             return STATUS_INVALID_ADDRESS;
         }
         pfns[index] = (PFN_NUMBER)(page_physical >> PAGE_SHIFT);
@@ -1595,12 +1594,74 @@ static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
     Span->Bytes = (PUCHAR)Span->Mapping + page_offset;
     Span->ByteCount = RequestedBytes;
     Span->MappingByteCount = mapping_bytes;
-    Span->Mdl = &Storage->Mdl;
+    Span->Mdl = Mdl;
     Span->IoSpaceMapping = TRUE;
     if (AgxwDiagnosticsCountersEnabled(Adapter))
         (VOID)InterlockedIncrement64(
             &Adapter->LocalSegmentTransferMapCount);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t PhysicalAddress,
+    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    if (Storage == NULL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwMapLocalWindowLocked(Adapter, Allocation, PhysicalAddress,
+        RequestedBytes, &Storage->Mdl, AGXW_CDD_ALIAS_PAGE_CAPACITY, Span);
+}
+
+/* Contiguous, range-checked VidMm fills. Keep stack use fixed and fall
+ * back to the normal 64 KiB window if system PTEs are scarce. */
+typedef struct _AGXW_FILL_MDL {
+    MDL Mdl;
+    PFN_NUMBER Pfns[64];
+} AGXW_FILL_MDL;
+_Static_assert(FIELD_OFFSET(AGXW_FILL_MDL, Pfns) == sizeof(MDL),
+               "Fill PFNs must immediately follow the MDL");
+
+static NTSTATUS AgxwMapFillWindowLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t PhysicalAddress, SIZE_T RequestedBytes,
+    AGXW_FILL_MDL *Storage, PAGXW_CDD_MAPPED_SPAN Span)
+{
+    NTSTATUS status = AgxwMapLocalWindowLocked(Adapter, Allocation,
+        PhysicalAddress, RequestedBytes, &Storage->Mdl,
+        RTL_NUMBER_OF(Storage->Pfns), Span);
+    if (status == STATUS_INSUFFICIENT_RESOURCES &&
+        RequestedBytes > AGXW_WDDM_LARGE_PAGE_SIZE)
+        status = AgxwMapLocalWindowLocked(Adapter, Allocation,
+            PhysicalAddress, RequestedBytes, &Storage->Mdl,
+            AGXW_CDD_ALIAS_PAGE_CAPACITY, Span);
+    return status;
+}
+
+/* Little-endian repeating pattern. Align wide stores even for a sub-page
+ * fill. No reads from the write-combined destination, including the tail. */
+static VOID AgxwFillPatternBytes(PUCHAR Bytes, SIZE_T Count, ULONG Pattern,
+                                 SIZE_T Phase)
+{
+    while (Count != 0u && ((ULONG_PTR)Bytes & 7u) != 0u) {
+        *Bytes++ = (UCHAR)(Pattern >> (8u * (Phase++ & 3u)));
+        --Count;
+    }
+    if (Count >= 8u) {
+        uint64_t pair = (uint64_t)Pattern | ((uint64_t)Pattern << 32);
+        ULONG word = (ULONG)(pair >> (8u * (Phase & 3u)));
+        pair = (uint64_t)word | ((uint64_t)word << 32);
+        while (Count >= 8u) {
+            RtlCopyMemory(Bytes, &pair, sizeof(pair));
+            Bytes += sizeof(pair);
+            Count -= sizeof(pair);
+        }
+    }
+    while (Count != 0u) {
+        *Bytes++ = (UCHAR)(Pattern >> (8u * (Phase++ & 3u)));
+        --Count;
+    }
 }
 
 static NTSTATUS AgxwMapLocalSpanLocked(
@@ -2100,6 +2161,74 @@ static NTSTATUS AgxwPagingTransferSideBegin(
     return STATUS_SUCCESS;
 }
 
+/* G13 GPU-authoritative shadows (AgxwAllocationShadowGpuAuthoritative) whose
+ * source PFNs a TRANSFER or VIRTUAL_FILL writes. ToSource publishes each bound page before the
+ * copy and reports whether any exists; !ToSource gathers the merged source
+ * back afterwards. Only PFNs VidMm still maps to this allocation are touched.
+ * DeviceLock is held. */
+static NTSTATUS AgxwPagingTransferGpuAuthPagesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    uint64_t Offset, uint64_t Size, BOOLEAN ToSource, BOOLEAN *Found)
+{
+    SIZE_T page_index;
+    SIZE_T end_page;
+
+    if (Found != NULL)
+        *Found = FALSE;
+    if (Size == 0u || Allocation->FallbackRecords == NULL ||
+        Allocation->ShadowPageCount == 0u ||
+        Offset > UINT64_MAX - Size)
+        return STATUS_SUCCESS;
+    page_index = (SIZE_T)(Offset / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    end_page = (SIZE_T)(1u + (Offset + Size - 1u) / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    if (end_page > Allocation->ShadowPageCount)
+        end_page = Allocation->ShadowPageCount;
+    for (; page_index < end_page; page_index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            AgxwMemoryFallbackAtLocked(Allocation, page_index);
+        NTSTATUS status;
+
+        if (record == NULL || record->State != 2u ||
+            !AgxwAllocationShadowCanPublishLocked(Adapter, Allocation, record))
+            continue;
+        /* A completed GPU-only write deliberately stays dirty. Publish
+         * before a partial restore and gather its merged bytes afterwards.
+         * Never race the producer on a SYSTEM -> APERTURE transfer. */
+        if (ToSource && InterlockedCompareExchange(
+                &Allocation->SubmissionReferenceCount, 0, 0) != 0)
+            return STATUS_DEVICE_BUSY;
+        if (Found != NULL)
+            *Found = TRUE;
+        status = ToSource
+                     ? AgxwMemoryCopyShadowToSourcePageLocked(
+                           Adapter, Allocation, page_index)
+                     : AgxwMemoryCopySourceIntoShadowLocked(
+                           Adapter, &record->Alias, record->Page.source_pa,
+                           &record->Backing);
+        if (!NT_SUCCESS(status)) {
+            (VOID)InterlockedIncrement(&Adapter->AllocationShadowSyncFailures);
+            return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingMergeFillLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Handle, uint64_t Offset,
+    uint64_t Size, BOOLEAN ToSource, BOOLEAN *Found)
+{
+    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(Handle, Adapter);
+
+    if (allocation == NULL)
+        return STATUS_INVALID_HANDLE;
+    if (Offset > allocation->Plan.allocation_size ||
+        Size > allocation->Plan.allocation_size - Offset)
+        return STATUS_INVALID_ADDRESS;
+    return AgxwPagingTransferGpuAuthPagesLocked(
+        Adapter, allocation, Offset, Size, ToSource, Found);
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwMemoryPagingTransferLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
@@ -2110,6 +2239,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
     BOOLEAN local_to_local;
     BOOLEAN reverse_order = FALSE;
     BOOLEAN identical_local = FALSE;
+    BOOLEAN gpu_auth_destination = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (Adapter == NULL || Args == NULL ||
@@ -2224,7 +2354,10 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             PAGXW_ALLOCATION_FALLBACK_RECORD record =
                 AgxwMemoryFallbackAtLocked(allocation, page_index);
 
-            if (record == NULL || record->Page.gpu_dirty == 0u)
+            if (record == NULL ||
+                (record->Page.gpu_dirty == 0u &&
+                 !AgxwAllocationShadowGpuAuthoritative(
+                     Adapter, allocation, &record->Page)))
                 continue;
             status = AgxwMemoryCopyShadowToSourcePageLocked(
                 Adapter, allocation, page_index);
@@ -2234,6 +2367,17 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
                 return status;
             }
         }
+    }
+    /* TRANSFER writes VidMm's aperture pages directly. A still-bound G13
+     * GPU-authoritative shadow of those pages skips later source gathers, so
+     * merge here: publish it first (keeps any bytes outside the range), then
+     * gather the merged page back once the copy is done. */
+    if (Args->Transfer.Destination.SegmentId == AGXW_SEGMENT_APERTURE) {
+        status = AgxwPagingTransferGpuAuthPagesLocked(
+            Adapter, allocation, (uint64_t)Args->Transfer.TransferOffset,
+            (uint64_t)total, TRUE, &gpu_auth_destination);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     if (identical_local) {
@@ -2383,6 +2527,11 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             moved += chunk;
         }
     }
+    if (NT_SUCCESS(status) && gpu_auth_destination) {
+        status = AgxwPagingTransferGpuAuthPagesLocked(
+            Adapter, allocation, (uint64_t)Args->Transfer.TransferOffset,
+            (uint64_t)total, FALSE, NULL);
+    }
     if (NT_SUCCESS(status))
         (VOID)InterlockedAdd64(
             &Adapter->PagingTransferBytes, (LONG64)moved);
@@ -2456,37 +2605,31 @@ NTSTATUS AgxwMemoryPagingFillLocked(
     }
 
     while (filled < total) {
-        AGXW_CDD_ALIAS_MDL storage;
+        AGXW_FILL_MDL storage;
         AGXW_CDD_MAPPED_SPAN span;
         SIZE_T requested = total - filled;
-        SIZE_T index;
-
-        RtlZeroMemory(&storage, sizeof(storage));
         RtlZeroMemory(&span, sizeof(span));
-        status = AgxwMapLocalPhysicalSpanLocked(
+        status = AgxwMapFillWindowLocked(
             Adapter, allocation, destination_physical + filled,
             requested, &storage, &span);
         if (!NT_SUCCESS(status))
             break;
         if (span.ByteCount == 0u) {
-            AgxwCddUnmapSpan(&storage, &span);
+            AgxwCddUnmapSpan(NULL, &span);
             status = STATUS_INVALID_BUFFER_SIZE;
             break;
         }
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
-        for (index = 0u; index < span.ByteCount; index++) {
-            span.Bytes[index] = (UCHAR)(Args->Fill.FillPattern >>
-                (8u * (unsigned)((filled + index) & 3u)));
-        }
+        AgxwFillPatternBytes(span.Bytes, span.ByteCount, Args->Fill.FillPattern, filled);
         if (allocation->Plan.cached != 0u)
             KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
         else
             KeFlushWriteBuffer();
         KeMemoryBarrier();
         filled += span.ByteCount;
-        AgxwCddUnmapSpan(&storage, &span);
+        AgxwCddUnmapSpan(NULL, &span);
     }
 
     if (NT_SUCCESS(status))
@@ -5819,16 +5962,12 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
     {
         uint64_t completed = 0u;
         uint64_t physical = allocation_physical_base + allocation_offset;
-
         while (completed < fill_size) {
-            AGXW_CDD_ALIAS_MDL storage;
+            AGXW_FILL_MDL storage;
             AGXW_CDD_MAPPED_SPAN span;
             SIZE_T requested = (SIZE_T)(fill_size - completed);
-            SIZE_T index;
-
-            RtlZeroMemory(&storage, sizeof(storage));
             RtlZeroMemory(&span, sizeof(span));
-            status = AgxwMapLocalPhysicalSpanLocked(
+            status = AgxwMapFillWindowLocked(
                 Adapter, allocation, physical + completed,
                 requested, &storage, &span);
             if (!NT_SUCCESS(status))
@@ -5836,17 +5975,14 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
             if (allocation->Plan.cached != 0u)
                 KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
             KeMemoryBarrier();
-            for (index = 0u; index < span.ByteCount; index++) {
-                span.Bytes[index] = (UCHAR)(Fill->FillPattern >>
-                    (8u * (unsigned)((completed + index) & 3u)));
-            }
+            AgxwFillPatternBytes(span.Bytes, span.ByteCount, Fill->FillPattern, completed);
             if (allocation->Plan.cached != 0u)
                 KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
             else
                 KeFlushWriteBuffer();
             KeMemoryBarrier();
             completed += span.ByteCount;
-            AgxwCddUnmapSpan(&storage, &span);
+            AgxwCddUnmapSpan(NULL, &span);
         }
     }
     return STATUS_SUCCESS;
@@ -5960,7 +6096,6 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(
     AGXW_CDD_ALIAS_MDL storage;
     AGXW_CDD_MAPPED_SPAN span;
     NTSTATUS status;
-    SIZE_T index;
 
     if (allocation == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
@@ -5971,11 +6106,7 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(
         AgxwMemoryPagingFrameWindow(Adapter, 1u));
     if (!NT_SUCCESS(status))
         return status;
-    /* FillPattern is 32 bits (d3dkmddi.h); its bytes in order from the
-     * fill's first byte. */
-    for (index = 0u; index < Bytes; index++)
-        span.Bytes[index] =
-            (UCHAR)(Pattern >> (8u * (UINT)((PatternPhase + index) & 3u)));
+    AgxwFillPatternBytes(span.Bytes, Bytes, Pattern, PatternPhase);
     KeMemoryBarrier();
     AgxwMemoryPagingFrameUnmapLocked(allocation, TRUE, &storage, &span);
     return STATUS_SUCCESS;
@@ -8571,41 +8702,48 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
      * prove the shape fits the fixed batch/source-map budgets, so the small
      * generic path below may still accept it; every operational failure is
      * terminal and never falls back after a partial write. */
-    if (!primary_cpu && source_va_route && !ColorFill && RectCount == 1u) {
-        const RECT *rect = &DestinationRects[0];
-        uint64_t source_row =
-            (uint64_t)((int64_t)rect->top + delta_y);
-        uint64_t source_column =
-            (uint64_t)((int64_t)rect->left + delta_x);
-        uint64_t source_offset =
-            source_row * source_pitch +
-            source_column * sizeof(UINT32);
-        uint64_t destination_offset =
-            (uint64_t)(UINT)rect->top * destination_pitch +
-            (uint64_t)(UINT)rect->left * sizeof(UINT32);
-        SIZE_T row_bytes =
-            (SIZE_T)(rect->right - rect->left) * sizeof(UINT32);
-        UINT row_count = (UINT)(rect->bottom - rect->top);
+    UINT first_pending_rect = 0u;
+    if (!primary_cpu && source_va_route && !ColorFill && RectCount >= 1u) {
+        for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+            const RECT *rect = &DestinationRects[rect_index];
+            uint64_t source_row =
+                (uint64_t)((int64_t)rect->top + delta_y);
+            uint64_t source_column =
+                (uint64_t)((int64_t)rect->left + delta_x);
+            uint64_t source_offset =
+                source_row * source_pitch +
+                source_column * sizeof(UINT32);
+            uint64_t destination_offset =
+                (uint64_t)(UINT)rect->top * destination_pitch +
+                (uint64_t)(UINT)rect->left * sizeof(UINT32);
+            SIZE_T row_bytes =
+                (SIZE_T)(rect->right - rect->left) * sizeof(UINT32);
+            UINT row_count = (UINT)(rect->bottom - rect->top);
 
-        status = destination_fallback
-                     ? AgxwCddCopyFallbackRectFromGpuVaLocked(
-                           Adapter, CopySource, SourceVirtualAddress,
-                           source_offset, source_pitch, source, destination,
-                           destination_offset, destination_pitch,
-                           row_bytes, row_count, &source_va_failure)
-                     : AgxwCddCopyApertureRectFromGpuVaLocked(
-                           Adapter, CopySource, SourceVirtualAddress,
-                           source_offset, source_pitch, source, destination,
-                           destination_aperture, destination_offset,
-                           destination_pitch, row_bytes, row_count,
-                           &source_va_failure);
-        if (NT_SUCCESS(status)) {
+            status = destination_fallback
+                         ? AgxwCddCopyFallbackRectFromGpuVaLocked(
+                               Adapter, CopySource, SourceVirtualAddress,
+                               source_offset, source_pitch, source, destination,
+                               destination_offset, destination_pitch,
+                               row_bytes, row_count, &source_va_failure)
+                         : AgxwCddCopyApertureRectFromGpuVaLocked(
+                               Adapter, CopySource, SourceVirtualAddress,
+                               source_offset, source_pitch, source, destination,
+                               destination_aperture, destination_offset,
+                               destination_pitch, row_bytes, row_count,
+                               &source_va_failure);
+            if (NT_SUCCESS(status))
+                continue;
+            if (status != STATUS_NOT_SUPPORTED)
+                goto exit;
+            first_pending_rect = rect_index;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (rect_index == RectCount) {
             trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
             goto exit;
         }
-        if (status != STATUS_NOT_SUPPORTED)
-            goto exit;
-        status = STATUS_SUCCESS;
     }
     /* Dirty-rectangle compatibility work remains legal only while its entire
      * map count is small. This preflight runs before the first write and
@@ -8614,7 +8752,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     if (!(primary_cpu && ColorFill)) {
         uint32_t row_mappings = 0u;
 
-        for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+        for (rect_index = first_pending_rect; rect_index < RectCount; rect_index++) {
             const RECT *rect = &DestinationRects[rect_index];
             uint64_t rows =
                 (uint64_t)((int64_t)rect->bottom - (int64_t)rect->top);
@@ -8636,7 +8774,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
         if (!NT_SUCCESS(status)) goto exit;
         primary_cpu_started = TRUE;
     }
-    for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+    for (rect_index = first_pending_rect; rect_index < RectCount; rect_index++) {
         const RECT *destination_rect = &DestinationRects[rect_index];
         LONG row;
 

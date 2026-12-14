@@ -38,6 +38,7 @@ _Static_assert(NTASI_AGX_HWDATA_B_G14X_V13_5_POWER_PERIOD_OFF + 4u <=
 #define IOMAP_ATS_INDEX 7u
 #define IOMAP_MCACHE_BANK_SIZE 0xd8000u
 #define IOMAP_MCACHE_BANK_STRIDE 0x1000000ull
+#define IOMAP_ATS_T6000_PHYS 0x28e488000ull
 #define IOMAP_ATS_T6020_PHYS 0x28e460000ull
 
 struct iomap_spec {
@@ -228,10 +229,14 @@ enum ntasi_agx_iomap_status ntasi_agx_iomap_build(
             out[i].bank_count = banks;
             out[i].bank_stride = IOMAP_MCACHE_BANK_STRIDE;
         }
-        /* Asahi hw/t602x.rs:18-21: the T6020 analog temp sensor block is
-         * NOT where the other T602x parts have it. */
-        if (i == IOMAP_ATS_INDEX && spec->present && chip_id == 0x6020u)
-            out[i].phys_addr = IOMAP_ATS_T6020_PHYS;
+        /* Asahi hw/t600x.rs:10-12 and hw/t602x.rs:18-21: T6000 and T6020 place
+         * the analog temp sensor block lower than their multi-die siblings. */
+        if (i == IOMAP_ATS_INDEX && spec->present) {
+            if (chip_id == 0x6000u)
+                out[i].phys_addr = IOMAP_ATS_T6000_PHYS;
+            else if (chip_id == 0x6020u)
+                out[i].phys_addr = IOMAP_ATS_T6020_PHYS;
+        }
         /* Only T6002 (M1 Max/Ultra) has the second die's NIA block. */
         if (i == 15u && chip_id != 0x6002u && table == kT600xTable) {
             out[i].phys_addr = 0;

@@ -3865,6 +3865,14 @@ NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     }
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
         return STATUS_SUCCESS;
+    /* The bind-time gather already brought the source in; after that a G13
+     * GPU-only shadow is newer than VidMm's pages (AgxwAllocationShadowGpu
+     * Authoritative). TRANSFER into the aperture refreshes it explicitly. */
+    if (AgxwAllocationShadowGpuAuthoritative(Adapter, Allocation, page)) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowGpuAuthCopyInSkips);
+        return STATUS_SUCCESS;
+    }
     if (agxw_shadow_copy_epoch_is_duplicate(
             Adapter->AllocationShadowActiveCopyEpoch,
             record->LastCopyInSyncEpoch) != 0) {
@@ -4118,6 +4126,7 @@ NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
 {
     struct ntasi_agx_bo_shadow_page *page;
     NTSTATUS status;
+    BOOLEAN gpu_auth = FALSE;
 
     if (Adapter == NULL || Allocation == NULL ||
         PageIndex >= Allocation->ShadowPageCount)
@@ -4129,15 +4138,29 @@ NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
         if (record == NULL)
             return STATUS_SUCCESS;
         page = &record->Page;
+        if (page->gpu_dirty == 0u)
+            gpu_auth = AgxwAllocationShadowCanPublishLocked(
+                Adapter, Allocation, record);
     }
-    if (page->bound == 0u || page->gpu_dirty == 0u ||
+    if (page->bound == 0u || (page->gpu_dirty == 0u && !gpu_auth) ||
         page->source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES) {
         return STATUS_SUCCESS;
     }
+    /* A retained alias can outlive VidMm's aperture ownership. Check
+     * dirty G13 evictions too, before writing or clearing the dirty bit. */
+    if (page->gpu_dirty != 0u &&
+        AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13 &&
+        !AgxwAllocationSourcePagesMapped(Adapter, Allocation, page->source_pa))
+        return STATUS_DEVICE_BUSY;
     status = AgxwMemoryCopyShadowBytesToSourcePageLocked(
         Adapter, Allocation, PageIndex);
     if (!NT_SUCCESS(status))
         return status;
+    if (gpu_auth) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowGpuAuthPublishes);
+        return STATUS_SUCCESS;
+    }
     if (ntasi_agx_bo_shadow_complete_copy_out(page) !=
         NTASI_AGX_BO_BACKING_OK) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -4475,18 +4498,25 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
             return STATUS_INVALID_PARAMETER;
         }
         /* A replay of the same valid UPDATE is an idempotent metadata hit.
-         * Submit-time range synchronization refreshes CPU-owned contents. */
-        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
-             Source[0].read_only != 0u) &&
-            page->cpu_authoritative == 0u &&
-            ntasi_agx_bo_shadow_mark_cpu_authoritative(page) !=
-                NTASI_AGX_BO_BACKING_OK) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        if ((DriverProtection & AGXW_VAPROT_USC) == 0u &&
-            Source[0].read_only == 0u) {
-            page->cpu_authoritative = 0u;
+         * Submit-time range synchronization refreshes CPU-owned contents.
+         * Read-only SRV promotion to cpu_authoritative applies only to the
+         * AGX3 (G15C+) backend; on G13/G14 16K shadow pages, render targets
+         * are also mapped read-only as SRVs and must retain GPU CopyOut. */
+        {
+            const BOOLEAN want_cpu_auth =
+                ((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+                 (AgxwUsesAgx3Backend(Adapter) && Source[0].read_only != 0u));
+
+            if (want_cpu_auth &&
+                page->cpu_authoritative == 0u &&
+                ntasi_agx_bo_shadow_mark_cpu_authoritative(page) !=
+                    NTASI_AGX_BO_BACKING_OK) {
+                (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
+                return STATUS_INVALID_DEVICE_STATE;
+            }
+            if (!want_cpu_auth) {
+                page->cpu_authoritative = 0u;
+            }
         }
         *EncodedPte = encoded;
         return STATUS_SUCCESS;
@@ -4600,7 +4630,7 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
         return STATUS_DATATYPE_MISALIGNMENT;
     }
     if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
-         Source[0].read_only != 0u) &&
+         (AgxwUsesAgx3Backend(Adapter) && Source[0].read_only != 0u)) &&
         next_page.cpu_authoritative == 0u &&
         ntasi_agx_bo_shadow_mark_cpu_authoritative(&next_page) !=
             NTASI_AGX_BO_BACKING_OK) {

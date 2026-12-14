@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/24/2026,0.1.970.0
+DriverVer   = 12/24/2026,0.1.971.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -4041,6 +4041,7 @@ HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 1
 ; intact. Shipping 0 here meant every package reinstall silently reverted the
 ; machine to the iBoot path mid-investigation.
 HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
+HKR,, AppleDisplayT6000DcpClientMode, %REG_DWORD%, 1
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
 ; See the correction block above.
 ; One physical adapter owns the panel and AGX. Do not publish RenderOnlyAdapter

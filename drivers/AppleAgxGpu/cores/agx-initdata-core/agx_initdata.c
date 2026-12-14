@@ -1244,3 +1244,18 @@ int ntasi_agx_initdata_g13_v13_5_plan_addresses(
         plan->allocations[NTASI_AGX_INITDATA_ALLOC_BUFFER_MGR].secondary_dva;
     return NTASI_AGX_INITDATA_G13_V13_5_OK;
 }
+
+int ntasi_agx_initdata_clear_pending_stamps(
+    bool g13, void *globals, size_t globals_size)
+{
+    size_t expected_size = g13 ? NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE
+                               : NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE;
+    size_t offset = g13 ? NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET
+                        : NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET;
+
+    if (globals == NULL || globals_size < expected_size)
+        return NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT;
+    memset((uint8_t *)globals + offset, 0,
+           NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES);
+    return NTASI_AGX_INITDATA_G14X_V13_5_OK;
+}
