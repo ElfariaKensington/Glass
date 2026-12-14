@@ -31,14 +31,11 @@
  * not inference.
  *
  * ==========================================================================
- *                        THE OUTPUT SIDE IS OFF LIMITS
+ *                         SEPARATE OUTPUT AUDIT
  * ==========================================================================
- * This file deliberately provides NO way to unmute the headphone DAC, enable
- * an ASP receive channel, or power the DAC block.  ntasi_cs42l84_audit_script()
- * refuses such a write and every builder here is passed through it by its own
- * host test.  The reason is project policy rather than a hazard specific to
- * this part: the whole audio driver is capture-only, so an output path that
- * exists "but is never called" is a path that can be called by mistake.
+ * The capture and jack-detection auditor rejects DAC and ASP output
+ * programming. The separate headphone auditor accepts only the fixed stereo
+ * RX route and attenuated output used by J316s.
  *
  * ==========================================================================
  *                       ADDRESSING (easy to get wrong)
@@ -219,6 +216,10 @@
 #define NTASI_CS42L84_REG_DAC_CTL1         0x3000u
 #define NTASI_CS42L84_DAC_CTL1_UNMUTE      0x01u
 #define NTASI_CS42L84_REG_DAC_CTL2         0x3001u
+#define NTASI_CS42L84_REG_DAC_A_VOL_LOW    0x3004u
+#define NTASI_CS42L84_REG_DAC_A_VOL_HIGH   0x3005u
+#define NTASI_CS42L84_REG_DAC_B_VOL_LOW    0x3006u
+#define NTASI_CS42L84_REG_DAC_B_VOL_HIGH   0x3007u
 #define NTASI_CS42L84_REG_HP_VOL_CTL       0x3020u
 #define NTASI_CS42L84_HP_VOL_CTL_ZERO_CROSS 0x02u
 #define NTASI_CS42L84_HP_VOL_CTL_SOFT       0x01u
@@ -249,6 +250,7 @@
 #define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero */
 #define NTASI_CS42L84_REG_ASP_TX_EN        0x5024u
 #define NTASI_CS42L84_ASP_TX_EN_CH1        0x01u
+#define NTASI_CS42L84_ASP_RX_STEREO         0x03u
 
 #define NTASI_CS42L84_REG_ASP_RX_CH1_CTL1  0x5028u
 #define NTASI_CS42L84_REG_ASP_RX_CH1_CTL2  0x5029u
@@ -359,6 +361,13 @@ int ntasi_cs42l84_fsync_regs(uint32_t bclk, uint32_t sample_rate,
  */
 int ntasi_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
                                size_t count);
+int ntasi_cs42l84_audit_headphone_script(const struct ntasi_cs42l84_write *writes,
+                                         size_t count);
+int ntasi_cs42l84_build_headphone_start(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count,
+                                        size_t *out_split);
+int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
 
 /* -- script builders ---------------------------------------------------- */
 

@@ -450,6 +450,36 @@ static void test_every_builder_is_audited(void)
     check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
 }
 
+static void test_headphone_script(void)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    size_t count = 0;
+    size_t split = 0;
+    size_t i;
+
+    check(ntasi_cs42l84_build_headphone_start(script, NTASI_CS42L84_MAX_SCRIPT,
+                                               &count, &split) == NTASI_CS42L84_OK);
+    i = index_of(script, count, NTASI_CS42L84_REG_DAC_CTL1);
+    check(i != (size_t)-1);
+    if (i == (size_t)-1)
+        return;
+    check(script[i].value == 0u);
+    check(index_of(script, count, NTASI_CS42L84_REG_ASP_TX_EN) == (size_t)-1);
+    check(index_of(script, count, NTASI_CS42L84_REG_CCM_CTL1) == split);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_ERR_SAFETY);
+    check(ntasi_cs42l84_audit_headphone_script(script, count) == NTASI_CS42L84_OK);
+    i = index_of(script, count, NTASI_CS42L84_REG_BUS_DAC_SRC);
+    check(i != (size_t)-1);
+    if (i == (size_t)-1)
+        return;
+    script[i].value = 0x77u;  /* ADC feedback to both DAC channels. */
+    check(ntasi_cs42l84_audit_headphone_script(script, count) == NTASI_CS42L84_ERR_SAFETY);
+
+    check(ntasi_cs42l84_build_headphone_stop(script, NTASI_CS42L84_MAX_SCRIPT,
+                                             &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+}
+
 int main(void)
 {
     test_devid_decode();
@@ -464,6 +494,7 @@ int main(void)
     test_capture_start_script();
     test_capture_stop_script();
     test_every_builder_is_audited();
+    test_headphone_script();
 
     if (failures != 0) {
         printf("AppleCs42l84Core: %d failure(s)\n", failures);
