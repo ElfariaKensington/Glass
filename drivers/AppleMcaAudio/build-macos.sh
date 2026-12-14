@@ -51,7 +51,7 @@ flags=(
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
     ${=EXTRA_CFLAGS:-}
 )
-if [[ "${NTASI_TARGET_J514S:-1}" == "1" ]]; then
+if [[ "${NTASI_TARGET_J514S:-0}" == "1" ]]; then
     flags+=(/DNTASI_TARGET_J514S=1)
 fi
 # The eight *Core.c units are the host-tested seams.  AppleI2cCore.c is reused
