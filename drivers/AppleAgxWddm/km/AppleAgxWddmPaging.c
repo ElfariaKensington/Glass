@@ -2563,8 +2563,15 @@ static NTSTATUS AgxwUpdatePageTable(
                 AgxwG17RenderNoteFlushTlb(Adapter);
         }
     }
-    if (deferred_shadows != NULL)
+    if (deferred_shadows != NULL) {
+        if (!AgxwUsesAgx3Backend(Adapter) &&
+            Adapter->UserUat.ops.tlbi_asid != NULL) {
+            for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                Adapter->UserUat.ops.tlbi_asid(
+                    Adapter->UserUat.ops.context, asid + 1u);
+        }
         AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, TRUE, TRUE);
+    }
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -2820,9 +2827,16 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
                 Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
                 changed_valid != 0u ? changed_valid : 1u,
                 (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, level, va);
-        if (drop_deferred_shadows != NULL)
+        if (drop_deferred_shadows != NULL) {
+            if (!AgxwUsesAgx3Backend(Adapter) &&
+                Adapter->UserUat.ops.tlbi_asid != NULL) {
+                for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                    Adapter->UserUat.ops.tlbi_asid(
+                        Adapter->UserUat.ops.context, asid + 1u);
+            }
             AgxwShadowReleaseDeferredListLocked(
                 Adapter, drop_deferred_shadows, TRUE, TRUE);
+        }
     }
     if (level != 0u) {
         /* A directory entry's subtree is not a provable span; the driver's
@@ -4100,9 +4114,16 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                         AgxwG17RenderNoteFlushTlb(Adapter);
                 }
             }
-            if (copy_deferred_shadows != NULL)
+            if (copy_deferred_shadows != NULL) {
+                if (!AgxwUsesAgx3Backend(Adapter) &&
+                    Adapter->UserUat.ops.tlbi_asid != NULL) {
+                    for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                        Adapter->UserUat.ops.tlbi_asid(
+                            Adapter->UserUat.ops.context, asid + 1u);
+                }
                 AgxwShadowReleaseDeferredListLocked(
                     Adapter, copy_deferred_shadows, TRUE, TRUE);
+            }
         }
         if (skip_count != 0u)
             AgxwG17RenderNoteLeafSkip(Adapter, owner, skip_count, skip_valid, first_va);

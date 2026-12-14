@@ -872,8 +872,17 @@ static VOID AgxwReleasePageTableShadowLocked(
             if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 AgxwShadowUatLeafRefDecDeferredLocked(Adapter, val, &deferred_shadows);
         }
-        if (deferred_shadows != NULL)
+        if (deferred_shadows != NULL) {
+            if (AgxwUsesAgx3Backend(Adapter)) {
+                if (!AgxwPagingGpuDeadLocked(Adapter))
+                    AgxwG17RenderNoteFlushTlb(Adapter);
+            } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+                for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                    Adapter->UserUat.ops.tlbi_asid(
+                        Adapter->UserUat.ops.context, asid + 1u);
+            }
             AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, FALSE, TRUE);
+        }
     }
     AgxwPageTableTwinOwnerNoteLocked(Adapter, Shadow->OwnerProcess, FALSE);
     AgxwPageTableShadowDiscardBacking(Adapter, Shadow);
