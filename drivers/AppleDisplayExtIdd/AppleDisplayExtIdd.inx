@@ -28,7 +28,7 @@ Needs   = WUDFRD.NT.HW
 [AppleDisplayExtIdd_HW_AddReg]
 HKR, "WUDF", "DeviceGroupId", 0x00000000, "AppleDisplayExtIddGroup"
 HKR, , "UpperFilters", 0x00010008, "IndirectKmd"
-HKR, , Security, , "D:P(A;;GA;;;WD)"
+HKR, , Security, , "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 
 [AppleDisplayExtIdd_Install.NTARM64.Services]
 Include = wudfrd.inf
