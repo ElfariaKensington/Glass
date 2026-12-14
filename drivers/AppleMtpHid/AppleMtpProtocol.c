@@ -166,10 +166,14 @@ AppleMtpParseMessage(
     size_t requiredLength;
     size_t index;
 
+    size_t timestampLength =
+        Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT ?
+            APPLE_DOCKCHANNEL_SCM_TIMESTAMP_SIZE : 0U;
+
     if (Packet == NULL || View == NULL || Packet->Body == NULL)
         return AppleMtpInvalidArgument;
     memset(View, 0, sizeof(*View));
-    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE)
+    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE + timestampLength)
         return AppleMtpInvalidLength;
 
     flags = Packet->Body[0];
@@ -183,7 +187,7 @@ AppleMtpParseMessage(
 
     payloadLength = AppleMtpReadLe16(Packet->Body + 2);
     paddedLength = ((size_t)payloadLength + 3U) & ~(size_t)3U;
-    requiredLength = APPLE_MTP_SUBHEADER_SIZE + paddedLength;
+    requiredLength = APPLE_MTP_SUBHEADER_SIZE + timestampLength + paddedLength;
     if (requiredLength != Packet->BodyLength)
         return AppleMtpInvalidLength;
     /*
@@ -206,7 +210,7 @@ AppleMtpParseMessage(
      */
     (void)index;
 
-    if (Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_REPORT) {
+    if (AppleDockChannelIsReportChannel(Packet->Channel)) {
         if (group != (unsigned int)AppleMtpInputReport ||
             request != (unsigned int)AppleMtpSetReport)
             return AppleMtpInvalidFlags;
@@ -223,7 +227,7 @@ AppleMtpParseMessage(
     View->RequestType = (APPLE_MTP_REQUEST_TYPE)request;
     View->PayloadLength = payloadLength;
     View->ReturnCode = AppleMtpReadLe32(Packet->Body + 4);
-    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE;
+    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE + timestampLength;
     View->PaddedPayloadLength = paddedLength;
     return AppleMtpSuccess;
 }
@@ -627,7 +631,7 @@ AppleMtpParseControlEvent(
         Message->Payload == NULL)
         return AppleMtpInvalidArgument;
     memset(View, 0, sizeof(*View));
-    if (Message->Packet->Channel != APPLE_DOCKCHANNEL_CHANNEL_REPORT)
+    if (!AppleDockChannelIsReportChannel(Message->Packet->Channel))
         return AppleMtpInvalidChannel;
     if (Message->Packet->Interface != APPLE_MTP_INTERFACE_COMM)
         return AppleMtpInvalidInterface;

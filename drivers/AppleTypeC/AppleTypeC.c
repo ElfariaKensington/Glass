@@ -330,6 +330,36 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8122 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
 };
 
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8152 = {
+    .ChipId              = 0x8152u,
+    .Name                = "T8152 (Apple M6)",
+    .SpmiStatusOff       = SPMI_GEN4_STATUS,
+    .SpmiCmdOff          = SPMI_GEN4_CMD,
+    .SpmiReplyOff        = SPMI_GEN4_REPLY,
+    .SpmiRxEmptyMask     = SPMI_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 2u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8142,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8142,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8142,
+    .PipeMuxReadbackMask = 0x73u,
+    .PipeMuxUsb3Expected = 0x10u,
+    .PipeMuxUsb4Expected = 0x21u,
+    .ClearBootHold       = TRUE,
+    .ParkPipeUnlocked    = FALSE,
+    .WakeAndRcalAllModes = TRUE,
+    .HasLioaAperture     = TRUE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .SupportsDpAltMode   = FALSE,
+    .DpXbarKind          = AppleTypeCDpXbarNone,
+    .DpXbarOffset        = 0u,
+    .DpXbarState         = { 0u,    0u,    0u,    0u    },
+    /* J804 live 27.2 ADT: nub-spmi-a0 hosts hpm0 (port 0, USID 0x0C) and
+     * hpm1 (port 1, USID 0x0A); nub-spmi-a1 hosts hpm3 (port 3, USID 0x0C). */
+    .HpmBus              = { 0u,    0u,    0u,    1u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0x0Cu },
+};
+
 static const APPLE_TYPEC_SOC_PROFILE *
 AppleTypeCSelectProfile(uint32_t ChipId)
 {
@@ -338,6 +368,8 @@ AppleTypeCSelectProfile(uint32_t ChipId)
         return &kTypecProfileT8142;
     case 0x8122u:
         return &kTypecProfileT8122;
+    case 0x8152u:
+        return &kTypecProfileT8152;
     case 0x6030u:
         return &kTypecProfileT6030;
     case 0x6031u:

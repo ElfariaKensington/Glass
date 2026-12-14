@@ -62,8 +62,11 @@
 static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8142 = {
     .ChipId              = 0x8142u,
     .Name                = "T8142 (Apple M5)",
+    .PmgrPortStride      = 0x10u,
     .PmgrCioSubOff       = 0x08u,
     .PmgrPcieSubOff      = 0x00u,
+    .PmgrCioUsbSubOff    = 0x08u,
+    .PmgrPortSlot        = { 0u, 1u, 2u, 3u },
     .CioResetReg         = T8142_CIO_RESET_CTRL,
     .CioReqStride        = 2u,
     .CioBusyBaseBit      = 1u,
@@ -102,8 +105,11 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6030 = {
 static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6031 = {
     .ChipId              = 0x6031u,
     .Name                = "T6031 (Apple M3 Max)",
+    .PmgrPortStride      = 0x10u,
     .PmgrCioSubOff       = 0x00u,
     .PmgrPcieSubOff      = 0x08u,
+    .PmgrCioUsbSubOff    = 0x08u,
+    .PmgrPortSlot        = { 0u, 1u, 2u, 3u },
     .CioResetReg         = T6031_CIO_RESET_CTRL,
     .CioReqStride        = 1u,
     .CioBusyBaseBit      = 16u,
@@ -119,6 +125,33 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6031 = {
     .HasAcioV1Layout     = TRUE,
 };
 
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8152 = {
+    .ChipId              = 0x8152u,
+    .Name                = "T8152 (Apple M6)",
+    /* Live T8152 pmgr-child layout (0x20-byte domain stride):
+     *   ATC{0,1,3}_{PCIE,CIO}     @ 0x300700F60 + slot*0x40 (+0x00/+0x20)
+     *   ATC{0,1,3}_CIO_{PCIE,USB} @ 0x300701300 + slot*0x40 (+0x00/+0x20)
+     * Port 3 immediately follows Port 1 (slot 2); Port 2 is absent on J804. */
+    .PmgrPortStride      = 0x40u,
+    .PmgrCioSubOff       = 0x20u,
+    .PmgrPcieSubOff      = 0x00u,
+    .PmgrCioUsbSubOff    = 0x20u,
+    .PmgrPortSlot        = { 0u, 1u, 0u, 2u },
+    .CioResetReg         = T8142_CIO_RESET_CTRL,
+    .CioReqStride        = 2u,
+    .CioBusyBaseBit      = 1u,
+    .CioBusyStride       = 2u,
+    .CioPreBusyMask      = T8142_CIO_BUSY_MASK,
+    .HasAopGpioInCrs     = TRUE,
+    .FallbackAopGpioPa   = 0x0000000310824000ULL,
+    .FallbackAopGpioSize = 0x4000u,
+    .LstxPins            = { 0x13u, 0x15u, 0x13u, 0x17u },
+    .LstxBeforeRtkit     = FALSE,
+    .HoldLstxOnStop      = TRUE,
+    .StrictFwReadyCheck  = FALSE,
+    .HasAcioV1Layout     = FALSE,
+};
+
 static const APPLE_USB4_SOC_PROFILE *
 AppleUsb4SelectProfile(uint32_t ChipId)
 {
@@ -127,6 +160,8 @@ AppleUsb4SelectProfile(uint32_t ChipId)
         return &kUsb4ProfileT8142;
     case 0x6030u:
         return &kUsb4ProfileT6030;
+    case 0x8152u:
+        return &kUsb4ProfileT8152;
     case 0x6031u:
     case 0x6034u:
         return &kUsb4ProfileT6031;
@@ -589,11 +624,12 @@ static BOOLEAN PmgrSetState(volatile uint8_t *Base, ULONG Off, uint32_t Target)
 static NTSTATUS AcioPowerUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
-    uint32_t p = Port->PortIndex;
-    ULONG cioOff     = p * 0x10u + prof->PmgrCioSubOff;  /* ATC{p}_CIO */
-    ULONG pcieOff    = p * 0x10u + prof->PmgrPcieSubOff; /* ATC{p}_PCIE */
-    ULONG cioPcieOff = p * 0x10u + 0x00u;                /* ATC{p}_CIO_PCIE */
-    ULONG cioUsbOff  = p * 0x10u + 0x08u;                /* ATC{p}_CIO_USB */
+    uint32_t slot    = (Port->PortIndex < APPLE_USB4_MAX_PORTS) ? prof->PmgrPortSlot[Port->PortIndex] : Port->PortIndex;
+    ULONG stride     = (prof->PmgrPortStride != 0u) ? prof->PmgrPortStride : 0x10u;
+    ULONG cioOff     = slot * stride + prof->PmgrCioSubOff;  /* ATC{p}_CIO */
+    ULONG pcieOff    = slot * stride + prof->PmgrPcieSubOff; /* ATC{p}_PCIE */
+    ULONG cioPcieOff = slot * stride + 0x00u;                /* ATC{p}_CIO_PCIE */
+    ULONG cioUsbOff  = slot * stride + prof->PmgrCioUsbSubOff; /* ATC{p}_CIO_USB */
 
     if (!PmgrSetState(Ctx->PmgrCioBase, cioOff, PMGR_PS_ACTIVE)) {
         return STATUS_IO_TIMEOUT;
@@ -615,10 +651,11 @@ static void AcioPowerDown(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE
         return;
     }
     const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
-    uint32_t p = Port->PortIndex;
-    ULONG cioOff     = p * 0x10u + prof->PmgrCioSubOff;
-    ULONG cioPcieOff = p * 0x10u + 0x00u;
-    ULONG cioUsbOff  = p * 0x10u + 0x08u;
+    uint32_t slot    = (Port->PortIndex < APPLE_USB4_MAX_PORTS) ? prof->PmgrPortSlot[Port->PortIndex] : Port->PortIndex;
+    ULONG stride     = (prof->PmgrPortStride != 0u) ? prof->PmgrPortStride : 0x10u;
+    ULONG cioOff     = slot * stride + prof->PmgrCioSubOff;
+    ULONG cioPcieOff = slot * stride + 0x00u;
+    ULONG cioUsbOff  = slot * stride + prof->PmgrCioUsbSubOff;
 
     (void)PmgrSetState(Ctx->PmgrCioSubBase, cioUsbOff, PMGR_PS_OFF);
     (void)PmgrSetState(Ctx->PmgrCioSubBase, cioPcieOff, PMGR_PS_OFF);
@@ -1237,6 +1274,12 @@ static void AcioPcieBringUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STA
 
 static void AcioDartFlushAll(volatile uint8_t *DartBase, uint32_t VerMaj, uint32_t VerMin)
 {
+    if (VerMaj >= 3u) {
+        /* Gen3 DART (T8152) uses a separate TLBI aperture rather than v2.x
+         * DART_CTC_FLUSH/DART_TLB_CMD; never write legacy flush registers. */
+        KeMemoryBarrier();
+        return;
+    }
     BOOLEAN isV22 = (VerMaj > 2u || (VerMaj == 2u && VerMin >= 2u)) ? TRUE : FALSE;
     uint32_t params2 = RegRead32(DartBase, DART_PARAMS2);
     if (isV22 && (params2 & DART_PARAMS2_CTC) != 0) {
