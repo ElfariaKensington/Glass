@@ -1152,18 +1152,16 @@ static int J813sS2rPowerDown(void *Opaque)
         return -1;
 
     /* Mute mailbox ISR before stopping CPU and cutting domain power.
-     * Serialize with ISR using ProducerBusy to prevent race where ISR
-     * reads Armed==1 then we set Armed=0, causing missed messages. */
+     * Set Armed=0 first so ISR exits early, then poll ProducerBusy without
+     * acquiring it (PASSIVE_LEVEL must never write ProducerBusy). */
+    C->S2rSavedIrqArmed = InterlockedExchange(&J813sIrq.Armed, 0);
+    KeMemoryBarrier();
+    /* Poll for any in-flight ISR to finish (max 5ms) */
     for (ULONG i = 0; i < 1000u; i++) {
-        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 1, 0) == 0)
+        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 0, 0) == 0)
             break;
         KeStallExecutionProcessor(5u);
     }
-    /* Now hold ProducerBusy - ISR cannot enter */
-    C->S2rSavedIrqArmed = InterlockedExchange(&J813sIrq.Armed, 0);
-    KeMemoryBarrier();
-    /* Release ProducerBusy - ISR will now see Armed==0 and exit */
-    (VOID)InterlockedExchange(&J813sIrq.ProducerBusy, 0);
 
     /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
     for (ULONG i = 0; i < 50u; i++) {
@@ -3101,7 +3099,7 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        if ((Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF)) {
+        if (Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING) {
             Handled = 0;
             Run->Gate->service_status = ASI_DIRECT_SESSION_OK;
         } else {
@@ -3776,6 +3774,7 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
         return STATUS_INVALID_DEVICE_STATE;
     if (Run == NULL) return STATUS_SUCCESS;
     
+    J813sLock(Run);
     /* If S2R is suspended, resume DCP before quiesce to ensure mailbox works */
     if (Run->Session != NULL && 
         (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
@@ -3783,6 +3782,7 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
         Status = asi_direct_session_s2r_resume(Run->Session);
         if (Status != ASI_DIRECT_SESSION_OK) {
             /* Cannot resume - return busy, do not wedge */
+            J813sUnlock(Run);
             return STATUS_DEVICE_BUSY;
         }
         /* Ensure IRQ is armed after resume */
@@ -3791,6 +3791,7 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
             Run->C.S2rSavedIrqArmed = 0;
         }
     }
+    J813sUnlock(Run);
     
     for (Attempt = 0; Attempt < 2; Attempt++) {
         J813sLock(Run);

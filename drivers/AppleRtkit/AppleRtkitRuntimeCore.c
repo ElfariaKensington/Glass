@@ -789,18 +789,23 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         }
         reply = with_type(NTASI_RTKIT_MGMT_EPMAP) |
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
-        reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
         if (runtime->warm_restart) {
-            /* Echo only started endpoints in warm restart reply */
+            /* Echo only started endpoints in warm restart reply.
+             * base is already the 32-endpoint word index, not an endpoint number. */
             uint32_t started_mask = 0;
-            uint32_t word = base / 32u;
-            if (word < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS) {
-                started_mask = runtime->started_endpoints[word] & bitmap;
+            if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS) {
+                started_mask = runtime->started_endpoints[base] & bitmap;
             }
-            reply |= (uint64_t)started_mask;
-            /* Clear EPMAP_REPLY_MORE on final part */
+            /* Set MORE bit (bit 0) only when !done; DONE bit is set below when done. */
             if (!done)
-                reply |= (UINT64_C(1) << 1);
+                reply |= UINT64_C(1);
+            /* started_mask goes in the bitmap field (bits 32..63) */
+            reply |= (uint64_t)started_mask << 32;
+        } else {
+            reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        }
+        if (runtime->warm_restart && done) {
+            reply |= NTASI_RTKIT_EPMAP_DONE;
         }
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_REPLY_EPMAP;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT, reply);
