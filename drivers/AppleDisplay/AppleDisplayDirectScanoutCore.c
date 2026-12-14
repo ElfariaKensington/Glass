@@ -583,8 +583,6 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
             return status;
         }
         o->saved_nits = level;
-        o->panel_on = 0;
-        o->blanks++;
         if (s->ops.s2r_power_down != NULL) {
             status = asi_direct_session_s2r_suspend(s);
             if (status != ASI_DIRECT_SESSION_OK) {
@@ -594,6 +592,8 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
                 return status;
             }
         }
+        o->panel_on = 0;
+        o->blanks++;
     } else {
         const struct asi_direct_scanout *fb = active_surface(b, o);
         uint32_t level = o->saved_nits;
