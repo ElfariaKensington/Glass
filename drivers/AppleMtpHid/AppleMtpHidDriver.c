@@ -239,11 +239,21 @@ AppleMtpLoadSettings(
 }
 
 static ULONGLONG
+AppleMtpQueryInterruptTimePrecise100ns(
+    VOID
+    )
+{
+    ULONG64 qpc = 0;
+
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
+static ULONGLONG
 AppleMtpOperationDeadline(
     const APPLE_MTP_DEVICE_CONTEXT *Context
     )
 {
-    return KeQueryInterruptTime() +
+    return AppleMtpQueryInterruptTimePrecise100ns() +
         (ULONGLONG)Context->OperationTimeoutMs * 10000ULL;
 }
 
@@ -1371,8 +1381,7 @@ AppleMtpHandleInputReport(
         return;
     }
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
-        ULONG64 qpc = 0;
-        ULONGLONG now100ns = KeQueryInterruptTimePrecise(&qpc);
+        ULONGLONG now100ns = AppleMtpQueryInterruptTimePrecise100ns();
 
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
         if (Context->Haptics.HostModeActive) {
@@ -1479,7 +1488,7 @@ AppleMtpHandleInputReport(
             if ((LONG)fnOut.KblRepeatDir != Context->KblRepeatDir) {
                 Context->KblRepeatDir = (LONG)fnOut.KblRepeatDir;
                 Context->KblRepeatStart100ns = fnOut.KblRepeatDir != 0 ?
-                    KeQueryInterruptTime() : 0ULL;
+                    AppleMtpQueryInterruptTimePrecise100ns() : 0ULL;
             }
         }
         if (AppleKeyboardDetectNewKeyPress(
@@ -1492,7 +1501,8 @@ AppleMtpHandleInputReport(
 
             if (mtEndpoint != NULL) {
                 AppleTrackpadPrecisionNotifyKeyActivity(
-                    &mtEndpoint->Precision, KeQueryInterruptTime() / 10000ULL);
+                    &mtEndpoint->Precision,
+                    AppleMtpQueryInterruptTimePrecise100ns() / 10000ULL);
                 Context->KeyboardDwtTriggers++;
             }
         }
@@ -1916,7 +1926,7 @@ AppleMtpEvtOperationTimeout(
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     VHFOPERATIONHANDLE timedOut[APPLE_MTP_HID_ENDPOINT_COUNT] = { NULL };
-    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG now = AppleMtpQueryInterruptTimePrecise100ns();
     BOOLEAN queueWork = FALSE;
     LONG kblRepeatStep = 0;
     KIRQL oldIrql;
@@ -2700,7 +2710,8 @@ AppleMtpStepActuatorInit(
         Context->ActuatorInitReportId = reportId;
         Context->ActuatorInitRequestType = reqType;
         Context->ActuatorInitDeadline100ns =
-            KeQueryInterruptTime() + APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS;
+            AppleMtpQueryInterruptTimePrecise100ns() +
+            APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS;
     }
     KeReleaseSpinLock(&Context->TransportLock, oldIrql);
 }
@@ -2775,7 +2786,7 @@ AppleMtpPublishTelemetry(
     WDFKEY statusKey = NULL;
     UNICODE_STRING subkeyName;
     KIRQL oldIrql;
-    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG now = AppleMtpQueryInterruptTimePrecise100ns();
     ULONG seq = 0U;
     ULONG widthMm = 0U;
     ULONG heightMm = 0U;
