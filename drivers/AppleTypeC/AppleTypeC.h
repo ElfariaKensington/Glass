@@ -61,6 +61,12 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
 
+typedef enum _APPLE_TYPEC_DPXBAR_KIND {
+    AppleTypeCDpXbarNone  = 0,
+    AppleTypeCDpXbarT6030 = 1, /* T602X compact register map + T6030 flow (T6030, T6031/T6034, T8132) */
+    AppleTypeCDpXbarT8142 = 2, /* T8142/T6050 display crossbar register map */
+} APPLE_TYPEC_DPXBAR_KIND;
+
 typedef struct _APPLE_TYPEC_SOC_PROFILE {
     uint32_t    ChipId;
     const char *Name;
@@ -84,6 +90,11 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
+    /* DisplayPort Alt Mode PHY + crossbar configuration */
+    BOOLEAN                 SupportsDpAltMode;
+    APPLE_TYPEC_DPXBAR_KIND DpXbarKind;
+    uint32_t                DpXbarOffset;
+    uint8_t                 DpXbarState[APPLE_TYPEC_MAX_PORTS];
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];

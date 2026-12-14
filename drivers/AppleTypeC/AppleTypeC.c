@@ -232,6 +232,10 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8142 = {
     .WakeAndRcalAllModes = TRUE,
     .HasLioaAperture     = TRUE,
     .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT8142,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    .DpXbarState         = { 2u,    4u,    0u,    0u    },
     .HpmBus              = { 0u,    0u,    0u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
 };
@@ -256,6 +260,11 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
     .WakeAndRcalAllModes = FALSE,
     .HasLioaAperture     = FALSE,
     .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6030,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    /* T6031/T6034 have dcpext0..3 (states 0, 2, 4, 6). */
+    .DpXbarState         = { 0u,    2u,    4u,    6u    },
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
@@ -283,6 +292,11 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
      * forces (bits 2-3) clear. Only this chip; every other profile forces all four. */
     .Usb2HostVbusForce   = 0x03u,
     .PowerOffUsb2WhenIdle = TRUE,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6030,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    /* T6030 has dcpext0 (state 0) and dcpext1 (state 2); port 2 routes to dcpext0. */
+    .DpXbarState         = { 0u,    2u,    0u,    0u    },
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
@@ -301,6 +315,60 @@ AppleTypeCSelectProfile(uint32_t ChipId)
     default:
         return NULL;
     }
+}
+
+static __forceinline volatile uint8_t *
+PortDpxbarBase(const APPLE_TYPEC_SOC_PROFILE *Prof, PAPPLE_TYPEC_PORT_STATE Port)
+{
+    if (Prof == NULL || Prof->DpXbarKind == AppleTypeCDpXbarNone ||
+        Port == NULL || Port->Core == NULL ||
+        Port->CoreLen < Prof->DpXbarOffset + 0x1000u) {
+        return NULL;
+    }
+    return Port->Core + Prof->DpXbarOffset;
+}
+
+static __forceinline uint32_t
+PortDpxbarState(const APPLE_TYPEC_SOC_PROFILE *Prof, PAPPLE_TYPEC_PORT_STATE Port)
+{
+    if (Prof == NULL || Port == NULL || Port->PortIndex >= APPLE_TYPEC_MAX_PORTS) {
+        return 0u;
+    }
+    return Prof->DpXbarState[Port->PortIndex];
+}
+
+static void
+TypecDpxbarRoute(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32_t State)
+{
+    if (Kind == AppleTypeCDpXbarT8142) {
+        AtcT8142DpxbarRoute(Xbar, State);
+    } else if (Kind == AppleTypeCDpXbarT6030) {
+        AtcT6030DpxbarRoute(Xbar, State);
+    }
+}
+
+static BOOLEAN
+TypecDpxbarLinkUp(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32_t State)
+{
+    if (Kind == AppleTypeCDpXbarT8142) {
+        return AtcT8142DpxbarLinkUp(Xbar, State, 1u, FALSE);
+    }
+    if (Kind == AppleTypeCDpXbarT6030) {
+        return AtcT6030DpxbarLinkUp(Xbar, State);
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+TypecDpxbarLinkDown(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32_t State)
+{
+    if (Kind == AppleTypeCDpXbarT8142) {
+        return AtcT8142DpxbarLinkDown(Xbar, State, 1u);
+    }
+    if (Kind == AppleTypeCDpXbarT6030) {
+        return AtcT6030DpxbarLinkDown(Xbar, State);
+    }
+    return FALSE;
 }
 
 /* -------------------------------------------------------------------------
@@ -1062,9 +1130,10 @@ static NTSTATUS AtcPhyConfigureMode(
         }
 
         /* Stop any active DP link/AUX before power cycling ATCPHY core */
-        if (Ctx->ChipId == 0x8142u && Port->Core != NULL) {
-            if (Port->DpXbarLinkUp && Port->CoreLen >= ATC_T8142_DPXBAR_OFFSET + 0x1000u) {
-                (void)AtcT8142DpxbarLinkDown(Port->Core + ATC_T8142_DPXBAR_OFFSET, Port->DpXbarState, 1u);
+        if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
+            volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
+            if (Port->DpXbarLinkUp && xbar != NULL) {
+                (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
                 Port->DpXbarLinkUp = FALSE;
             }
             if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
@@ -1338,18 +1407,19 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         Port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
     }
 
-    /* T8142 DP Alt Mode: ensure DP AUX is powered and dpxbar routed whenever DP is connected */
-    if (Ctx->ChipId == 0x8142u && Port->Core != NULL) {
+    /* DP Alt Mode: ensure DP AUX is powered and dpxbar routed whenever DP is connected */
+    if (Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode && Port->Core != NULL) {
         BOOLEAN dpConn = plugPresent && ((dataStatus & ACE3_DS_DP_CONN) != 0u) &&
                          (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 ||
                           Port->ActivePhyMode == APPLE_TYPEC_MODE_DP);
         if ((dpConn && !Port->DpAuxOn) || (!dpConn && Port->DpAuxOn)) {
+            volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
             if (dpConn && !Port->DpAuxOn) {
                 Port->DpAuxOn = AtcT8122DpAuxOn(Port->Core);
-                Port->DpXbarState = (Port->PortIndex == 0u) ? 2u : 4u;
-                if (Port->CoreLen >= ATC_T8142_DPXBAR_OFFSET + 0x1000u) {
-                    AtcT8142DpxbarRoute(Port->Core + ATC_T8142_DPXBAR_OFFSET, Port->DpXbarState);
+                Port->DpXbarState = PortDpxbarState(Ctx->Profile, Port);
+                if (xbar != NULL) {
+                    TypecDpxbarRoute(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
                     Port->DpXbarRouted = TRUE;
                 }
                 TYPEC_LOG(DPFLTR_INFO_LEVEL,
@@ -1357,8 +1427,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                           Port->PortIndex, Port->DpAuxOn ? 1u : 0u, Port->DpXbarState,
                           Port->ActivePhyMode, Port->ActiveFlipped ? 1u : 0u);
             } else if (!dpConn && Port->DpAuxOn) {
-                if (Port->DpXbarLinkUp && Port->CoreLen >= ATC_T8142_DPXBAR_OFFSET + 0x1000u) {
-                    (void)AtcT8142DpxbarLinkDown(Port->Core + ATC_T8142_DPXBAR_OFFSET, Port->DpXbarState, 1u);
+                if (Port->DpXbarLinkUp && xbar != NULL) {
+                    (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
                     Port->DpXbarLinkUp = FALSE;
                 }
                 if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
@@ -1496,16 +1566,15 @@ VOID AppleTypeCEvtIoDeviceControl(
             APPLE_TYPEC_DP_RATE_REQUEST *in = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
             if (NT_SUCCESS(status)) {
-                if (ctx->ChipId != 0x8142u || in->PortIndex >= APPLE_TYPEC_MAX_PORTS ||
+                if (ctx->Profile == NULL || !ctx->Profile->SupportsDpAltMode ||
+                    in->PortIndex >= APPLE_TYPEC_MAX_PORTS ||
                     !ctx->Ports[in->PortIndex].Present || ctx->Ports[in->PortIndex].Core == NULL) {
                     status = STATUS_INVALID_PARAMETER;
                 } else {
                     PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
-                    volatile uint8_t *xbar = (port->CoreLen >= ATC_T8142_DPXBAR_OFFSET + 0x1000u)
-                                                 ? (port->Core + ATC_T8142_DPXBAR_OFFSET)
-                                                 : NULL;
+                    volatile uint8_t *xbar = PortDpxbarBase(ctx->Profile, port);
                     if (in->BringXbarUp && port->DpXbarLinkUp && xbar != NULL) {
-                        (void)AtcT8142DpxbarLinkDown(xbar, port->DpXbarState, 1u);
+                        (void)TypecDpxbarLinkDown(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                         port->DpXbarLinkUp = FALSE;
                     }
                     if (port->DpLinkRateMbps != 0u || port->DpActivePairs != 0u) {
@@ -1529,10 +1598,10 @@ VOID AppleTypeCEvtIoDeviceControl(
                             port->DpLinkRateMbps = in->LinkRateMbps;
                             port->DpActivePairs  = pairs;
                             if (in->BringXbarUp && xbar != NULL) {
-                                port->DpXbarState = (port->PortIndex == 0u) ? 2u : 4u;
-                                AtcT8142DpxbarRoute(xbar, port->DpXbarState);
+                                port->DpXbarState = PortDpxbarState(ctx->Profile, port);
+                                TypecDpxbarRoute(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                                 port->DpXbarRouted = TRUE;
-                                port->DpXbarLinkUp = AtcT8142DpxbarLinkUp(xbar, port->DpXbarState, 1u, FALSE);
+                                port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                             }
                             port->DpRegPclkStatus = DpRegRd(port->Core, ATC_T8122_DP_PCLK_STATUS);
                             port->DpRegAuxPwr     = DpRegRd(port->Core, ATC_T8122_AUX_PWR);
@@ -1551,7 +1620,8 @@ VOID AppleTypeCEvtIoDeviceControl(
             APPLE_TYPEC_DP_DRIVE_REQUEST *in = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
             if (NT_SUCCESS(status)) {
-                if (ctx->ChipId != 0x8142u || in->PortIndex >= APPLE_TYPEC_MAX_PORTS ||
+                if (ctx->Profile == NULL || !ctx->Profile->SupportsDpAltMode ||
+                    in->PortIndex >= APPLE_TYPEC_MAX_PORTS ||
                     !ctx->Ports[in->PortIndex].Present || ctx->Ports[in->PortIndex].Core == NULL ||
                     in->LaneCount == 0u || in->LaneCount > 4u) {
                     status = STATUS_INVALID_PARAMETER;
@@ -1583,21 +1653,23 @@ VOID AppleTypeCEvtIoDeviceControl(
             APPLE_TYPEC_DP_XBAR_REQUEST *in = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
             if (NT_SUCCESS(status)) {
-                if (ctx->ChipId != 0x8142u || in->PortIndex >= APPLE_TYPEC_MAX_PORTS ||
-                    !ctx->Ports[in->PortIndex].Present || ctx->Ports[in->PortIndex].Core == NULL ||
-                    ctx->Ports[in->PortIndex].CoreLen < ATC_T8142_DPXBAR_OFFSET + 0x1000u) {
+                volatile uint8_t *xbar = (ctx->Profile != NULL && ctx->Profile->SupportsDpAltMode &&
+                                          in->PortIndex < APPLE_TYPEC_MAX_PORTS &&
+                                          ctx->Ports[in->PortIndex].Present)
+                                             ? PortDpxbarBase(ctx->Profile, &ctx->Ports[in->PortIndex])
+                                             : NULL;
+                if (xbar == NULL) {
                     status = STATUS_INVALID_PARAMETER;
                 } else {
                     PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
-                    volatile uint8_t *xbar = port->Core + ATC_T8142_DPXBAR_OFFSET;
-                    port->DpXbarState = (port->PortIndex == 0u) ? 2u : 4u;
+                    port->DpXbarState = PortDpxbarState(ctx->Profile, port);
                     if (in->Up) {
                         if (port->DpXbarLinkUp) {
                             status = STATUS_SUCCESS;
                         } else {
-                            AtcT8142DpxbarRoute(xbar, port->DpXbarState);
+                            TypecDpxbarRoute(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                             port->DpXbarRouted = TRUE;
-                            port->DpXbarLinkUp = AtcT8142DpxbarLinkUp(xbar, port->DpXbarState, 1u, FALSE);
+                            port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                             if (!port->DpXbarLinkUp) {
                                 TYPEC_LOG(DPFLTR_WARNING_LEVEL,
                                           "port%u: dpxbar link up settle failed (804=0x%x 818=0x%x 82c=0x%x)\n",
@@ -1610,7 +1682,7 @@ VOID AppleTypeCEvtIoDeviceControl(
                         }
                     } else {
                         if (port->DpXbarLinkUp) {
-                            (void)AtcT8142DpxbarLinkDown(xbar, port->DpXbarState, 1u);
+                            (void)TypecDpxbarLinkDown(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                             port->DpXbarLinkUp = FALSE;
                         }
                         status = STATUS_SUCCESS;
