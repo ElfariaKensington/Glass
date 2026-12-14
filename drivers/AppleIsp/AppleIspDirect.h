@@ -128,6 +128,8 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG FwLogLen;
     ULONG LastCispOpcode;
     ULONG LastCispStep;
+    BOOLEAN NeedColdRestart;
+    volatile LONG BgRestartPending;
 
     /* Chunk lists for large (>2 MiB) non-contiguous DMA surfaces */
     APPLE_ISP_CHUNK_LIST ExtraChunks;
@@ -345,5 +347,6 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ struct _NTASI_ISP_DEVICE *Device,
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+NTSTATUS AppleIspDirectColdRestart(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 #endif /* NTASI_APPLE_ISP_DIRECT_H */

@@ -1049,18 +1049,13 @@ static NTSTATUS AppleIspT6031ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!ntasi_isp_mode_geometry(ModeIndex, &geo))
         return STATUS_INVALID_PARAMETER;
 
-    /* Clean cold-restart if prior streams accumulated high SHAREDMALLOC or timed out */
-    if (Device->SharedSurfaceCount > 120u || Device->Telemetry.CommandTimeouts > 0u) {
-        PKSPIN savedPin = Device->CapturePin;
-        KIRQL irql;
-        AppleIspT6031Teardown(Device);
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        Device->CapturePin = savedPin;
-        KeReleaseSpinLock(&Device->StateLock, irql);
-        Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
-        Device->Telemetry.FailureStatus = STATUS_SUCCESS;
-        Device->Telemetry.CommandTimeouts = 0u;
-        st = AppleIspT6031Bring(Device);
+    /* Clean cold-restart if prior streams accumulated high SHAREDMALLOC, leaked
+     * in-flight buffers on halt, or timed out (idle restarts normally happen
+     * asynchronously after KSSTATE_STOP at >100 surfaces). */
+    if (Device->Direct.NeedColdRestart ||
+        Device->SharedSurfaceCount > 180u ||
+        Device->Telemetry.CommandTimeouts > 0u) {
+        st = AppleIspDirectColdRestart(Device);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -1249,22 +1244,25 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
+        Device->Telemetry.CommandTimeouts == 0u &&
         Device->CommandBlock && s->Gpio) {
-        AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
+            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
 
+        /* POWER_DOWN is posted and answered in GPIO[0] == 0x8042006.
+         * Write the request marker AFTER CISP_CMD_STOP, right before POWER_DOWN. */
+        AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
         len = ntasi_isp_cmd_power_down(Device->CommandBlock, (size_t)Device->Layout.cmd_space);
         if (len && ntasi_isp_channel_for_role(&Device->Channels, NTASI_ISP_CHAN_IO)) {
             struct ntasi_isp_channel *mut =
                 &Device->Channels.channels[Device->Channels.role_index[NTASI_ISP_CHAN_IO]];
             struct ntasi_isp_message req;
-            ntasi_isp_cisp_request(&req, Device->CommandIova, (ULONG)len, (ULONG)len);
+            ntasi_isp_cisp_request(&req, Device->CommandIova, (ULONG)len, 0u);
             AppleIspDirectWriteMsg(Device, mut, mut->cursor, &req);
             AppleIspDirectRingDoorbell(Device, mut);
         }
-        (VOID)AppleIspDirectPollGpio("T6031", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+        (VOID)AppleIspDirectPollGpio("T6031", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
     if (s->Mbox)
