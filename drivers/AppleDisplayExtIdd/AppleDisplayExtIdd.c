@@ -220,7 +220,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128)
     Edid[78] = (BYTE)MaxHz;
     Edid[79] = 30u;  /* Min H-rate kHz */
     Edid[80] = 255u; /* Max H-rate kHz */
-    Edid[81] = 60u;  /* Max pixel clock 600 MHz */
+    Edid[81] = 255u; /* Max pixel clock 2550 MHz (supports 4K 120/144Hz+) */
     Edid[82] = 0x00; Edid[83] = 0x0A;
     memset(&Edid[84], 0x20, 6);
 
@@ -812,8 +812,18 @@ static NTSTATUS IddEvtAdapterCommitModes(
                     Req.Height = H;
                     Req.FpsInt = FpsInt;
                     Ok = DeviceIoControl(h, IOCTL_APPLE_DISPEXT_SET_MODE, &Req, sizeof(Req), NULL, 0, &br, NULL);
+                    DWORD Err = Ok ? ERROR_SUCCESS : GetLastError();
                     CloseHandle(h);
                     if (!Ok) {
+                        /*
+                         * Windows Duplicate/Clone can request the internal panel resolution
+                         * (e.g. 2560x1664) which the external sink does not expose natively.
+                         * Keep the monitor active if dcpext is still streaming and let
+                         * SwapChainThreadProc aspect-fit scale into the active scanout mode.
+                         */
+                        if (Err == ERROR_NOT_SUPPORTED && IsExternalDisplayStreaming()) {
+                            continue;
+                        }
                         return STATUS_DEVICE_NOT_CONNECTED;
                     }
                     ACtx->ActiveWidth = W;
@@ -839,7 +849,7 @@ static NTSTATUS IddEvtParseMonitorDescription(
     _In_ const IDARG_IN_PARSEMONITORDESCRIPTION *pInArgs,
     _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION *pOutArgs)
 {
-    struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[40];
+    struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[APPLE_DISPEXT_MAX_MODES + 4u];
     UINT32 Total = 0u, i, j;
 
     /* Index 0: active hardware mode (preferred) */
@@ -850,7 +860,7 @@ static NTSTATUS IddEvtParseMonitorDescription(
     Total++;
 
     /* Add every deduplicated real hardware resolution & refresh rate from dcpext0 */
-    for (i = 0; i < g_HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < 38u; i++) {
+    for (i = 0; i < g_HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = g_HwModes[i].Width;
         UINT32 H = g_HwModes[i].Height;
         UINT32 Num = 60u, Den = 1u;
@@ -874,7 +884,7 @@ static NTSTATUS IddEvtParseMonitorDescription(
     }
 
     /* Include 2560x1664@60Hz (and Apple Panel exact rational) for Duplicate/Clone */
-    if (Total < 39u) {
+    if (Total + 2u <= ARRAYSIZE(List)) {
         List[Total].W = 2560u;
         List[Total].H = 1664u;
         List[Total].Num = 60u;
@@ -930,7 +940,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     PIDD_ADAPTER_CTX ACtx = MCtx->AdapterCtx;
-    struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[40];
+    struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[APPLE_DISPEXT_MAX_MODES + 4u];
     UINT32 Total = 0u, i, j;
 
     /* Always start with the currently active hardware mode */
@@ -941,7 +951,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     Total++;
 
     /* Add every real hardware resolution & refresh rate reported by dcpext0 */
-    for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < 38u; i++) {
+    for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = ACtx->HwModes[i].Width;
         UINT32 H = ACtx->HwModes[i].Height;
         UINT32 Num = 60u, Den = 1u;
@@ -965,7 +975,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     }
 
     /* Include 2560x1664@60Hz (and Apple Panel exact rational) for Duplicate/Clone */
-    if (Total < 39u) {
+    if (Total + 2u <= ARRAYSIZE(List)) {
         List[Total].W = 2560u;
         List[Total].H = 1664u;
         List[Total].Num = 60u;
