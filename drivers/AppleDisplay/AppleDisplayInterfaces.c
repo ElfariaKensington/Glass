@@ -115,6 +115,18 @@ LONG AppleDisplayInterfaceCloseAdmission(
     return Desired & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
 }
 
+BOOLEAN AppleDisplayInterfaceAdmissionOpen(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL)
+        return FALSE;
+    return (InterlockedCompareExchange(
+                &Device->InterfaceReferenceCount, 0, 0) &
+            APPLE_DISPLAY_INTERFACE_CLOSED) == 0
+               ? TRUE
+               : FALSE;
+}
+
 LONG AppleDisplayInterfaceReferenceCount(
     _In_ PAPPLE_DISPLAY_DEVICE Device)
 {
@@ -966,7 +978,8 @@ static NTSTATUS AppleDisplayPresentScanout(
     }
     Status = AppleDisplayRtkitPlatformPublishSurface(
         &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height);
-    AppleDisplayQueueRingWorkerLocked(Device);
+    if (Device->DcpPlatform.Rtkit.IomfbClientOpen)
+        AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status)) {
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
         if (Scanout == NULL) {
@@ -985,79 +998,33 @@ PresentExit:
     return Status;
 }
 
-/*
- * One-shot probe: does this firmware ever emit a D589 swap-complete?
- *
- * The whole display architecture hangs on that one fact, and until now it was
- * unanswerable by construction: QueryScanoutCaps refuses to advertise a
- * completion source without one, so the miniport never selects DIRECT_V3, so
- * PresentScanout is never called, so no A408 is ever submitted, so no D589 can
- * arrive. The counters then read "swaps submitted 0 completed 0", which looks
- * like a delivery failure but is really "nobody ever asked".
- *
- * Break the circle here. A NULL handle republishes the inherited framebuffer
- * that is ALREADY being scanned out, so nothing on screen changes and no DWM
- * allocation is involved; the call then awaits the completion through the
- * existing bounded polling pump. Afterwards swaps_submitted/swaps_completed in
- * the start record answer it outright:
- *
- *   submitted 0            -> the A408 submit itself failed; read the status.
- *   submitted 1 completed 0 -> A408 works, D589 never arrives. Exact-swap
- *                             retirement is unavailable and the flip path must
- *                             retire by vblank cadence and buffer count.
- *   submitted 1 completed 1 -> exact-swap retirement is real; advertise it.
- *
- * Failure is deliberately non-fatal: the driver keeps whatever scanout mode it
- * already had, so a firmware that cannot complete a swap still boots exactly as
- * it does today.
- */
-VOID AppleDisplayProbeSwapCompletion(
+/* Start holds DcpRuntimeLock. Prove completion on the inherited buffer
+ * before selecting the Windows timing or admitting external surfaces.
+ * The polling pump owns the mailbox until the miniport arms the ISR. */
+NTSTATUS AppleDisplayProbeSwapCompletionLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    uint32_t swapId = 0;
-    NTSTATUS status;
+    uint32_t SwapId = 0;
+    NTSTATUS Status;
 
-    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->ScanoutQuiescing ||
-        !Device->DcpTakeoverActive ||
-        !Device->DcpPlatform.Rtkit.IbootReady ||
-        !Device->DcpPlatform.Rtkit.DcpepReady ||
-        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
-        !Device->DcpPlatform.Rtkit.PanelPowered ||
+    if (!Device->DcpTakeoverActive || Device->ScanoutQuiescing ||
         !Device->DcpPlatform.InheritedFramebufferReady ||
-        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return;
-    }
-    status = AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
+        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
+        !Device->DcpPlatform.Rtkit.DcpepReady)
+        return STATUS_DEVICE_NOT_READY;
+    Status = AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
         &Device->DcpPlatform.Rtkit,
         Device->DcpPlatform.InheritedFramebufferDva,
         Device->FrameBuffer.stride, Device->FrameBuffer.width,
-        Device->FrameBuffer.height, 0u, &swapId);
-    AppleDisplayQueueRingWorkerLocked(Device);
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
-    /* The platform returns success only after this exact probe token reaches
-     * D589. A global completion count can be stale or belong to another swap. */
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (NT_SUCCESS(status) && Device->Started &&
-        !Device->ScanoutQuiescing) {
-        asi_disp_swap_set_completion_source(
-            &Device->DcpPlatform.Rtkit.Swap, true);
-        Device->D589CompletionProven = TRUE;
-    }
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-               "AppleDisplay: swap-completion probe swap_id=%u status=%x "
-               "submitted=%u completed=%u proven=%u\n",
-               swapId, (unsigned)status,
-               Device->DcpPlatform.Rtkit.Swap.submitted_count,
-               Device->DcpPlatform.Rtkit.Swap.completed_count,
-               Device->D589CompletionProven ? 1u : 0u);
-    AppleDisplayPublishStartTelemetry(
-        Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
+        Device->FrameBuffer.height, 0u, &SwapId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (asi_disp_swap_presents_closed(&Device->DcpPlatform.Rtkit.Swap) ||
+        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    asi_disp_swap_set_completion_source(&Device->DcpPlatform.Rtkit.Swap, true);
+    Device->D589CompletionProven = TRUE;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AppleDisplayQueryScanoutCapsV3(
@@ -1130,6 +1097,14 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
             HasCompletion = false;
             Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;
         }
+    } else if (Device->DcpTakeoverActive &&
+               !Device->ScanoutQuiescing &&
+               Device->DcpPlatform.Rtkit.IbootReady &&
+               Device->DcpPlatform.Rtkit.PanelPowered &&
+               HasCompletion) {
+        /* Pure iBoot endpoint 0x23 takeover retires surfaces via pipelined
+         * synchronous SET_SURFACE acknowledgements. */
+        CompletionSource = APPLE_DISPLAY_COMPLETION_IBOOT_SYNC;
     } else {
         CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
         HasCompletion = false;
@@ -1296,10 +1271,20 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Height = Scanout->Height;
         SurfaceToken = (uint64_t)(ULONG_PTR)Scanout;
     }
-    Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
-        &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
-        SurfaceToken, OutSwapId);
-    AppleDisplayQueueRingWorkerLocked(Device);
+    {
+        uint64_t StagedCursorGen = 0u;
+
+        AppleDisplayFoldCursorForPrimarySwapLocked(Device, &StagedCursorGen);
+        Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
+            &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
+            SurfaceToken, OutSwapId);
+        if (NT_SUCCESS(Status))
+            AppleDisplayNotePrimaryPresent(KeQueryInterruptTime());
+        AppleDisplayCommitFoldedCursorLocked(
+            Device, StagedCursorGen, NT_SUCCESS(Status) ? TRUE : FALSE);
+    }
+    if (Device->DcpPlatform.Rtkit.IomfbClientOpen)
+        AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status))
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
 

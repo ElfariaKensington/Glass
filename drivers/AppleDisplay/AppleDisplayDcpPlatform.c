@@ -290,12 +290,17 @@ NTSTATUS AppleDisplayDcpPlatformRelease(
 NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
     _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform,
     _In_ PHYSICAL_ADDRESS PhysicalAddress, _In_ SIZE_T Length,
-    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height)
+    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height,
+    _Out_opt_ PHYSICAL_ADDRESS *OutResolvedPhysicalAddress)
 {
     uint64_t DcpDva;
     uint64_t ScanoutDva;
+    PHYSICAL_ADDRESS ResolvedPhysical = PhysicalAddress;
     NTSTATUS Status;
 
+    if (OutResolvedPhysicalAddress != NULL) {
+        OutResolvedPhysicalAddress->QuadPart = 0;
+    }
     if (Platform == NULL || !Platform->Present ||
         PhysicalAddress.QuadPart <= 0 || Length == 0) {
         return STATUS_INVALID_PARAMETER;
@@ -320,12 +325,14 @@ NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
         PHYSICAL_ADDRESS DiscoveredPa;
         uint64_t DiscoveredLength = 0;
 
+        DiscoveredPa.QuadPart = 0;
         Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
             Platform, (uint64_t)Length, &DiscoveredPa, &DcpDva,
             &DiscoveredLength);
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
+        ResolvedPhysical = DiscoveredPa;
     } else {
         return Status;
     }
@@ -339,6 +346,9 @@ NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
         return Status;
     }
     Platform->InheritedFramebufferReady = TRUE;
+    if (OutResolvedPhysicalAddress != NULL) {
+        *OutResolvedPhysicalAddress = ResolvedPhysical;
+    }
     return STATUS_SUCCESS;
 }
 

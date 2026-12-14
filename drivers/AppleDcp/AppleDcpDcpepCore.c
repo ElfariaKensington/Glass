@@ -626,6 +626,11 @@ int asi_dcpep_swap_submit_v13_5_pack(
             config->cursor_dst_x, config->cursor_dst_y,
             config->cursor_rect_width, config->cursor_rect_height);
         swap_enabled |= UINT32_C(1) << cursor_slot;
+    } else if (config->cursor_clear) {
+        /* Explicitly update cursor_slot with zeroed surface/rects/IOVA so DCP
+         * disables the hardware cursor overlay instead of leaving the previous
+         * cursor image frozen on screen when Windows hides/switches cursor. */
+        swap_enabled |= UINT32_C(1) << cursor_slot;
     }
     if (config->clear_surfaces)
         swap_enabled |= ASI_DCPEP_SWAP_SET_BACKGROUND |
