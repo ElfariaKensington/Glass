@@ -272,11 +272,20 @@ tritonTranslateUsage(const D3D11DDIARG_CREATERESOURCE *a,
  * but the runtime's shared handle named no allocation, so DWM could not open
  * the surface and drew nothing for it. Driver key AgxwSharedBgraOnly=1
  * (REG_DWORD) restores the 32-bit-only rule. */
+#define TRITON_STD_DESC_DXGI_TAG 0x8000u
 static BOOL
-tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
+tritonDxgiToD3dFormat(DXGI_FORMAT format, BOOL primary, uint32_t *out)
 {
     if (out == NULL)
         return FALSE;
+    /* Legacy D3DDDIFMT values do not encode the sRGB transfer function.
+     * Preserve it across shared opens while retaining standard primaries. */
+    if (!primary && (format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                     format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+                     format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
+        *out = TRITON_STD_DESC_DXGI_TAG | (uint32_t)format;
+        return TRUE;
+    }
     switch (format) {
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
@@ -288,10 +297,12 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
         return TRUE;
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        if (primary)
+            return FALSE;
         *out = (uint32_t)D3DDDIFMT_A8B8G8R8;
         return TRUE;
     case DXGI_FORMAT_A8_UNORM:
-        if (tritonFdSharedBgraOnly())
+        if (primary || tritonFdSharedBgraOnly())
             return FALSE;
         *out = (uint32_t)D3DDDIFMT_A8;
         return TRUE;
@@ -304,6 +315,83 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
         if (tritonFdSharedBgraOnly())
             return FALSE;
         *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
+        return TRUE;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        if (primary || tritonFdSharedBgraOnly() || (uint32_t)format == 0u ||
+            (uint32_t)format >= TRITON_STD_DESC_DXGI_TAG)
+            return FALSE;
+        *out = TRITON_STD_DESC_DXGI_TAG | (uint32_t)format;
         return TRUE;
     default:
         return FALSE;
@@ -322,6 +410,8 @@ tritonIsWidenedSharedFormat(DXGI_FORMAT format)
 static DXGI_FORMAT
 tritonD3dToDxgiFormat(uint32_t format)
 {
+    if ((format & TRITON_STD_DESC_DXGI_TAG) != 0u)
+        return (DXGI_FORMAT)(format & ~TRITON_STD_DESC_DXGI_TAG);
     switch ((D3DDDIFORMAT)format) {
     case D3DDDIFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -1095,11 +1185,19 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (pD == NULL || args == NULL || resource == NULL ||
         pD->KTCallbacks.pfnAllocateCb == NULL ||
         args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
-        args->pMipInfoList == NULL || args->pInitialDataUP != NULL ||
+        args->pMipInfoList == NULL ||
+        (args->pInitialDataUP != NULL &&
+         (pD->pCtx1 == NULL || args->pInitialDataUP[0].pSysMem == NULL ||
+          (args->pPrimaryDesc != NULL &&
+           (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u))) ||
         args->MipLevels != 1u || args->ArraySize != 1u ||
         args->SampleDesc.Count != 1u || args->SampleDesc.Quality != 0u ||
         usage != D3D11_USAGE_DEFAULT || cpu != 0u ||
-        !tritonDxgiToD3dFormat(args->Format, &d3d_format)) {
+        !tritonDxgiToD3dFormat(
+            args->Format,
+            args->pPrimaryDesc != NULL &&
+                (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u,
+            &d3d_format)) {
         TR_LOG("external: shape declined dim=%u mips=%u slices=%u "
                "samples=%u/%u usage=%u cpu=0x%x fmt=%u bind=0x%08x "
                "misc=0x%08x init=%d",
@@ -2007,6 +2105,15 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
             tritonSetError(pD, E_OUTOFMEMORY);
             return;
         } else {
+            /* Every successful alias path owns one default subresource.
+             * Upload once after import and layout validation have succeeded. */
+            if (pArgs->pInitialDataUP != NULL) {
+                ID3D11DeviceContext1_UpdateSubresource(
+                    pD->pCtx1, r->pResource, 0u, NULL,
+                    pArgs->pInitialDataUP[0].pSysMem,
+                    pArgs->pInitialDataUP[0].SysMemPitch,
+                    pArgs->pInitialDataUP[0].SysMemSlicePitch);
+            }
             tritonResourceHoldDevice(pD, r);
             TR_LOG("CreateResource: aliased allocation=%u %ux%u fmt=%u",
                    (unsigned)r->hKMAllocation, (unsigned)r->Width,
@@ -2244,7 +2351,11 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     desc.Format = format;
     desc.SampleDesc.Count = 1u;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    /* Block-compressed textures cannot be render targets. */
+    if (!((format >= DXGI_FORMAT_BC1_TYPELESS && format <= DXGI_FORMAT_BC5_SNORM) ||
+          (format >= DXGI_FORMAT_BC6H_TYPELESS && format <= DXGI_FORMAT_BC7_UNORM_SRGB)))
+        desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED |
                      D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     if (linear_primary) {
@@ -2356,12 +2467,12 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     r->Depth = 1u;
     r->MipLevels = 1u;
     r->ArraySize = 1u;
-    r->BindFlags = D3D10_DDI_BIND_RENDER_TARGET |
-                   D3D10_DDI_BIND_SHADER_RESOURCE |
-                   D3D10_DDI_BIND_PRESENT;
+    r->BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+        r->BindFlags |= D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT;
     r->SampleDesc.Count = 1u;
     r->Usage = D3D10_DDI_USAGE_DEFAULT;
-    r->IsPresentable = TRUE;
+    r->IsPresentable = (r->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
     r->IsShared = TRUE;
     r->OwnsKmResource = FALSE;
     r->hKMResource = pArgs->hKMResource.handle;
@@ -2397,6 +2508,16 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
         return;
     if (tritonCheckDeviceRemoved(pD))
         return;
+    /* Publish pending G13 copies before DXVK enters its blocking map
+     * path. Explicit Flush waits for submission in this runtime. Map
+     * still owns completion and nonblocking probes must never flush. */
+    if (pD->GpuGeneration == 13u && mapFlags == 0u &&
+        r->Usage == D3D10_DDI_USAGE_STAGING &&
+        (map == D3D10_DDI_MAP_READ || map == D3D10_DDI_MAP_READWRITE)) {
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+        if (tritonCheckDeviceRemoved(pD))
+            return;
+    }
     hr = ID3D11DeviceContext1_Map(pD->pCtx1, r->pResource, subresource,
                                   (D3D11_MAP)map, mapFlags, &m);
     if (FAILED(hr)) {
@@ -2445,13 +2566,19 @@ tritonResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice,
         map = D3D11_MAP_WRITE;
     else
         return TRUE;
+    if (pD->GpuGeneration == 13u && tritonCheckDeviceRemoved(pD))
+        return FALSE;
     hr = ID3D11DeviceContext1_Map(pD->pCtx1, r->pResource, 0, map,
                                   D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr))
         ID3D11DeviceContext1_Unmap(pD->pCtx1, r->pResource, 0);
+    /* Report removal even when DXVK keeps returning STILL_DRAWING.
+     * No work on a lost device can become ready by polling again. */
+    if ((pD->GpuGeneration == 13u ||
+         (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING)) &&
+        tritonCheckDeviceRemoved(pD))
         return FALSE;
-    }
-    return TRUE;
+    return FAILED(hr);
 }
 
 void APIENTRY

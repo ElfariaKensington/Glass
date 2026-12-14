@@ -1206,6 +1206,17 @@ int ntasi_agx_initdata_g14x_v13_5_plan_addresses(
 #define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_SIZE 0x1884u
 #define NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE 0x12394u
 #define NTASI_AGX_INITDATA_G13_V13_5_PENDING_SUBMISSIONS_OFFSET 0x8974u
+#define NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET 0x111a8u
+#define NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET 0x159f0u
+#define NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES 0x800u
+_Static_assert(NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET +
+                       NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES <=
+                   NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE,
+               "G13 pending_stamps must fit in Globals");
+_Static_assert(NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET +
+                       NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES <=
+                   NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+               "G14X pending_stamps must fit in Globals");
 #define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_A_MAP_SIZE 0x8000u
 #define NTASI_AGX_INITDATA_G13_V13_5_HWDATA_B_MAP_SIZE 0x4000u
 #define NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_MAP_SIZE 0x14000u
@@ -1351,5 +1362,10 @@ struct ntasi_agx_fault_info_reg {
 };
 
 void ntasi_agx_fault_info_decode(uint64_t reg, struct ntasi_agx_fault_info_reg *out);
+
+/* Zero InitData Globals.pending_stamps[0..255] while firmware is halted
+ * (matching Linux Asahi GpuManager::mark_pending_events before recover). */
+int ntasi_agx_initdata_clear_pending_stamps(
+    bool g13, void *globals, size_t globals_size);
 
 #endif

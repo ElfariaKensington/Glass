@@ -1807,8 +1807,59 @@ static void test_g13_v13_5_handoff_variant(void)
     for (size_t i = 0; i < 3u; i++) free(aperture[i]);
 }
 
+static void test_clear_pending_stamps(void)
+{
+    uint8_t *g13 = malloc(NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE);
+    uint8_t *g14x = malloc(NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+    size_t i;
+
+    check(g13 != NULL && g14x != NULL, "allocate globals buffers");
+    memset(g13, 0xa5, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE);
+    memset(g14x, 0x5a, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+
+    check(ntasi_agx_initdata_clear_pending_stamps(true, NULL, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT &&
+          ntasi_agx_initdata_clear_pending_stamps(true, g13, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE - 1u) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT &&
+          ntasi_agx_initdata_clear_pending_stamps(false, g14x, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE - 1u) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT,
+          "clear_pending_stamps rejects NULL or undersized buffers");
+
+    check(ntasi_agx_initdata_clear_pending_stamps(true, g13, NTASI_AGX_INITDATA_G13_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_OK,
+          "clear_pending_stamps succeeds on G13");
+    check(g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET - 1u] == 0xa5u &&
+          g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET +
+              NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES] == 0xa5u,
+          "G13 surrounding globals bytes stay untouched");
+    for (i = 0; i < NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES; i++) {
+        if (g13[NTASI_AGX_INITDATA_G13_V13_5_PENDING_STAMPS_OFFSET + i] != 0u)
+            break;
+    }
+    check(i == NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES,
+          "all 0x800 G13 pending_stamps bytes cleared");
+
+    check(ntasi_agx_initdata_clear_pending_stamps(false, g14x, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_OK,
+          "clear_pending_stamps succeeds on G14X");
+    check(g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET - 1u] == 0x5au &&
+          g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET +
+               NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES] == 0x5au,
+          "G14X surrounding globals bytes stay untouched");
+    for (i = 0; i < NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES; i++) {
+        if (g14x[NTASI_AGX_INITDATA_G14X_V13_5_PENDING_STAMPS_OFFSET + i] != 0u)
+            break;
+    }
+    check(i == NTASI_AGX_INITDATA_PENDING_STAMPS_BYTES,
+          "all 0x800 G14X pending_stamps bytes cleared");
+
+    free(g13);
+    free(g14x);
+}
+
 int main(void)
 {
+    test_clear_pending_stamps();
     test_runtime_offsets();
     test_non_g14x_unchanged();
     test_uat_level_info_worked_values();

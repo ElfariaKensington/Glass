@@ -517,6 +517,12 @@ BOOLEAN AgxwAllocationValid(const AGXW_ALLOCATION *Allocation,
                                     const PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwAllocationOwnsCanonicalBacking(
     const AGXW_ALLOCATION *Allocation);
+BOOLEAN AgxwAllocationShadowGpuAuthoritative(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    const struct ntasi_agx_bo_shadow_page *Page);
+BOOLEAN AgxwAllocationShadowCanPublishLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record);
 VOID AgxwMemoryLock(PAGXW_ADAPTER Adapter);
 VOID AgxwMemoryUnlock(PAGXW_ADAPTER Adapter);
 AGXW_ALLOCATION *AgxwAllocationFromDriverHandle(

@@ -653,6 +653,8 @@ enum agxw_tdr_recovery_stage {
      * after closing submit admission.  RestartFromTimeout may leave this
      * healthy epoch intact instead of poisoning an empty queue. */
     AGXW_TDR_RECOVERY_STAGE_BENIGN_IDLE = 23,
+    AGXW_TDR_RECOVERY_STAGE_ASC_POWER_CYCLE = 24,
+    AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_DRAIN = 25,
 };
 
 enum agxw_lifecycle_restart_stage {

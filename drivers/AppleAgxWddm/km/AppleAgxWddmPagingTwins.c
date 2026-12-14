@@ -4264,8 +4264,14 @@ VOID AgxwPagingChangeEndLocked(
     AGXW_UNUSED(Operation);
     AGXW_UNUSED(Level);
     AGXW_UNUSED(Va);
-    if (Changed == 0u || !AgxwUsesAgx3Backend(Adapter))
+    if (Changed == 0u)
         return;
+    if (!AgxwUsesAgx3Backend(Adapter)) {
+        if (Process == NULL)
+            AgxwBumpUatMutationGenerationLocked(Adapter);
+        AgxwFlushPublishedUserUatProcessLocked(Adapter, Process);
+        return;
+    }
     if (Process == NULL)
         AgxwBumpUatMutationGenerationLocked(Adapter);
     AgxwG17RenderNotePteChangeLocked(Adapter, Process);

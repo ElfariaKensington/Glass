@@ -2602,6 +2602,11 @@ static NTSTATUS AgxwUpdatePageTable(
             else
                 AgxwG17RenderNoteFlushTlb(Adapter);
         }
+    } else if (new_valid != 0u) {
+        /* Legacy UserUat caches negative (0 -> valid) translations and
+         * intermediate table walks too; flush active ASIDs even when
+         * changed_valid == 0. */
+        AgxwFlushPublishedUserUatProcessLocked(Adapter, Update->hProcess);
     }
     if (deferred_shadows != NULL) {
         if (!AgxwUsesAgx3Backend(Adapter) &&
@@ -3629,6 +3634,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     BOOLEAN past;
     BOOLEAN out_of_phase;
     BOOLEAN overlap = FALSE;
+    BOOLEAN merge_fill = FALSE;
     HANDLE owner;
     LONG left = 0;
     NTSTATUS status;
@@ -3755,6 +3761,20 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         }
     }
 
+    /* For a G13 aperture fill the writer below targets VidMm PFNs. A
+     * bound GPU-only shadow skips the usual submit-time gather. Preserve
+     * bytes outside the fill before the write, then merge the changed PFNs
+     * while the same mappings and allocation are still locked. */
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13 &&
+        op.Resolved && !op.Transfer && !past && !failed && !zero_and_mark &&
+        (live != 0u || established != 0u) &&
+        !AgxwAllocationBackingRevokedLocked(Adapter, Allocation)) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, TRUE, &merge_fill);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
     /* Phase 2: the plan executed. */
     for (page = 0u; page < pages; page++) {
         const uint64_t first = page == 0u ? op.InPage : 0u;
@@ -3794,6 +3814,13 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         (VOID)AgxwMemoryPagingFrameFillLocked(
             Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
             (SIZE_T)first, (SIZE_T)(end - first), 0u, 0u);
+    }
+
+    if (merge_fill && !failed) {
+        status = AgxwMemoryPagingMergeFillLocked(
+            Adapter, Allocation, Offset, Size, FALSE, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     /* G17: what the end-of-boot read finds, then the mark. */
@@ -4172,6 +4199,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     else
                         AgxwG17RenderNoteFlushTlb(Adapter);
                 }
+            } else if (changed_valid == 0u && new_valid != 0u) {
+                AgxwFlushPublishedUserUatProcessLocked(
+                    Adapter, destination->OwnerProcess);
             }
             if (copy_deferred_shadows != NULL) {
                 if (!AgxwUsesAgx3Backend(Adapter) &&
@@ -4253,6 +4283,47 @@ static VOID AgxwPagingPersistEvidence(PAGXW_ADAPTER Adapter)
     Adapter->PagingEvidenceLastPersist = (LONG64)now;
     AgxwWritePagingEvidence(Adapter, (ULONG)(what | AGXW_PAGING_EVIDENCE_GROUPS),
                             flush != 0 ? TRUE : FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwFlushPublishedUserUatProcessLocked(
+    PAGXW_ADAPTER Adapter,
+    HANDLE Process)
+{
+    uint32_t index;
+    BOOLEAN flushed_any = FALSE;
+
+    if (Adapter == NULL || AgxwUsesAgx3Backend(Adapter) ||
+        !Adapter->HardwarePrepared || !Adapter->FirmwareBooted ||
+        Adapter->UserUat.ops.tlbi_asid == NULL ||
+        InterlockedCompareExchange(&Adapter->TdrDmaQuiesced, 0, 0) != 0)
+        return;
+
+    KeMemoryBarrier();
+    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
+        struct agxw_uat_context context;
+        uint32_t vm_id = index + 1u;
+
+        if (slot->state != AGXW_VM_SLOT_LIVE)
+            continue;
+        if (Process != NULL &&
+            slot->description.process_cookie !=
+                (uint64_t)(ULONG_PTR)Process)
+            continue;
+        RtlZeroMemory(&context, sizeof(context));
+        if (agxw_uat_backend_context_lookup(
+                &Adapter->UserUat, vm_id, &context) == AGXW_UAT_BACKEND_OK &&
+            context.state == AGXW_UAT_CONTEXT_PUBLISHED) {
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, vm_id);
+            flushed_any = TRUE;
+        }
+    }
+    if (flushed_any &&
+        Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION) {
+        AgxwUatInvalidateGlobalMappings();
+    }
 }
 
 static NTSTATUS AgxwFlushTlb(

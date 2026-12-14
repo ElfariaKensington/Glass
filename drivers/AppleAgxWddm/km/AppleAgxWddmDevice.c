@@ -452,6 +452,7 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
             }
         } else {
             adapter->UserDevices[device->VmId] = NULL;
+            AgxwSubmitResolutionInvalidateLocked(adapter);
             AgxwDetachSourceAliasesOnResetLocked(adapter, FALSE, device->VmId);
         }
     }

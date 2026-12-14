@@ -1764,15 +1764,19 @@ static void AgxwSchedulerWorkerService(void *Context)
         (void)AgxwSubmitPreemptHeldPump(context->Adapter);
         return;
     }
-    (void)AgxwSubmitPreemptHeldPump(context->Adapter);
-    (void)AgxwSubmitFenceDependencyPump(context->Adapter);
+    /* Drain GPU completions BEFORE pumping held/dependent submissions so any
+     * finished work immediately retires its shadow-writeback gate and fence
+     * dependencies. Pumping before drain on this same completion worker thread
+     * risks stalling behind an already-completed submission that only this
+     * thread can retire. */
     if (AgxwCompletionPollWorkOutstanding(context->Adapter) &&
         InterlockedCompareExchange(
             &context->Adapter->CompletionPoisoned, 0, 0) == 0) {
         context->Status =
             AgxwCompletionDrainApplicationRing(context->Adapter);
     }
-    /* A GPU signal can satisfy another context's dependency. */
+    /* A GPU signal can satisfy another context's dependency or release the
+     * shadow gate for preempt-held work. */
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
     (void)AgxwSubmitPreemptHeldPump(context->Adapter);
 }
@@ -3124,6 +3128,9 @@ static __forceinline VOID AgxwCompletionDeviceLockRelease(
 
 static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
 {
+    BOOLEAN dpc_needed = FALSE;
+    NTSTATUS final_status = STATUS_SUCCESS;
+
     for (;;) {
         AGXW_COMPLETION_LOCK_PERF lock_perf;
         struct agxw_completion_notification notification;
@@ -3131,6 +3138,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         uint8_t receipt_pipe_mask = 0u;
         BOOLEAN receipt_snapshot_valid = FALSE;
         BOOLEAN became_idle = FALSE;
+        BOOLEAN has_more = FALSE;
         NTSTATUS status;
         int result;
 
@@ -3179,13 +3187,19 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         }
         AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
-        if (result == AGXW_COMPLETION_EMPTY)
-            return STATUS_SUCCESS;
-        if (result != AGXW_COMPLETION_OK)
-            return STATUS_DEVICE_HARDWARE_ERROR;
-        if (!NT_SUCCESS(status))
-            return status == STATUS_DEVICE_HARDWARE_ERROR
-                       ? status : STATUS_RETRY;
+        if (result == AGXW_COMPLETION_EMPTY) {
+            final_status = STATUS_SUCCESS;
+            break;
+        }
+        if (result != AGXW_COMPLETION_OK) {
+            final_status = STATUS_DEVICE_HARDWARE_ERROR;
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            final_status = status == STATUS_DEVICE_HARDWARE_ERROR
+                               ? status : STATUS_RETRY;
+            break;
+        }
 
         /* A SetAddress from Triton's outer runtime device may already be
          * waiting on backing written by the nested Honeykrisp device. The
@@ -3206,11 +3220,14 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                     &Adapter->CompletionStore, &notification);
                 AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
                 KeLeaveCriticalRegion();
-                if (cancel_result != AGXW_COMPLETION_OK)
-                    return STATUS_DEVICE_HARDWARE_ERROR;
+                if (cancel_result != AGXW_COMPLETION_OK) {
+                    final_status = STATUS_DEVICE_HARDWARE_ERROR;
+                    break;
+                }
                 /* Keep both outcome and token-owned backing for a later
                  * DPC/work-item retry. */
-                return STATUS_RETRY;
+                final_status = STATUS_RETRY;
+                break;
             }
             if (AgxwDiagnosticsCountersEnabled(Adapter)) {
                 (void)InterlockedExchange64(
@@ -3229,7 +3246,8 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
             if (result != AGXW_COMPLETION_OK) {
                 AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
                 KeLeaveCriticalRegion();
-                return STATUS_DEVICE_HARDWARE_ERROR;
+                final_status = STATUS_DEVICE_HARDWARE_ERROR;
+                break;
             }
             notification.scheduler_notified = true;
             (void)InterlockedIncrement(
@@ -3247,7 +3265,8 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
             /* The fence/outcome and AcceptedSubmissionCount remain intact,
              * but scheduler_notified prevents callback replay.  Operation
              * release and heap retirement are explicitly retryable in-place. */
-            return STATUS_RETRY;
+            final_status = STATUS_RETRY;
+            break;
         }
         result = AgxwQueueCompletionNotificationCommitLocked(
             Adapter, &Adapter->CompletionStore, &notification);
@@ -3270,12 +3289,16 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 Adapter, &notification, receipt_target_stamp,
                 receipt_pipe_mask, TRUE, TRUE);
         }
+        if (NT_SUCCESS(status)) {
+            has_more = AgxwQueueHasPendingCompletionOutcomeLocked(Adapter);
+        }
         AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
         if (!NT_SUCCESS(status)) {
             /* NotifyInterrupt cannot be replayed after dxgkrnl accepted it.
              * A post-notify ledger/backing failure is therefore terminal. */
-            return STATUS_DEVICE_HARDWARE_ERROR;
+            final_status = STATUS_DEVICE_HARDWARE_ERROR;
+            break;
         }
         /* DestroyAllocation can detach an actively borrowed VM read snapshot
          * and defer its allocation until this terminal drops the last
@@ -3287,19 +3310,6 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 &Adapter->DestroyAllocationPendingCount, 0, 0) != 0) {
             AgxwReapPendingDestroyAllocations(Adapter);
         }
-        /* The final terminal makes a queued preempt immediately reportable.
-         * Publishing only a timer wake here leaves a 500-us handoff window:
-         * the timer can observe a residual DPC generation, retry that DPC and
-         * return without ever queueing the PASSIVE preempt publisher.  Live
-         * 0.1.790 reached exactly that state: every hardware fence completed,
-         * yet preempt 122 remained at FIFO depth one until ResetFromTimeout.
-         *
-         * This worker is already PASSIVE_LEVEL and has released DeviceLock.
-         * Publish the ready PREEMPTED head now, suppress the drain helper's
-         * own DPC request, then issue the one request that retires both the DMA
-         * completion above and that exact preempt.  The admission transaction
-         * retains later heads until this DPC is acknowledged; a busy or
-         * not-yet-ready drain retains its existing timer retry. */
         if (became_idle && InterlockedCompareExchange(
                 &Adapter->PreemptNotificationWakePending, 0, 0) != 0) {
             AGXW_PREEMPT_TAIL_CONTEXT tail_context;
@@ -3315,7 +3325,8 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                     &tail_result)) {
                 (void)InterlockedIncrement(
                     &Adapter->PreemptCompletionTailOrderFailures);
-                return STATUS_DEVICE_HARDWARE_ERROR;
+                final_status = STATUS_DEVICE_HARDWARE_ERROR;
+                break;
             }
             if (!tail_result.publish_attempted ||
                 tail_result.published_count !=
@@ -3323,10 +3334,19 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 (void)InterlockedIncrement(
                     &Adapter->PreemptCompletionTailOrderFailures);
             }
+            dpc_needed = FALSE;
         } else {
-            (void)AgxwCompletionQueueDpc(Adapter);
+            dpc_needed = TRUE;
+        }
+        if (!has_more) {
+            final_status = STATUS_SUCCESS;
+            break;
         }
     }
+    if (dpc_needed) {
+        (void)AgxwCompletionQueueDpc(Adapter);
+    }
+    return final_status;
 }
 
 static NTSTATUS AgxwCompletionDispatchOutcomes(PAGXW_ADAPTER Adapter)
@@ -3423,7 +3443,8 @@ static NTSTATUS AgxwCompletionCaptureFirmwareHalted(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     PAGXW_ADAPTER Adapter)
 {
     static const uint32_t channel_ids[3] = {
@@ -3440,6 +3461,9 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     };
     struct auxiliary_plan {
         volatile uint8_t *state;
+        const uint8_t *ring_base;
+        size_t ring_bytes;
+        uint32_t message_size;
         uint32_t message_count;
         uint32_t channel_id;
         uint32_t subchannel;
@@ -3447,6 +3471,7 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     } plans[8];
     PAGXW_INITDATA_ALLOCATION shared;
     BOOLEAN advanced = FALSE;
+    BOOLEAN saw_power_off = FALSE;
     uint32_t plan_count = 0u;
     uint32_t channel_index;
 
@@ -3479,6 +3504,10 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
             &Adapter->AuxiliaryRxChannels[channel_index];
         uint32_t subchannel;
 
+        const size_t subchannel_ring_bytes =
+            (size_t)expected_message_counts[channel_index] *
+            (size_t)expected_message_sizes[channel_index];
+
         if (channel->ring_access !=
                 NTASI_AGX_INITDATA_CHANNEL_RING_SHARED ||
             channel->state_offset > shared->Backing.Size ||
@@ -3487,6 +3516,12 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
             channel->state_size !=
                 (size_t)expected_subchannels[channel_index] *
                     NTASI_AGX_CHANSTATE_SIZE ||
+            channel->ring_offset > shared->Backing.Size ||
+            channel->ring_size >
+                shared->Backing.Size - channel->ring_offset ||
+            channel->ring_size !=
+                subchannel_ring_bytes *
+                    (size_t)expected_subchannels[channel_index] ||
             channel->subchannels != expected_subchannels[channel_index] ||
             channel->message_count !=
                 expected_message_counts[channel_index] ||
@@ -3513,6 +3548,12 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
                 (volatile uint8_t *)shared->Backing.CpuAddress +
                 channel->state_offset +
                 (size_t)subchannel * NTASI_AGX_CHANSTATE_SIZE;
+            plan->ring_base =
+                (const uint8_t *)shared->Backing.CpuAddress +
+                channel->ring_offset +
+                (size_t)subchannel * subchannel_ring_bytes;
+            plan->ring_bytes = subchannel_ring_bytes;
+            plan->message_size = channel->message_size;
             plan->message_count = channel->message_count;
             plan->channel_id = channel_ids[channel_index];
             plan->subchannel = subchannel;
@@ -3545,7 +3586,20 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
 
     for (channel_index = 0u; channel_index < plan_count; channel_index++) {
         struct auxiliary_plan *plan = &plans[channel_index];
-        int result = agxw_rx_ring_commit_sampled_prefix(
+        int result;
+
+        /* Inspect the sampled STATS ring window before advancing rptr, so
+         * firmware cannot overwrite those entries concurrently while we scan
+         * for StatsMsg::PowerOff. */
+        if (plan->channel_id == NTASI_AGX_INITDATA_CHAN_STATS &&
+            plan->discard.advanced != 0u &&
+            agxw_stats_ring_has_power_off(
+                plan->ring_base, plan->ring_bytes, plan->message_size,
+                plan->message_count, plan->discard.before_rptr,
+                plan->discard.advanced)) {
+            saw_power_off = TRUE;
+        }
+        result = agxw_rx_ring_commit_sampled_prefix(
             plan->state, NTASI_AGX_CHANSTATE_SIZE,
             plan->message_count, &plan->discard);
 
@@ -3586,6 +3640,8 @@ static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     }
 
     KeMemoryBarrier();
+    if (saw_power_off)
+        AgxwQueueNoteFirmwarePowerOffLocked(Adapter);
     if (!advanced)
         (VOID)InterlockedIncrement64(&Adapter->AuxiliaryRxEmptyCalls);
     return STATUS_SUCCESS;
@@ -3604,7 +3660,9 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         BOOLEAN timeout_deferred = FALSE;
         BOOLEAN timeout_discarded = FALSE;
         BOOLEAN timeout_recovery_raced = FALSE;
-        int result;
+        BOOLEAN has_pending_outcomes = FALSE;
+        ULONG batch_count = 0u;
+        int result = AGXW_COMPLETION_EMPTY;
 
         KeEnterCriticalRegion();
         AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
@@ -3615,12 +3673,30 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         if (NT_SUCCESS(status))
             status = AgxwCompletionEventLiveLocked(Adapter, &live);
         if (NT_SUCCESS(status)) {
-            result = AgxwQueueCompletionEventPrepareLocked(
-                Adapter, &live, &Adapter->CompletionStore,
-                &Adapter->CompletionTransaction);
-            (void)InterlockedExchange(
-                &Adapter->CompletionEventPrepareResult, (LONG)result);
-            if (result == AGXW_COMPLETION_OK) {
+            while (batch_count < 16u) {
+                BOOLEAN is_flag_event = FALSE;
+
+                result = AgxwQueueCompletionEventPrepareLocked(
+                    Adapter, &live, &Adapter->CompletionStore,
+                    &Adapter->CompletionTransaction);
+                (void)InterlockedExchange(
+                    &Adapter->CompletionEventPrepareResult, (LONG)result);
+                if (result != AGXW_COMPLETION_OK) {
+                    /* No event to consume. Sampling every pipe here reads
+                     * uncached memory under DeviceLock. Fault and TDR paths
+                     * capture their own progress independently. */
+                    if (result == AGXW_COMPLETION_EMPTY && batch_count == 0u &&
+                        AgxwDiagnosticsCaptureEnabled(Adapter) &&
+                        InterlockedCompareExchange(
+                            &Adapter->AcceptedSubmissionCount, 0, 0) > 0) {
+                        (void)AgxwQueueCaptureCompletionProgressLocked(
+                            Adapter, NULL);
+                    }
+                    break;
+                }
+                is_flag_event =
+                    Adapter->CompletionTransaction.drain.result.kind ==
+                    NTASI_AGX_EVENT_FLAG;
                 result = AgxwQueueCompletionTimeoutActionLocked(
                     Adapter, &live, &Adapter->CompletionTransaction,
                     &timeout_action);
@@ -3633,16 +3709,11 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
                         &recovery_report, sizeof(recovery_report));
                     if (!AgxwCompletionTimeoutRecoveryAllowedLocked(
                             Adapter)) {
-                        /* TDR or PnP owns this firmware epoch.  Leave the
-                         * TIMEOUT at the head and every owner live. */
                         result = agxw_completion_event_abort(
                             &Adapter->CompletionTransaction);
                         timeout_recovery_raced =
                             result == AGXW_COMPLETION_OK ? TRUE : FALSE;
                     } else {
-                        /* A firmware TIMEOUT halts the affected engine.  The
-                         * late success Flag cannot be published until this
-                         * ordered halted=0,resume=1 handshake completes. */
                         recovery_status = AgxwRecoveryHaltResume(
                             Adapter, AgxwCompletionCaptureFirmwareHalted,
                             NULL, &recovery_report);
@@ -3656,17 +3727,11 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
                                 result == AGXW_COMPLETION_OK ? TRUE : FALSE;
                         } else if (NT_SUCCESS(recovery_status) &&
                                    recovery_report.Succeeded != FALSE) {
-                            /* Rebuild from a fresh platform-acquired Event
-                             * snapshot after resume.  The pinned timeout
-                             * identity makes every later grace decision
-                             * exact and prevents a second recovery. */
                             result = agxw_completion_event_abort(
                                 &Adapter->CompletionTransaction);
                             timeout_deferred =
                                 result == AGXW_COMPLETION_OK ? TRUE : FALSE;
                         } else {
-                            /* Recovery failed while this epoch was still
-                             * ours.  Preserve the original fatal TIMEOUT. */
                             AgxwQueueCompletionTimeoutResetLocked(Adapter);
                             (void)AgxwQueueCaptureCompletionProgressLocked(
                                 Adapter,
@@ -3677,57 +3742,56 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
                                 &Adapter->CompletionTransaction);
                         }
                     }
+                    break;
                 } else if (result == AGXW_COMPLETION_OK &&
                            timeout_action == AgxwCompletionTimeoutDefer) {
-                    /* Keep rptr and every queue/owner record untouched.  The
-                     * private backend pins the recovered timeout identity and
-                     * bounded poll count; aborting the plan makes the next
-                     * retry rebuild against then-current immutable ledgers. */
                     result = agxw_completion_event_abort(
                         &Adapter->CompletionTransaction);
                     timeout_deferred =
                         result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                    break;
                 } else if (result == AGXW_COMPLETION_OK &&
                            timeout_action ==
                                AgxwCompletionTimeoutDiscard) {
-                    /* ActionLocked returns Discard only after this exact
-                     * timeout identity has completed its one halt/resume and
-                     * a fresh acquired snapshot proves a contiguous sequence
-                     * of reached same-record Flags ending in the timed pipe. */
                     result = AgxwQueueCompletionTimeoutDiscardLocked(
                         Adapter, &live,
                         &Adapter->CompletionTransaction);
                     timeout_discarded =
                         result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                    break;
                 } else if (result == AGXW_COMPLETION_OK) {
-                    /* Capture before apply clears the transaction and before
-                     * fault dispatch can stop firmware or retire backing. */
                     (void)AgxwQueueCaptureCompletionProgressLocked(
                         Adapter, &Adapter->CompletionTransaction);
                     result = AgxwQueueCompletionEventApplyLocked(
                         Adapter, &live, &Adapter->CompletionStore,
                         &Adapter->CompletionTransaction);
+                    if (result != AGXW_COMPLETION_OK)
+                        break;
+                    batch_count++;
+                    if (!is_flag_event)
+                        break;
+                } else {
+                    break;
                 }
-            } else if (result == AGXW_COMPLETION_EMPTY &&
-                       InterlockedCompareExchange(
-                           &Adapter->AcceptedSubmissionCount, 0, 0) > 0) {
-                /* The Event stamp remains the sole completion authority.  A
-                 * retained owner with no Event entry is nevertheless the
-                 * exact point where stable queue cursors are diagnostic. */
-                (void)AgxwQueueCaptureCompletionProgressLocked(
-                    Adapter, NULL);
             }
         } else {
             result = AGXW_COMPLETION_ERR_EVENT;
         }
+        has_pending_outcomes =
+            AgxwQueueHasPendingCompletionOutcomeLocked(Adapter);
         AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
+        /* A batch may end on a deferred timeout after earlier FLAGs
+         * committed. Dispatch those fences before returning STATUS_RETRY. */
+        if (has_pending_outcomes) {
+            NTSTATUS dispatch_status =
+                AgxwCompletionDispatchOutcomes(Adapter);
+            if (!NT_SUCCESS(dispatch_status))
+                return dispatch_status;
+        }
         if (timeout_recovery_raced)
             return STATUS_RETRY;
         if (timeout_deferred) {
-            /* Owner publication arms this same independent 2-ms poll, but
-             * re-arm explicitly so a doorbell-driven first observation can
-             * never depend on a concurrently expiring timer. */
             if (!AgxwCompletionArmHardwarePoll(Adapter) &&
                 !Adapter->Stopping && !Adapter->PnpRetainedStop &&
                 Adapter->Started &&
@@ -3737,19 +3801,12 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
             return STATUS_RETRY;
         }
         if (timeout_discarded)
-            /* The exact same-record Flag sequence remains at the new head.
-             * Process it through the ordinary queue/owner/scheduler path; no
-             * synthetic terminal or notification is created here. */
             continue;
         if (result == AGXW_COMPLETION_EMPTY)
-            break;
+            return STATUS_SUCCESS;
         if (result != AGXW_COMPLETION_OK)
             return NT_SUCCESS(status) ? STATUS_DEVICE_PROTOCOL_ERROR : status;
-        status = AgxwCompletionDispatchOutcomes(Adapter);
-        if (!NT_SUCCESS(status))
-            return status;
     }
-    return AgxwCompletionDispatchOutcomes(Adapter);
 }
 
 /* A drain that cannot run YET is not a protocol violation.

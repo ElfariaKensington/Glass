@@ -42,6 +42,21 @@ extern "C" {
 #define AGXW_READ_RETENTION_INLINE_CAPACITY 8u
 #define AGXW_READ_RETENTION_MAX_CAPACITY 4096u
 
+#define AGXW_STATS_MSG_TAG_POWER_OFF UINT32_C(0x03)
+#define AGXW_POWERED_QUEUE_CAPACITY 96u
+
+struct agxw_powered_queue_entry {
+    struct ntasi_agx_heap_token
+        tokens[NTASI_AGX_HEAP_CLASS_COUNT][AGXW_QUEUE_OBJECT_COUNT];
+    uint32_t token_count[NTASI_AGX_HEAP_CLASS_COUNT];
+};
+
+struct agxw_powered_queue_ring {
+    struct agxw_powered_queue_entry entries[AGXW_POWERED_QUEUE_CAPACITY];
+    uint32_t head;
+    uint32_t count;
+};
+
 enum agxw_queue_status {
     AGXW_QUEUE_OK = 0,
     AGXW_QUEUE_ERR_ARGUMENT = -1,
@@ -260,6 +275,32 @@ int agxw_queue_buffer_materialize(
         vm_views[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT],
     bool g13,
     struct agxw_queue_buffer_materialized *out);
+
+bool agxw_stats_ring_has_power_off(
+    const void *ring_base,
+    size_t ring_bytes,
+    uint32_t item_size,
+    uint32_t entry_count,
+    uint32_t before_rptr,
+    uint32_t advanced);
+
+void agxw_powered_queue_ring_init(struct agxw_powered_queue_ring *ring);
+
+int agxw_powered_queue_evict_oldest(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps);
+
+int agxw_powered_queue_push(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps,
+    struct ntasi_agx_heap_transaction *transaction);
+
+int agxw_powered_queue_drain_all(
+    struct agxw_powered_queue_ring *ring,
+    struct ntasi_agx_heap_set *heaps,
+    bool discard_unobserved);
+
+bool agxw_queue_drain_cold_compute(uint32_t generation, uint8_t new_pipes);
 
 #if defined(__cplusplus)
 }

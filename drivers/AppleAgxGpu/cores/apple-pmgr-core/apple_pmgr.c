@@ -613,6 +613,23 @@ int apple_pmgr_gpu_power_abort(const struct apple_pmgr_gpu_io *io,
     return APPLE_PMGR_TRANSITION_OK;
 }
 
+/* ACTUAL can still describe the previous state after TARGET changes.
+ * A bounded drive hands the caller stable, manual ownership of the domain.
+ * Do not gate on PS_RESET or BUSY: Apple Silicon PMGR hardware can assert
+ * PS_RESET/BUSY while power-gated (matching Linux apple-pmgr-pwrstate and
+ * m1n1 pmgr_set_mode), and requiring them clear caused 100% Stage-24
+ * STATUS_IO_TIMEOUT on T6000 full TDR restarts in 0.1.928.0. */
+static bool apple_pmgr_manual_mode_settled(uint32_t reg, uint8_t target)
+{
+    uint32_t forbidden = APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_RESET;
+
+    if (target != APPLE_PMGR_PS_PWRGATE)
+        forbidden |= APPLE_PMGR_DEV_DISABLE;
+    return apple_pmgr_ps_target(reg) == target &&
+           apple_pmgr_mode_reached(reg, target) &&
+           (reg & forbidden) == 0u;
+}
+
 int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
                                  enum apple_pmgr_gpu_domain domain,
                                  uint8_t target_mode,
@@ -636,10 +653,14 @@ int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
         return APPLE_PMGR_TRANSITION_IO;
     if (!apple_pmgr_mode_valid(apple_pmgr_ps_target(snapshot)))
         return APPLE_PMGR_TRANSITION_BLOCKED;
-    if (apple_pmgr_mode_reached(snapshot, target_mode) &&
-        (snapshot & APPLE_PMGR_AUTO_ENABLE) == 0u)
+    if (apple_pmgr_manual_mode_settled(snapshot, target_mode))
         return APPLE_PMGR_TRANSITION_OK;
-    if (io->write(io->opaque, domain,
+    if ((snapshot & APPLE_PMGR_RESET) != 0u)
+        return APPLE_PMGR_TRANSITION_BLOCKED;
+    if ((apple_pmgr_ps_target(snapshot) != target_mode ||
+         (snapshot & (APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_DEV_DISABLE |
+                      APPLE_PMGR_PS_RESET)) != 0u) &&
+        io->write(io->opaque, domain,
                   apple_pmgr_linux_set_mode_value(snapshot, target_mode)) != 0)
         return APPLE_PMGR_TRANSITION_IO;
     for (elapsed = 0u; elapsed < timeout_us; elapsed += interval_us) {
@@ -647,7 +668,9 @@ int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
             return APPLE_PMGR_TRANSITION_IO;
         if (observed != NULL)
             *observed = snapshot;
-        if (apple_pmgr_mode_reached(snapshot, target_mode))
+        if (snapshot == UINT32_MAX)
+            return APPLE_PMGR_TRANSITION_IO;
+        if (apple_pmgr_manual_mode_settled(snapshot, target_mode))
             return APPLE_PMGR_TRANSITION_OK;
         io->stall_us(io->opaque, interval_us);
     }

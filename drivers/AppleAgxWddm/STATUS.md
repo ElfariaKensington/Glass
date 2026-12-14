@@ -36,6 +36,14 @@ port and is not covered by it. Measured on the J316s:
   cross-process / dynamic-buffer / G13 shader isolation next), T6000
   `AppleCpuFreqPep` (CPUs still at 600 MHz boot P-state), and pipelined
   `tritonPresentPublishDirect` on G13.
+- 0.1.891 (not yet hardware-verified): G13 v6 Honeykrisp sends no GPU write
+  set for non-primary memory, so no shadow page was ever `gpu_dirty` and each
+  submit's read-set sync re-gathered VidMm's 4 KiB pages over completed GPU
+  output in 16 KiB shadows (0.1.889 run: 17,416 shadow pages bound, 1.99 GB
+  copy-in, 38 MB copy-out). GPU-only shadows are now GPU-authoritative after
+  bind (`AgxwAllocationShadowGpuAuthoritative`); registry evidence
+  `AgxwShadowGpuAuthSkips` / `AgxwShadowGpuAuthPublishes`. CPU-visible
+  GPU-written shadows still have no write set.
 
 The full G13 delta list, the offset tables and the per-item state are in
 `T6000-G13-PORT.md`.

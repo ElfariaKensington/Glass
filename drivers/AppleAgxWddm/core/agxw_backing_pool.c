@@ -226,7 +226,11 @@ int agxw_backing_pool_v1_partition_local(
     const uint64_t local_mask =
         AGXW_BACKING_POOL_LOCAL_SEGMENT_ALIGNMENT - 1u;
     const uint32_t cached_pages =
-        requested_local_size > AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE
+        (requested_local_size > AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE &&
+         (validated_header == NULL ||
+          validated_header->data_size <= requested_local_size ||
+          (validated_header->data_size - requested_local_size) <
+              UINT64_C(0x30000000)))
             ? (AGXW_BACKING_POOL_V1_PAGE_COUNT / 4u)
             : (AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u);
     uint64_t data_end;

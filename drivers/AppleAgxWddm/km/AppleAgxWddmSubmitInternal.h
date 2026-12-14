@@ -376,7 +376,8 @@ NTSTATUS AgxwSubmitRetainPrimaryWritesV6Locked(
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache);
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache);
 NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,

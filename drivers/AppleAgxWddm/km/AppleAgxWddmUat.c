@@ -11,6 +11,7 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_ARM64_TLBI_ASIDE1OS ARM64_SYSINSTR(1, 0, 8, 1, 2)
+#define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
 #define AGXW_KERNEL_UAT_JOURNAL_TAG 'JKWA'
 #define AGXW_USER_UAT_STATE_TAG 'SUWA'
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
@@ -279,7 +280,6 @@ NTSTATUS AgxwReplayRetainedUatEpochLocked(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
-        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
         Adapter->GpuPower.recovery_required ||
         Adapter->AscCpuStarted || Adapter->FirmwareBooted ||
         InterlockedCompareExchange(
@@ -748,9 +748,26 @@ static int32_t AgxwContext0Unpublish(void *Context)
     return 0;
 }
 
+/* agxw_kernel_policy emits global leaves (nG=0) in the shared TTBR1.
+ * ASIDE1OS for ASID zero can leave those translations live across page
+ * reuse. Finish the broadcast before returning pages to the allocator. */
+VOID AgxwUatInvalidateGlobalMappings(VOID)
+{
+    __dsb(_ARM64_BARRIER_SY);
+    (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    __isb(_ARM64_BARRIER_SY);
+}
+
 static VOID AgxwContext0Tlbi(void *Context)
 {
-    AgxwUatTlbiAsid(Context, 0u);
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter != NULL &&
+        adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION)
+        AgxwUatInvalidateGlobalMappings();
+    else
+        AgxwUatTlbiAsid(Context, 0u);
 }
 
 static int32_t AgxwContext0ConfigureUsers(
@@ -895,11 +912,6 @@ static int32_t AgxwKernelUatWrite64(
     return 0;
 }
 
-static VOID AgxwKernelUatSync(void *Context)
-{
-    AgxwUatTlbiAsid(Context, 0u);
-}
-
 _Use_decl_annotations_
 VOID AgxwInitializeContext0(PAGXW_ADAPTER Adapter)
 {
@@ -922,7 +934,7 @@ VOID AgxwInitializeContext0(PAGXW_ADAPTER Adapter)
     Adapter->KernelUatOps.free_page = AgxwKernelUatFreePage;
     Adapter->KernelUatOps.read64 = AgxwKernelUatRead64;
     Adapter->KernelUatOps.write64 = AgxwKernelUatWrite64;
-    Adapter->KernelUatOps.sync_tlbi = AgxwKernelUatSync;
+    Adapter->KernelUatOps.sync_tlbi = AgxwContext0Tlbi;
     agxw_kernel_uat_init(&Adapter->KernelUatMapper,
                          &Adapter->KernelUatOps);
 }
