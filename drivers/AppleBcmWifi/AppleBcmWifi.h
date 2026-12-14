@@ -243,12 +243,19 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      * 512 to 32 in the BT record).
      */
     WDFTIMER PollTimer;
+    PEX_TIMER HighResPollTimer;
+    WDFWORKITEM PollWorkItem;
+    EX_RUNDOWN_REF PollTimerRundown;
+    BOOLEAN PollTimerRundownWaited;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
+    volatile LONG PollWorkItemOwnsRearm;
+    volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
     LONG PollLastInterruptsClaimed;
+    ULONG PollNoMsiMsgStreak;
 
     /*
      * The BAR access gate (0.149.0.0). KMDF takes a started device out of D0

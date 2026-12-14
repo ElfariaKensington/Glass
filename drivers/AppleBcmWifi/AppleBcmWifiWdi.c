@@ -1173,6 +1173,43 @@ WdiSendLinkStateChange(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId)
  * names the associated AP while the link is up, else the broadcast address as
  * the model prescribes for non-peer counts.
  */
+static BOOLEAN
+AppleBcmWifiAssocFrameHasHeIe(const UCHAR *Frame, ULONG Length)
+{
+    ULONG offset = 6u; /* Capability (2) + Status (2) + AID (2) */
+
+    if (Frame == NULL || Length <= offset)
+        return FALSE;
+    while (offset + 2u <= Length) {
+        UCHAR eid = Frame[offset];
+        UCHAR elen = Frame[offset + 1u];
+
+        if (offset + 2u + (ULONG)elen > Length)
+            break;
+        if (eid == 255u && elen >= 2u &&
+            (Frame[offset + 2u] == 35u || Frame[offset + 2u] == 36u))
+            return TRUE;
+        offset += 2u + (ULONG)elen;
+    }
+    return FALSE;
+}
+
+static WDI_PHY_TYPE
+AppleBcmWifiSelectActivePhyType(const APPLE_BCM_WIFI_DEVICE_CONTEXT *Context)
+{
+    const APPLE_BCM_WIFI_WDI_STATE *wdi = &Context->Wdi;
+
+    if (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
+        return WDI_PHY_TYPE_HE;
+    if ((Context->StartTelemetry.phy_probe_state & 0x0020u) != 0u &&
+        AppleBcmWifiAssocFrameHasHeIe(wdi->AssocRespFrame,
+                                      wdi->AssocRespFrameLength))
+        return WDI_PHY_TYPE_HE;
+    return (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
+               ? WDI_PHY_TYPE_VHT
+               : WDI_PHY_TYPE_HT;
+}
+
 static VOID
 WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                        WIFIREQUEST Request, PVOID Buffer, UINT OutputLength,
@@ -1201,12 +1238,7 @@ WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     mac.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
     mac.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
 
-    phy.PhyType =
-        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
-            ? WDI_PHY_TYPE_VHT
-            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
-                   ? WDI_PHY_TYPE_HE
-                   : WDI_PHY_TYPE_HT);
+    phy.PhyType = AppleBcmWifiSelectActivePhyType(Context);
     phy.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
     phy.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
 
@@ -1831,12 +1863,7 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * a finer answer needs a firmware rate/phy query this driver doesn't
      * make yet.
      */
-    activePhyType =
-        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
-            ? WDI_PHY_TYPE_VHT
-            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
-                   ? WDI_PHY_TYPE_HE
-                   : WDI_PHY_TYPE_HT);
+    activePhyType = AppleBcmWifiSelectActivePhyType(Context);
     assoc.ActivePhyTypeList.ElementCount = 1;
     assoc.ActivePhyTypeList.pElements = &activePhyType;
     assoc.ActivePhyTypeList.MemoryInternallyAllocated = FALSE;
