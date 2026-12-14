@@ -221,6 +221,9 @@ struct ntasi_rtkit_runtime {
     enum ntasi_rtkit_power_state iop_power;
     enum ntasi_rtkit_power_state ap_power;
     uint32_t system_endpoints;
+    /* Bitmap of endpoints that have been successfully started. Used during
+     * warm restart to echo only started endpoints in EPMAP reply. */
+    uint32_t started_endpoints[NTASI_RTKIT_ENDPOINT_BITMAP_WORDS];
     /* The complete endpoint map, including application endpoints.  Asahi
      * rejects an app start/send unless the firmware advertised that endpoint;
      * keeping the full bitmap prevents an unadvertised GPU endpoint from

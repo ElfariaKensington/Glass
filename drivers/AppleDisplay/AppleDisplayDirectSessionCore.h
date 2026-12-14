@@ -342,8 +342,13 @@ struct asi_direct_session {
     uint8_t crashed;
     uint8_t serviceable; /* RTKit is up: service() may run */
     uint8_t stopped_early; /* config.last_step reached */
-    /* S2R DCP power-off / warm-restart state (T8142 / Linux PR 1941). */
-    uint8_t s2r_powered_off;
+    /* S2R DCP power-off / warm-restart state machine (T8142 / Linux PR 1941). */
+    enum asi_direct_s2r_state {
+        ASI_DIRECT_S2R_RUNNING = 0,      /* DCP CPU running, domains powered */
+        ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
+        ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
+        ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+    } s2r_state;
     uint8_t s2r_d572_seen;
     uint32_t s2r_d572_on;
     uint32_t s2r_last_step;
@@ -351,6 +356,7 @@ struct asi_direct_session {
     uint32_t s2r_suspends;
     uint32_t s2r_resumes;
     int32_t s2r_last_dcpep_status;
+    uint8_t s2r_534_failed; /* A534 OOB failed during resume, use in-band fallback */
     uint32_t s2r_last_call_idx;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit

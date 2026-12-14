@@ -1151,13 +1151,19 @@ static int J813sS2rPowerDown(void *Opaque)
         C->S2rPwrgate == NULL || C->S2rPsWrDis == NULL)
         return -1;
 
-    /* Mute mailbox ISR before stopping CPU and cutting domain power. */
-    C->S2rSavedIrqArmed = InterlockedExchange(&J813sIrq.Armed, 0);
+    /* Mute mailbox ISR before stopping CPU and cutting domain power.
+     * Serialize with ISR using ProducerBusy to prevent race where ISR
+     * reads Armed==1 then we set Armed=0, causing missed messages. */
     for (ULONG i = 0; i < 1000u; i++) {
-        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 0, 0) == 0)
+        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 1, 0) == 0)
             break;
         KeStallExecutionProcessor(5u);
     }
+    /* Now hold ProducerBusy - ISR cannot enter */
+    C->S2rSavedIrqArmed = InterlockedExchange(&J813sIrq.Armed, 0);
+    KeMemoryBarrier();
+    /* Release ProducerBusy - ISR will now see Armed==0 and exit */
+    (VOID)InterlockedExchange(&J813sIrq.ProducerBusy, 0);
 
     /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
     for (ULONG i = 0; i < 50u; i++) {
@@ -1273,6 +1279,15 @@ static int J813sS2rPowerUp(void *Opaque)
     J813sIrq.Head = 0u;
     J813sIrq.Tail = 0u;
     C->HasRxMsg = FALSE;
+    
+    /* Re-arm IRQ BEFORE warm_restart releases DCP CPU to prevent level-triggered
+     * IRQ storm when DCP starts sending messages. Use memory barrier. */
+    KeMemoryBarrier();
+    if (C->S2rSavedIrqArmed) {
+        (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+        C->S2rSavedIrqArmed = 0;
+    }
+    KeMemoryBarrier();
     return 0;
 }
 
@@ -3086,7 +3101,7 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        if (Run->Session->s2r_powered_off) {
+        if ((Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF)) {
             Handled = 0;
             Run->Gate->service_status = ASI_DIRECT_SESSION_OK;
         } else {
@@ -3488,7 +3503,7 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
         Status = asi_direct_external_panel_power(&Run->External, &Run->Owner,
                                                Run->Gate, On ? 1 : 0);
         if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
-            !Run->Session->s2r_powered_off && Run->C.S2rSavedIrqArmed) {
+            !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) && Run->C.S2rSavedIrqArmed) {
             (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
             Run->C.S2rSavedIrqArmed = 0;
         }
@@ -3501,7 +3516,7 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
         Status = asi_direct_owner_panel_power(&Run->Owner, Run->Session,
                                             Run->Gate, On ? 1 : 0);
         if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
-            !Run->Session->s2r_powered_off && Run->C.S2rSavedIrqArmed) {
+            !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) && Run->C.S2rSavedIrqArmed) {
             (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
             Run->C.S2rSavedIrqArmed = 0;
         }
@@ -3755,9 +3770,28 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
     PDIRECT_SESSION_RUN Run = J813sOwner;
     int Core;
     ULONG Attempt;
+    int Status;
+    
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     if (Run == NULL) return STATUS_SUCCESS;
+    
+    /* If S2R is suspended, resume DCP before quiesce to ensure mailbox works */
+    if (Run->Session != NULL && 
+        (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+         Run->Session->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED)) {
+        Status = asi_direct_session_s2r_resume(Run->Session);
+        if (Status != ASI_DIRECT_SESSION_OK) {
+            /* Cannot resume - return busy, do not wedge */
+            return STATUS_DEVICE_BUSY;
+        }
+        /* Ensure IRQ is armed after resume */
+        if (Run->C.S2rEnabled && Run->C.S2rSavedIrqArmed) {
+            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+            Run->C.S2rSavedIrqArmed = 0;
+        }
+    }
+    
     for (Attempt = 0; Attempt < 2; Attempt++) {
         J813sLock(Run);
         Run->Quiescing = TRUE;
@@ -3990,7 +4024,9 @@ NTSTATUS AppleDisplayDirectScanoutMap(const uint64_t *Pages, uint32_t Count,
     for (I = 0; I < Count; I++)
         if (!J813sExternalRam(&Run->C, Copy[I])) goto Done;
     J813sLock(Run);
-    if (Run->Stopped || Run->Quiescing) {
+    if (Run->Stopped || Run->Quiescing ||
+        Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
         Core = asi_direct_external_acquire(&Run->External, Run->Session,
@@ -4096,7 +4132,10 @@ NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     J813sLock(Run);
-    Status = Run->Stopped ? STATUS_DEVICE_NOT_READY :
+    Status = (Run->Stopped || 
+              Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ? 
+             STATUS_DEVICE_NOT_READY :
         J813sExternalStatus(asi_direct_external_unmap(&Run->External,
             (uint64_t)(ULONG_PTR)Handle));
     InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);

@@ -352,8 +352,14 @@ static int start_endpoint(struct ntasi_rtkit_runtime *runtime,
     uint64_t payload = with_type(MGMT_START_ENDPOINT) |
                        MGMT_START_ENDPOINT_FLAG |
                        (uint64_t)endpoint << MGMT_START_ENDPOINT_SHIFT;
+    int status;
 
-    return send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    if (status == 0) {
+        runtime->started_endpoints[endpoint / 32u] |=
+            UINT32_C(1) << (endpoint % 32u);
+    }
+    return status;
 }
 
 static bool endpoint_advertised(const struct ntasi_rtkit_runtime *runtime,
@@ -785,10 +791,16 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
         reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
         if (runtime->warm_restart) {
-            if (done)
-                reply |= (uint64_t)bitmap;
-            else
-                reply |= (uint64_t)bitmap | (UINT64_C(1) << 1);
+            /* Echo only started endpoints in warm restart reply */
+            uint32_t started_mask = 0;
+            uint32_t word = base / 32u;
+            if (word < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS) {
+                started_mask = runtime->started_endpoints[word] & bitmap;
+            }
+            reply |= (uint64_t)started_mask;
+            /* Clear EPMAP_REPLY_MORE on final part */
+            if (!done)
+                reply |= (UINT64_C(1) << 1);
         }
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_REPLY_EPMAP;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT, reply);

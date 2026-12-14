@@ -20,8 +20,13 @@ static struct asi_direct_external_surface *find(struct asi_direct_external *b,
 static int healthy(const struct asi_direct_external *b)
 {
     const struct asi_direct_session *s = b->session;
-    return s != NULL && s->started && !s->crashed && !s->dart_stopped &&
-           !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+    /* Reject MMIO/DART operations when S2R has domains powered off */
+    if (s == NULL || !s->started || s->crashed || s->dart_stopped)
+        return 0;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_FAULTED)
+        return 0;
+    return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
 }
 static void release_if_empty(struct asi_direct_external *b)
 {
@@ -593,7 +598,9 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
-        if (s->s2r_powered_off) {
+        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+            s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+            s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
             status = asi_direct_session_s2r_resume(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->off_window;
