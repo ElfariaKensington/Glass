@@ -721,15 +721,22 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
 /* Pure UMA dedicated VRAM reporting size for Segment 2 (reporting-only,
  * PopulatedFromSystemMemory=0, CpuVisible=0, zero physical RAM reserved).
  * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
- * DXGI adapter with DedicatedVideoMemory == 0 and displays "No dedicated VRAM
- * / No GPU installed", and legacy games/tools expect non-zero VRAM. Default
- * 512 MiB; override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
-static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject)
+ * DXGI adapter with DedicatedVideoMemory == 0, and games/engines check
+ * DedicatedVideoMemory for texture-budget / VRAM-minimum gates. Default scales
+ * to 25% of OS RAM aligned to 64 MiB and clamped [512 MiB, 4096 MiB] (capped
+ * at ApertureSegmentSize); override via driver-key DWORD
+ * AgxwUmaDedicatedVramMb (0 disables). */
+static SIZE_T AgxwComputeUmaDedicatedVramSize(
+    PDEVICE_OBJECT PhysicalDeviceObject,
+    SIZE_T ApertureSegmentSize)
 {
+    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
-    const UINT64 kMinBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinOverrideBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinAutoBytes = UINT64_C(512) * 1024u * 1024u;
     const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
     ULONG overrideMb = 0u;
+    UINT64 target = kDefaultBytes;
 
     if (PhysicalDeviceObject != NULL &&
         AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwUmaDedicatedVramMb",
@@ -739,13 +746,43 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObjec
             return 0u;
         req = (UINT64)overrideMb * 1024u * 1024u;
         req &= ~((UINT64)AGXW_WDDM_LARGE_PAGE_SIZE - 1u);
-        if (req < kMinBytes)
-            req = kMinBytes;
+        if (req < kMinOverrideBytes)
+            req = kMinOverrideBytes;
         if (req > kMaxBytes)
             req = kMaxBytes;
         return (SIZE_T)req;
     }
-    return (SIZE_T)kDefaultBytes;
+
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+        if (ranges != NULL) {
+            UINT64 totalBytes = 0u;
+            for (SIZE_T i = 0u; ; i++) {
+                if (ranges[i].BaseAddress.QuadPart == 0 &&
+                    ranges[i].NumberOfBytes.QuadPart == 0)
+                    break;
+                if (ranges[i].NumberOfBytes.QuadPart > 0) {
+                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
+                    if (totalBytes <= UINT64_MAX - len)
+                        totalBytes += len;
+                }
+            }
+            ExFreePool(ranges);
+            if (totalBytes >= kMinAutoBytes * 4u) {
+                target = (totalBytes / 4u) & ~(kAlign - 1u);
+                if (target < kMinAutoBytes)
+                    target = kMinAutoBytes;
+                if (target > kMaxBytes)
+                    target = kMaxBytes;
+            }
+        }
+    }
+    if (ApertureSegmentSize != 0u && target > (UINT64)ApertureSegmentSize) {
+        target = (UINT64)ApertureSegmentSize & ~(kAlign - 1u);
+        if (target < kMinAutoBytes)
+            target = (UINT64)ApertureSegmentSize;
+    }
+    return (SIZE_T)target;
 }
 
 static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
@@ -915,7 +952,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->ApertureSegmentSize =
         AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
     adapter->UmaDedicatedVramSize =
-        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject);
+        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject,
+                                        adapter->ApertureSegmentSize);
     /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
      * capture materially perturbs DWM timing and is not correctness state. */
     adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;

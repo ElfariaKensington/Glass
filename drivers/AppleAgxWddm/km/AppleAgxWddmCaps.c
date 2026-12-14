@@ -4366,10 +4366,10 @@ static NTSTATUS AgxwQuery64BitOnlyCaps(
     caps = (DXGK_64_BIT_ONLY_CAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* The kernel driver and UMD are native ARM64-only.  Do not invite the OS
-     * to load an x86 or 32-bit userspace driver that this package cannot
-     * provide. */
-    caps->SupportsOnly64Bit = 1;
+    /* The package ships a 32-bit x86 WoW64 D3D11 UMD via UserModeDriverNameWow
+     * alongside the native ARM64/ARM64EC UMDs, and all private-driver-data
+     * wire structs are fixed-width across 32-bit and 64-bit callers. */
+    caps->SupportsOnly64Bit = 0;
     return STATUS_SUCCESS;
 }
 

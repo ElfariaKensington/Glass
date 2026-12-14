@@ -448,8 +448,13 @@ struct g15_inflight_render {
     uint64_t vdm_base;
     uint64_t since;
     uint32_t polls;
+    uint32_t flags;
+    uint16_t width;
+    uint16_t height;
+    uint8_t utile_width;
+    uint8_t utile_height;
     uint8_t is_rt;
-    uint8_t pad[3];
+    uint8_t pad;
 };
 
 struct agxw_g15_job_state {
@@ -3767,13 +3772,16 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     slot->vdm_base = cmd.vdm_base;
     slot->since = now;
     slot->polls = 0u;
+    slot->flags = cmd.flags;
+    slot->width = cmd.width;
+    slot->height = cmd.height;
+    slot->utile_width = cmd.utile_width;
+    slot->utile_height = cmd.utile_height;
     slot->is_rt = (rt[0].scs.enabled != 0u || rt[1].scs.enabled != 0u ||
                    rt[0].ift.enabled != 0u || rt[1].ift.enabled != 0u)
                       ? 1u
                       : 0u;
-    slot->pad[0] = 0u;
-    slot->pad[1] = 0u;
-    slot->pad[2] = 0u;
+    slot->pad = 0u;
 
     gs->draw_ordinal = next_draw;
     if (gs->submit_vdm_count < 128u)
@@ -4318,11 +4326,11 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
                 ((uint64_t)(stamp_reached(get32_v(gs->q_fs.user_stamp.mem.cpu, 0u), head_slot->fs_stamp, gs->q_fs.target_stamp) ? 1u : 0u) << 53);
             bs->diag_words[0] = ta_rd | (ta_wr << 8) | (ta_hd << 16) | (fs_rd << 24) |
                                 (fs_wr << 32) | (fs_hd << 40) | flags_hi;
-            bs->diag_words[1] = ((uint64_t)(gs->last_render.width & 0xffffu)) |
-                                ((uint64_t)(gs->last_render.height & 0xffffu) << 16) |
-                                ((uint64_t)(gs->last_render.utile_width & 0xffu) << 32) |
-                                ((uint64_t)(gs->last_render.utile_height & 0xffu) << 40) |
-                                ((uint64_t)(gs->last_render.flags & 0xffffu) << 48);
+            bs->diag_words[1] = ((uint64_t)(head_slot->width & 0xffffu)) |
+                                ((uint64_t)(head_slot->height & 0xffffu) << 16) |
+                                ((uint64_t)(head_slot->utile_width & 0xffu) << 32) |
+                                ((uint64_t)(head_slot->utile_height & 0xffu) << 40) |
+                                ((uint64_t)(head_slot->flags & 0xffffu) << 48);
             const uint8_t *its = (const uint8_t *)ru->its.mem.cpu;
             bs->diag_words[2] = its != NULL ? get64_unaligned_v(its, 0x00u) : 0u; /* ta_start */
             bs->diag_words[3] = its != NULL ? get64_unaligned_v(its, 0x08u) : 0u; /* ta_end */
@@ -5263,9 +5271,18 @@ void agxw_g15_job_record_fault_log(struct agxw_g17_job *job, uint32_t pid, int32
             uint64_t us = (now_t - hr->since) / tpu;
             e->elapsed_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
         }
-        e->width_height = (gs->last_render.width & 0xffffu) |
-                          ((gs->last_render.height & 0xffffu) << 16);
-        e->render_flags = gs->last_render.flags;
+        if (hr != NULL)
+        {
+            e->width_height = ((uint32_t)hr->width & 0xffffu) |
+                              (((uint32_t)hr->height & 0xffffu) << 16);
+            e->render_flags = hr->flags;
+        }
+        else
+        {
+            e->width_height = (gs->last_render.width & 0xffffu) |
+                              ((gs->last_render.height & 0xffffu) << 16);
+            e->render_flags = gs->last_render.flags;
+        }
         if (hr != NULL && hr->unit < G15_UNITS)
         {
             const struct g15_render_unit *ru = &gs->render[hr->unit];

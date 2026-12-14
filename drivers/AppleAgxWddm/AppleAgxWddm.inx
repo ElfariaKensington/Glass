@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/13/2026,0.1.943.0
+DriverVer   = 12/14/2026,0.1.952.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3451,6 +3451,7 @@ AppleAgxWddm.sys          = 1,,
 AuroraD3D11Triton.dll     = 1,,
 AuroraD3D11Triton_arm64.dll = 1,,
 AuroraD3D11Triton_ec.dll  = 1,,
+AuroraD3D11Triton_x86.dll = 1,,
 AuroraD3D12.dll           = 1,,
 AuroraD3D12_arm64.dll     = 1,,
 AuroraD3D12_ec.dll        = 1,,
@@ -3489,6 +3490,7 @@ HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 4
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton_x86.dll","%13%\AuroraD3D11Triton_x86.dll",AgxwNoUmd.dll
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 G13G"
@@ -3512,6 +3514,7 @@ HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 2
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton_x86.dll","%13%\AuroraD3D11Triton_x86.dll",AgxwNoUmd.dll
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max G15C"
@@ -3535,6 +3538,7 @@ HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 5
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton_x86.dll","%13%\AuroraD3D11Triton_x86.dll",AgxwNoUmd.dll
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, OpenGLDriverName, %REG_MULTI_SZ%, "%13%\libgallium_wgl.dll"
 HKR,, OpenGLFlags, %REG_DWORD%, 3
@@ -3561,6 +3565,7 @@ HKR,, AgxwStartMode, %REG_DWORD%, 2
 HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton_x86.dll","%13%\AuroraD3D11Triton_x86.dll",AgxwNoUmd.dll
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
@@ -3619,6 +3624,7 @@ AppleAgxWddm.sys
 AuroraD3D11Triton.dll,,,0
 AuroraD3D11Triton_arm64.dll,,,0
 AuroraD3D11Triton_ec.dll,,,0
+AuroraD3D11Triton_x86.dll,,,0
 AuroraD3D12.dll,,,0
 AuroraD3D12_arm64.dll,,,0
 AuroraD3D12_ec.dll,,,0
@@ -3726,6 +3732,7 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 [AppleAgxWddm_SoftwareDeviceSettings]
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D12.dll
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11Triton_x86.dll,%13%\AuroraD3D11Triton_x86.dll,%13%\AuroraD3D11Triton_x86.dll,AgxwNoUmd.dll
 HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
 ; Normal FULL mode owns DCP and must use AppleDisplay v3 direct scanout.
 ; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic
@@ -3760,8 +3767,8 @@ HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 1
 ; intact. Shipping 0 here meant every package reinstall silently reverted the
 ; machine to the iBoot path mid-investigation.
 HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
-; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
-; See the correction block above.
+; UserModeDriverNameWow is registered above, pointing to the PE32 x86 build
+; AuroraD3D11Triton_x86.dll alongside the native ARM64/ARM64EC UMDs.
 ; One physical adapter owns the panel and AGX. Do not publish RenderOnlyAdapter
 ; or a hybrid dList: both were live-falsified and kept DWM on WARP.
 
