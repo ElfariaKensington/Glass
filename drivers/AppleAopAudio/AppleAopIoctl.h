@@ -12,8 +12,8 @@
  * produces the answer whether or not the audio endpoint ever works.
  *
  * There is deliberately no IOCTL that writes a register, starts DMA, or
- * changes the boot policy.  The boot policy lives in the service's registry
- * key (BootPolicy) and is read once, in AddDevice.
+ * changes the boot policy. PrepareHardware reads the device's BootPolicy
+ * value, or J316sBootPolicy for the J316s resource layout.
  */
 
 #ifndef CTL_CODE
@@ -162,7 +162,7 @@ typedef enum _NTASI_AOP_DATAPATH_STATE {
     NtasiAopDataPathBypass = 1,        /* aop_dart streams bypass: DVA == PA  */
     NtasiAopDataPathBlockedTranslate = 2, /* DART is translating; refused     */
     NtasiAopDataPathBlockedStreamOff = 3, /* neither translate nor bypass     */
-    NtasiAopDataPathBlockedParams = 4,    /* PARAMS did not match T8110/16 KiB */
+    NtasiAopDataPathBlockedParams = 4,    /* DART geometry or bypass unsupported */
     NtasiAopDataPathBlockedNoDart = 5,    /* DART window absent                */
 } NTASI_AOP_DATAPATH_STATE;
 
@@ -391,7 +391,7 @@ typedef struct _NTASI_AOP_SENSOR_SVC_ENTRY {
     UCHAR Ep;
     UCHAR Reserved[3];
     ULONG Chan;
-    CHAR  Name[32];
+    char  Name[32];
 } NTASI_AOP_SENSOR_SVC_ENTRY, *PNTASI_AOP_SENSOR_SVC_ENTRY;
 
 typedef struct _NTASI_AOP_SENSOR_CAL_ENTRY {
@@ -417,7 +417,7 @@ typedef struct _NTASI_AOP_SENSOR_BROKER_INFO {
 typedef struct _NTASI_AOP_SENSOR_EPIC_REQ {
     UCHAR  Ep;
     UCHAR  Reserved0;
-    USHORT Subtype;
+    unsigned short Subtype;
     ULONG  Chan;
     ULONG  RetLen;
     ULONG  BodyLen;
@@ -433,7 +433,7 @@ typedef struct _NTASI_AOP_SENSOR_EPIC_RESP {
 typedef struct _NTASI_AOP_SENSOR_REPORT_ENTRY {
     UCHAR  Ep;
     UCHAR  Reserved0;
-    USHORT Subtype;
+    unsigned short Subtype;
     ULONG  Chan;
     ULONG  Len;
     UCHAR  Data[NTASI_AOP_BROKER_REPORT_MAX_BYTES];

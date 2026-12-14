@@ -108,12 +108,16 @@ static const struct ntasi_mca_render_desc ntasi_mca_j313_render = {
     false,
 };
 
-NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
+static NTSTATUS AppleMcaRenderStartInternal(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 {
     const struct ntasi_mca_render_desc *desc =
-        Adapter->IsT8103 ? &ntasi_mca_j313_render : &ntasi_mca_j414s_render;
+        Adapter->IsT8103 ? &ntasi_mca_j313_render :
+        (Adapter->J316s ? &ntasi_mca_j316s_headphone_render :
+                          &ntasi_mca_j414s_render);
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     struct ntasi_mca_render_auth auth;
+    const ULONG frames = Adapter->J316s ? NTASI_MCA_HEADPHONE_PERIOD_FRAMES :
+                                          NTASI_MCA_RENDER_PERIOD_FRAMES;
     ULONG mix_bytes;
     NTSTATUS status;
 
@@ -145,6 +149,12 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         }
         /* Initialise auth via single wrapper (cleared token; T8103 uses speakerguardd + ATSP gate). */
         (VOID)AppleMcaRenderAuthorise(Adapter, &auth);
+    } else if (Adapter->J316s) {
+        if (Adapter->Mic.Running)
+            return STATUS_DEVICE_BUSY;
+        if (ntasi_mca_render_authorise_headphones(AppleMcaHeadphoneRouteSafe(Adapter),
+                                                   &auth) != NTASI_MCA_RENDER_OK)
+            return STATUS_ACCESS_DENIED;
     } else {
         /*
          * The sense capture must already be running.  Not because the code needs
@@ -162,7 +172,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         }
     }
 
-    status = AppleMcaDmaSetupRender(Adapter, desc, NTASI_MCA_RENDER_PERIOD_FRAMES,
+    status = AppleMcaDmaSetupRender(Adapter, desc, frames,
                                     NTASI_MCA_RENDER_PERIODS, SampleRate);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.RenderStatus = status;
@@ -171,18 +181,26 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 
     /* One allocation for both staging buffers: the six-channel mix the DMA
      * ring is filled from, followed by the stereo period it is mapped from. */
-    mix_bytes = NTASI_MCA_RENDER_PERIOD_FRAMES *
+    mix_bytes = frames *
                 (ntasi_mca_render_frame_bytes(desc) +
                  NTASI_MCA_RENDER_ENDPOINT_CHANNELS * (ULONG)sizeof(int32_t));
     ren->MixBuffer = (int32_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, mix_bytes,
                                                 NTASI_MCA_POOL_TAG);
     if (ren->MixBuffer == NULL) {
-        Adapter->Telemetry.RenderStatus = STATUS_INSUFFICIENT_RESOURCES;
+        status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
-    ren->MixBufferFrames = NTASI_MCA_RENDER_PERIOD_FRAMES;
-    ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
+    ren->MixBufferFrames = frames;
+    ren->StereoBuffer = ren->MixBuffer + (SIZE_T)frames *
                                              desc->channels;
+
+    if (Adapter->J316s) {
+        status = AppleMcaClusterEnableClocks(Adapter, desc->cluster, desc->bclk_ratio,
+                                              SampleRate);
+        if (!NT_SUCCESS(status))
+            goto fail;
+        Adapter->JackClockEnabled = TRUE;
+    }
 
     status = AppleMcaDmaConfigureRender(Adapter, auth);
     if (!NT_SUCCESS(status)) {
@@ -196,7 +214,8 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
      * between "driving" and "the supervisor knows we are driving" is exactly
      * the window in which a dead sense path would go unnoticed.
      */
-    AppleMcaSafetySetOutputActive(Adapter, TRUE);
+    if (!Adapter->J316s)
+        AppleMcaSafetySetOutputActive(Adapter, TRUE);
 
     /*
      * THE BIT STREAM BEFORE THE AMPLIFIERS.
@@ -223,7 +242,8 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
      */
     status = AppleMcaDmaStartRender(Adapter, auth);
     if (!NT_SUCCESS(status)) {
-        AppleMcaSafetySetOutputActive(Adapter, FALSE);
+        if (!Adapter->J316s)
+            AppleMcaSafetySetOutputActive(Adapter, FALSE);
         Adapter->Telemetry.RenderStatus = status;
         goto fail;
     }
@@ -238,6 +258,17 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
         }
     }
 #endif
+    if (Adapter->J316s) {
+        status = AppleMcaDmaConnectRenderPort(Adapter, auth);
+        if (NT_SUCCESS(status))
+            status = AppleMcaJackPrepareHeadphones(Adapter);
+        if (NT_SUCCESS(status))
+            status = AppleMcaJackUpdateHeadphoneMute(Adapter);
+        if (!NT_SUCCESS(status))
+            goto fail;
+        Adapter->Telemetry.RenderStatus = STATUS_SUCCESS;
+        return STATUS_SUCCESS;
+    }
 #if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
     /*
      * Phase 2 only, and compiled out below that.  The port connect comes
@@ -277,19 +308,43 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     return STATUS_SUCCESS;
 
 fail:
+    if (Adapter->J316s)
+        AppleMcaJackStopHeadphones(Adapter);
     /* AppleMcaDmaStopRender requires CaptureLock; the release takes it
      * itself and must not be called with it held. */
     WdfSpinLockAcquire(Adapter->CaptureLock);
     AppleMcaDmaStopRender(Adapter);
     WdfSpinLockRelease(Adapter->CaptureLock);
     AppleMcaDmaReleaseRender(Adapter);
+    if (Adapter->J316s && Adapter->JackClockEnabled) {
+        AppleMcaClusterDisableClocks(Adapter, desc->cluster);
+        Adapter->JackClockEnabled = FALSE;
+    }
     if (ren->MixBuffer != NULL) {
         ExFreePoolWithTag(ren->MixBuffer, NTASI_MCA_POOL_TAG);
         ren->MixBuffer = NULL;
         ren->StereoBuffer = NULL;
         ren->MixBufferFrames = 0;
     }
-    return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+    Adapter->Telemetry.RenderStatus = NT_SUCCESS(status) ?
+                                         STATUS_UNSUCCESSFUL : status;
+    return Adapter->Telemetry.RenderStatus;
+}
+
+NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
+{
+    NTSTATUS status;
+
+    if (!Adapter->J316s)
+        return AppleMcaRenderStartInternal(Adapter, SampleRate);
+
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+    if (!Adapter->Render.Running)
+        Adapter->HeadphonePcmSeen = FALSE;
+    status = AppleMcaRenderStartInternal(Adapter, SampleRate);
+    Adapter->Telemetry.RenderStatus = status;
+    WdfWaitLockRelease(Adapter->JackLock);
+    return status;
 }
 
 /*
@@ -305,7 +360,7 @@ fail:
  * it is I2C plus a 7 ms output ramp, and spinning at DISPATCH_LEVEL for 7 ms
  * is a clock watchdog waiting to fire.
  */
-VOID AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter)
+static VOID AppleMcaRenderStopInternal(PNTASI_MCA_ADAPTER Adapter)
 {
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     int32_t *mix;
@@ -322,7 +377,13 @@ VOID AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter)
      *    Takes no token: silencing must never depend on being allowed to
      *    drive, or a trip could not be enforced.
      */
-    AppleMcaAmpOutputDisableAll(Adapter);
+    if (Adapter->J316s) {
+        if (!ren->Configured)
+            return;
+        AppleMcaJackStopHeadphones(Adapter);
+    } else {
+        AppleMcaAmpOutputDisableAll(Adapter);
+    }
 
     /*
      * 2. Under the lock: pins, SERDES and controller off, staging buffers
@@ -339,11 +400,25 @@ VOID AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter)
     WdfSpinLockRelease(Adapter->CaptureLock);
 
     /* 3. And only now the frees, when nothing can still be holding them. */
-    AppleMcaSafetySetOutputActive(Adapter, FALSE);
+    if (Adapter->J316s && Adapter->JackClockEnabled) {
+        AppleMcaClusterDisableClocks(Adapter, ntasi_mca_j316s_headphone_render.cluster);
+        Adapter->JackClockEnabled = FALSE;
+    } else if (!Adapter->J316s) {
+        AppleMcaSafetySetOutputActive(Adapter, FALSE);
+    }
     AppleMcaDmaReleaseRender(Adapter);
     if (mix != NULL) {
         ExFreePoolWithTag(mix, NTASI_MCA_POOL_TAG);
     }
+}
+
+VOID AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter->J316s)
+        WdfWaitLockAcquire(Adapter->JackLock, NULL);
+    AppleMcaRenderStopInternal(Adapter);
+    if (Adapter->J316s)
+        WdfWaitLockRelease(Adapter->JackLock);
 }
 
 /*
@@ -485,12 +560,12 @@ static VOID AppleMcaRenderCaptureLocked(PNTASI_MCA_ADAPTER Adapter)
  * permitting output.  Repeating a period would be an audible buzz at exactly
  * the moment the driver is least sure of itself.
  */
-static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
+VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
                                            ULONG64 Offset)
 {
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     ULONG frame_bytes = ntasi_mca_render_frame_bytes(ren->Desc);
-    ULONG period_bytes = NTASI_MCA_RENDER_PERIOD_FRAMES * frame_bytes;
+    ULONG period_bytes = ren->MixBufferFrames * frame_bytes;
     struct ntasi_mca_render_auth auth;
     int32_t *stereo = ren->StereoBuffer;
     ULONG frames;
@@ -531,29 +606,30 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
             Adapter->Telemetry.RenderAuthDenied++;
             return;
         }
-    } else if (!AppleMcaRenderAuthorise(Adapter, &auth)) {
+    } else if (Adapter->J316s ? !AppleMcaHeadphoneRouteSafe(Adapter) :
+                                !AppleMcaRenderAuthorise(Adapter, &auth)) {
         RtlZeroMemory((PUCHAR)ren->BufferVa + Offset, period_bytes);
         Adapter->Telemetry.RenderAuthDenied++;
         return;
     }
 
     frames = AppleMcaAcxRenderFetchLocked(Adapter, stereo,
-                                          NTASI_MCA_RENDER_PERIOD_FRAMES);
+                                          ren->MixBufferFrames);
     /*
      * The fetch never returns more than it was asked for, and this clamps it
      * anyway -- because the subtraction below is unsigned, and one that
      * underflowed would hand RtlZeroMemory a length near 2^32 rather than
      * producing a slightly wrong number of frames.
      */
-    if (frames > NTASI_MCA_RENDER_PERIOD_FRAMES) {
-        frames = NTASI_MCA_RENDER_PERIOD_FRAMES;
+    if (frames > ren->MixBufferFrames) {
+        frames = ren->MixBufferFrames;
     }
-    if (frames < NTASI_MCA_RENDER_PERIOD_FRAMES) {
+    if (frames < ren->MixBufferFrames) {
         /* Zero the tail rather than leaving the previous period's samples in
          * it.  An underrun that repeats audio is a buzz; one that plays
          * silence is a gap, and a gap is the honest thing to hear. */
         RtlZeroMemory(&stereo[frames * NTASI_MCA_RENDER_ENDPOINT_CHANNELS],
-                      (NTASI_MCA_RENDER_PERIOD_FRAMES - frames) *
+                      (ren->MixBufferFrames - frames) *
                           NTASI_MCA_RENDER_ENDPOINT_CHANNELS * sizeof(int32_t));
         Adapter->Telemetry.RenderUnderruns++;
     }
@@ -610,8 +686,23 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
+    if (Adapter->J316s) {
+        if (!Adapter->HeadphonePcmSeen) {
+            ULONG i;
+            for (i = 0; i < frames * NTASI_MCA_RENDER_ENDPOINT_CHANNELS; ++i) {
+                if (stereo[i] != 0) {
+                    Adapter->HeadphonePcmSeen = TRUE;
+                    break;
+                }
+            }
+        }
+        RtlCopyMemory((PUCHAR)ren->BufferVa + Offset, stereo, period_bytes);
+        Adapter->Telemetry.RenderFramesWritten += ren->MixBufferFrames;
+        return;
+    }
+
     if (ntasi_mca_render_map_stereo_to_amps(
-            stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, ren->MixBuffer,
+            stereo, ren->MixBufferFrames, ren->MixBuffer,
             (size_t)ren->MixBufferFrames * ren->Desc->channels) !=
         NTASI_MCA_RENDER_OK) {
         RtlZeroMemory((PUCHAR)ren->BufferVa + Offset, period_bytes);
@@ -620,7 +711,7 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
     }
 
     Adapter->RenderPeriodsMixed++;
-    Adapter->Telemetry.RenderFramesWritten += NTASI_MCA_RENDER_PERIOD_FRAMES;
+    Adapter->Telemetry.RenderFramesWritten += ren->MixBufferFrames;
     AppleMcaRenderCaptureLocked(Adapter);
 
     RtlCopyMemory((PUCHAR)ren->BufferVa + Offset, ren->MixBuffer, period_bytes);
@@ -637,15 +728,18 @@ static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
 VOID AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter)
 {
     PNTASI_MCA_RENDER ren = &Adapter->Render;
-    ULONG64 first = 0;
     ULONG periods;
     ULONG k;
 
     if (!ren->Running || ren->MixBuffer == NULL) {
         return;
     }
+    if (Adapter->J316s && !AppleMcaHeadphoneRouteSafe(Adapter)) {
+        AppleMcaDmaStopRender(Adapter);
+        return;
+    }
 
-    periods = AppleMcaDmaReclaimRender(Adapter, &first);
+    periods = AppleMcaDmaReclaimRender(Adapter, NULL);
     if (periods == 0u) {
         if (ren->Ring.faulted) {
             /*
@@ -662,25 +756,15 @@ VOID AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter)
              * strictly more decisive than muting would have been.
              */
             AppleMcaDmaStopRender(Adapter);
-            AppleMcaSafetySetOutputActive(Adapter, FALSE);
-            AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_INTERNAL);
+            if (!Adapter->J316s) {
+                AppleMcaSafetySetOutputActive(Adapter, FALSE);
+                AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_INTERNAL);
+            }
         }
         return;
     }
 
     for (k = 0; k < periods; k++) {
-        uint64_t offset = 0;
-
-        if (ntasi_mca_ring_completed_offset(&ren->Ring, first, k, &offset) !=
-            NTASI_MCA_DMA_OK) {
-            ntasi_mca_ring_fault(&ren->Ring);
-            break;
-        }
-
-        AppleMcaRenderFillPeriodLocked(Adapter, offset);
-
-        /* Data first, descriptor second.  The reverse would let the
-         * controller read a period the mixer has not finished writing. */
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter))) {
             break;
         }
