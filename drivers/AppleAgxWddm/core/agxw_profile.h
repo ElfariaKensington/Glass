@@ -18,7 +18,10 @@ enum agxw_profile_id
     /* J313 (T8103, Apple M1 G13G, macOS 27.2.1 / 26B131): unified ACPI\AURA8101
      * adapter with 39-bit IAS / 40-bit OAS UAT, Direct DCP v27.2, and g14_v27_2
      * firmware backend. */
-    AGXW_PROFILE_J313 = 4
+    AGXW_PROFILE_J313 = 4,
+    /* J514s (T6030, Apple M3 Pro G15S): unified ACPI\AURA6030 adapter with
+     * 42/42 UAT, Direct DCP, and G15 firmware backend. */
+    AGXW_PROFILE_J514S = 5
 };
 struct agxw_hardware_profile
 {

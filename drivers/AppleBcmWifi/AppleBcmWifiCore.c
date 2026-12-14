@@ -3801,7 +3801,7 @@ AppleBcmWifiBuildConnectSequenceEx(
     struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps)
 {
     static const struct apple_bcm_wifi_connect_options kDefaults = {
-        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u,
+        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u, 0u, {0u, 0u, 0u, 0u},
     };
     size_t n = 0;
     uint32_t wsec;
@@ -3820,6 +3820,8 @@ AppleBcmWifiBuildConnectSequenceEx(
         Options->vendor != (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_CYW)
         return 0;
     if (Options->ie == NULL && Options->ie_length != 0u)
+        return 0;
+    if (Options->mfp_hint > (uint8_t)APPLE_BCM_WIFI_MFP_REQUIRED)
         return 0;
 
     switch (Security) {
@@ -3858,6 +3860,20 @@ AppleBcmWifiBuildConnectSequenceEx(
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST:
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST:
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_1X_SHA256;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
     default:
@@ -3923,9 +3939,8 @@ AppleBcmWifiBuildConnectSequenceEx(
 
         if (Options->ie_length != 0u)
             mfp = DeriveMfpFromRsnIe(Options->ie, Options->ie_length);
-        if (Options->mfp_hint != 0u &&
-            mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
-            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
+        if (Options->mfp_hint != 0u && mfp < (int)Options->mfp_hint)
+            mfp = (int)Options->mfp_hint;
 
         if (mfp >= 0) {
             if (n >= MaxOps)
@@ -3933,11 +3948,20 @@ AppleBcmWifiBuildConnectSequenceEx(
             IovarBuildLe32(&Ops[n], "mfp", (uint32_t)mfp);
             n++;
         }
-        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE && Options->ie_length != 0u) {
+        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE) {
             uint8_t suite[4];
+            int haveSuite = 0;
 
-            if (DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
+            if (Options->ie_length != 0u &&
+                DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
                                         suite)) {
+                haveSuite = 1;
+            } else if (Options->have_bip_suite != 0u) {
+                memcpy(suite, Options->bip_suite, sizeof(suite));
+                haveSuite = 1;
+            }
+
+            if (haveSuite) {
                 static const char kBipName[] = "bip";
 
                 if (n >= MaxOps)
@@ -3968,7 +3992,7 @@ AppleBcmWifiBuildConnectSequenceEx(
         if (!BuildSetPmkOp(&Ops[n], Psk, PskLength, 0))
             return 0;
         n++;
-    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+    } else if (APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN((uint8_t)Security)) {
         /*
          * sup_wpa = 0, and this IS brcmfmac's own behaviour rather than a
          * divergence.
@@ -4254,6 +4278,57 @@ AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
         AppleBcmWriteLe16(key + 144, lo);
     }
 
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+        memcpy(key + 156, PeerMac, 6u);
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE);
+    return 1;
+}
+
+int
+AppleBcmWifiBuildDeleteCipherKeyOp(uint32_t KeyIndex,
+                                   enum apple_bcm_wifi_key_kind Kind,
+                                   const uint8_t PeerMac[6],
+                                   struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "wsec_key";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *key;
+
+    if (Op == NULL || KeyIndex >= APPLE_BCM_WIFI_MAX_DEFAULT_KEYS)
+        return 0;
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE) {
+        int all_zero = 1;
+        size_t i;
+
+        if (PeerMac == NULL)
+            return 0;
+        for (i = 0; i < 6u; i++) {
+            if (PeerMac[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero || (PeerMac[0] & 0x01u) != 0)
+            return 0;
+    } else if (Kind != APPLE_BCM_WIFI_KEY_GROUP) {
+        return 0;
+    }
+
+    if (name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    key = Op->payload + name_len;
+
+    AppleBcmWriteLe32(key + 0, KeyIndex);
+    AppleBcmWriteLe32(key + 4, 0u); /* len = 0 deletes the slot */
+    AppleBcmWriteLe32(key + 112, APPLE_BCM_WIFI_CRYPTO_ALGO_OFF);
+    AppleBcmWriteLe32(key + 116, 0u);
     if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
         memcpy(key + 156, PeerMac, 6u);
 

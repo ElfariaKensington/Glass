@@ -692,9 +692,15 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
                APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
            Adapter->DisplayScanoutCaps.completion_source ==
                APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ313 ? 0x8103u : (isJ516c ? 0x6031u : 0x8142u);
+    expectedChipId = isJ313
+        ? 0x8103u
+        : (isJ516c
+               ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? 0x6030u : 0x6031u)
+               : 0x8142u);
     expectedGen = isJ313 ? 13u : (isJ516c ? 15u : 17u);
-    expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
+    expectedVariant = isJ516c
+        ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? (uint32_t)'S' : (uint32_t)'C')
+        : (uint32_t)'G';
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
@@ -4349,9 +4355,11 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
 }
 
 static NTSTATUS AgxwQuery64BitOnlyCaps(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     DXGK_64_BIT_ONLY_CAPS *caps;
+    ULONG enableWow64 = 0u;
 
     if (Query->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) {
         return STATUS_BUFFER_TOO_SMALL;
@@ -4360,10 +4368,17 @@ static NTSTATUS AgxwQuery64BitOnlyCaps(
     caps = (DXGK_64_BIT_ONLY_CAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* The kernel driver and UMD are native ARM64-only.  Do not invite the OS
-     * to load an x86 or 32-bit userspace driver that this package cannot
-     * provide. */
-    caps->SupportsOnly64Bit = 1;
+    /* Default to native 64-bit-only for upstream multi-Mac kits that do not
+     * stage a 32-bit x86 WoW64 UMD; enable 32-bit WoW64 only when the driver
+     * package explicitly opts in via AgxwEnableWow64=1. */
+    if (Adapter != NULL && Adapter->PhysicalDeviceObject != NULL &&
+        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                               L"AgxwEnableWow64", &enableWow64) &&
+        enableWow64 != 0u) {
+        caps->SupportsOnly64Bit = 0;
+    } else {
+        caps->SupportsOnly64Bit = 1;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4565,7 +4580,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     case DXGKQAITYPE_64BITONLYCAPS:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_64BITONLYCAPS);
-        status = AgxwQuery64BitOnlyCaps(Query);
+        status = AgxwQuery64BitOnlyCaps(Adapter, Query);
         break;
     case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         agxw_probe_note_query(

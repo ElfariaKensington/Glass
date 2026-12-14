@@ -211,11 +211,12 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         (PNTASI_MCA_RENDER_STREAM_CONTEXT)Adapter->AcxRenderStreamContext;
     PUCHAR out = (PUCHAR)Out;
     ULONG remaining;
-    ULONG produced = 0;
+    ULONG real_frames = 0;
 
-    if (ctx == NULL || !ctx->Running || ctx->PacketCount == 0u ||
-        ctx->PacketSize == 0u ||
-        (ctx->PacketCount > 1u && !ctx->ClientPacketValid)) {
+    if (ctx == NULL || !ctx->Running || ctx->PacketSize == 0u ||
+        ctx->PacketCount == 0u ||
+        ctx->PacketCount > NTASI_MCA_MAX_RT_PACKETS ||
+        ctx->PacketBuffers[0] == NULL) {
         return 0;
     }
 
@@ -225,61 +226,84 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
      * Every chunk below is a whole number of frames, and that is an invariant
      * rather than a coincidence: ReadOffset starts at 0, PacketSize is
      * validated as a multiple of the frame size when the packets are
-     * allocated, and `remaining` starts as one.  So `available` is a multiple,
-     * `chunk` is the smaller of two multiples, and ReadOffset stays one.  If
-     * that ever stops holding, `produced` starts under-counting frames the
-     * cursor has already passed and the stream drifts.
+     * allocated, and `remaining` starts as one.
+     *
+     * The hardware packet clock (ReadOffset, CurrentPacket, FramesRendered,
+     * and AcxRtStreamNotifyPacketComplete) MUST keep advancing on every DMA
+     * period even during client underruns or after EOS.  Stopping the packet
+     * clock on an underrun deadlocks ACX/audiosrv, which waits for the next
+     * NotifyPacketComplete before submitting another SetRenderPacket.
      */
     while (remaining != 0u) {
         ULONG packet_index = ctx->ReadOffset / ctx->PacketSize;
         ULONG in_packet = ctx->ReadOffset % ctx->PacketSize;
         ULONG available = ctx->PacketSize - in_packet;
         ULONG chunk = (remaining < available) ? remaining : available;
+        BOOLEAN have_client_data = FALSE;
+        ULONG copy_bytes = 0u;
         PUCHAR pkt_base;
 
-        /* The bound on the copy below: ReadOffset + chunk can be at most
-         * (packet_index + 1) * PacketSize, so a packet index inside the array
-         * is what keeps the read inside the buffer. */
-        if (packet_index >= ctx->PacketCount ||
-            ctx->PacketBuffers[packet_index] == NULL) {
+        if (packet_index >= ctx->PacketCount) {
+            ctx->ReadOffset = 0;
+            packet_index = 0;
+            in_packet = 0;
+            available = ctx->PacketSize;
+            chunk = (remaining < available) ? remaining : available;
+        }
+        if (ctx->PacketBuffers[packet_index] == NULL) {
             ctx->ReadOffset = 0;
             break;
         }
-        /*
-         * For event-driven streams (PacketCount > 1), stop at the packet the
-         * client last declared ready.  Timer-driven streams (PacketCount == 1)
-         * stream continuously and track progress via GetPresentationPosition.
-         */
-        if (ctx->PacketCount > 1u && ctx->CurrentPacket > ctx->LastClientPacket) {
-            break;
-        }
 
         /*
-         * End of stream truncates its own packet.  Everything after EosLength
-         * in it was never written by the client, and playing it would play
-         * whatever the previous pass through the circular buffer left there.
+         * If the OS is driving packet handshakes via EvtAcxStreamSetRenderPacket
+         * (ClientPacketValid == TRUE), only read packets it has released within
+         * the active ring window (wrap-safe).  In standard WaveRT notification
+         * mode (BUFFER_WITH_NOTIFICATION), audiosrv writes directly into the
+         * mapped circular packet buffers on each NotifyPacketComplete without
+         * calling SetRenderPacket, matching Microsoft's CRenderStreamEngine::
+         * ProcessPacket() sample; in that mode read directly from the zero-
+         * initialised packet buffers.
          */
-        if (ctx->EosSeen && ctx->CurrentPacket == ctx->EosPacket &&
-            in_packet + chunk > ctx->EosLength) {
-            chunk = (in_packet < ctx->EosLength)
-                        ? (ctx->EosLength - in_packet)
-                        : 0u;
-            chunk -= chunk % NTASI_MCA_RENDER_FRAME_BYTES;
-            if (chunk == 0u) {
-                break;
+        if (!ctx->ClientPacketValid ||
+            (ctx->LastClientPacket - ctx->CurrentPacket) < ctx->PacketCount) {
+            have_client_data = TRUE;
+        }
+
+        if (have_client_data) {
+            copy_bytes = chunk;
+
+            if (ctx->EosSeen) {
+                ULONG past_eos = ctx->CurrentPacket - ctx->EosPacket;
+
+                if (ctx->CurrentPacket == ctx->EosPacket) {
+                    if (in_packet >= ctx->EosLength) {
+                        copy_bytes = 0u;
+                    } else if (in_packet + copy_bytes > ctx->EosLength) {
+                        copy_bytes = ctx->EosLength - in_packet;
+                        copy_bytes -= copy_bytes % NTASI_MCA_RENDER_FRAME_BYTES;
+                    }
+                } else if (past_eos < 0x80000000u) {
+                    copy_bytes = 0u;
+                }
             }
         }
 
         pkt_base = ctx->PacketBuffers[packet_index] + ctx->PacketOffsets[packet_index];
-        RtlCopyMemory(out, pkt_base + in_packet, chunk);
+        if (copy_bytes > 0u) {
+            RtlCopyMemory(out, pkt_base + in_packet, copy_bytes);
+            real_frames += copy_bytes / NTASI_MCA_RENDER_FRAME_BYTES;
+        }
+        if (copy_bytes < chunk) {
+            RtlZeroMemory(out + copy_bytes, chunk - copy_bytes);
+        }
         out += chunk;
         remaining -= chunk;
         ctx->ReadOffset += chunk;
-        produced += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
+        ctx->FramesRendered += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
 
         if (ctx->ReadOffset % ctx->PacketSize == 0u) {
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
-
             ULONG completed = ctx->CurrentPacket;
 
             ctx->LastPacketQpc = (ULONGLONG)qpc.QuadPart;
@@ -294,8 +318,14 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         }
     }
 
-    ctx->FramesRendered += produced;
-    return produced;
+    /*
+     * When any real client frames were copied, Out is already completely
+     * populated (real audio + zeroed gaps), so return Frames to avoid
+     * AppleMcaRenderFillPeriodLocked overwriting the tail of Out.  Return 0
+     * only when the entire period had no client data so RenderUnderruns counts
+     * empty periods accurately.
+     */
+    return (real_frames > 0u) ? Frames : 0u;
 }
 
 /* ----------------------------------------------------- stream callbacks - */
@@ -321,6 +351,16 @@ static NTSTATUS AppleMcaEvtRenderStreamReleaseHardware(ACXSTREAM Stream)
         return STATUS_SUCCESS;
 
     AppleMcaRenderStop(ctx->Adapter);
+    WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
+    ctx->ReadOffset = 0;
+    ctx->CurrentPacket = 0;
+    ctx->FramesRendered = 0;
+    ctx->LastClientPacket = 0;
+    ctx->ClientPacketValid = FALSE;
+    ctx->EosSeen = FALSE;
+    ctx->EosPacket = 0;
+    ctx->EosLength = 0;
+    WdfSpinLockRelease(ctx->Adapter->CaptureLock);
     return STATUS_SUCCESS;
 }
 
@@ -341,20 +381,11 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
         return STATUS_INVALID_DEVICE_STATE;
 
     /*
-     * Mark the stream live BEFORE the hardware starts.  The refill runs from
-     * the capture timer and the first period is filled the moment the DMA is
-     * started; a stream still marked idle at that instant would contribute an
-     * underrun for no reason.
+     * Mark the stream live BEFORE the hardware starts.  Preserve any packets
+     * the client pre-rolled via EvtAcxStreamSetRenderPacket while paused so
+     * the first DMA refill consumes them instead of stalling or underrunning.
      */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    ctx->ReadOffset = 0;
-    ctx->CurrentPacket = 0;
-    ctx->FramesRendered = 0;
-    ctx->LastClientPacket = 0;
-    ctx->ClientPacketValid = FALSE;
-    ctx->EosSeen = FALSE;
-    ctx->EosPacket = 0;
-    ctx->EosLength = 0;
     ctx->Running = TRUE;
     AppleMcaSetRenderDemandLocked(ctx->Adapter, TRUE);
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
@@ -393,15 +424,14 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
     UNREFERENCED_PARAMETER(Stream);
 
     /*
-     * ADMAC's per-channel FIFO threshold for a 4-byte word, plus the ring the
-     * refill keeps ahead of the controller, plus the poll cadence.  With no
-     * interrupt connected a completed period is not visible to the host until
-     * the next timer tick, so the tick has to be in the number: reporting only
-     * the FIFO would tell the audio engine this path is an order of magnitude
-     * tighter than it is.
+     * ADMAC's per-channel FIFO threshold in bytes.  Report Delay = 0 (matching
+     * Microsoft's ACX StreamEngine sample) because reporting the full 95 ms
+     * software ring depth in HWLATENCY causes the Windows Audio Engine to
+     * reject shared/exclusive stream initialization with
+     * AUDCLNT_E_BUFFER_SIZE_ERROR (0x88890016).
      */
     *FifoSize = 0x18u * (NTASI_MCA_RENDER_ENDPOINT_CONTAINER / 8u);
-    *Delay = NTASI_MCA_CAPTURE_TIMER_MS * 10000u;
+    *Delay = 0u;
     return STATUS_SUCCESS;
 }
 
@@ -427,6 +457,13 @@ static VOID AppleMcaFreeRenderPacketArray(PNTASI_MCA_RENDER_STREAM_CONTEXT Conte
     Context->PacketCount = 0;
     Context->PacketSize = 0;
     Context->ReadOffset = 0;
+    Context->CurrentPacket = 0;
+    Context->FramesRendered = 0;
+    Context->LastClientPacket = 0;
+    Context->ClientPacketValid = FALSE;
+    Context->EosSeen = FALSE;
+    Context->EosPacket = 0;
+    Context->EosLength = 0;
 }
 
 static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
@@ -517,7 +554,13 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
     ctx->PacketCount = PacketCount;
     ctx->PacketSize = PacketSize;
     ctx->ReadOffset = 0;
+    ctx->CurrentPacket = 0;
+    ctx->FramesRendered = 0;
+    ctx->LastClientPacket = 0;
     ctx->ClientPacketValid = FALSE;
+    ctx->EosSeen = FALSE;
+    ctx->EosPacket = 0;
+    ctx->EosLength = 0;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     *Packets = packets;

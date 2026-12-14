@@ -636,6 +636,20 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
         if (wait == STATUS_WAIT_0)
             break;
 
+        if (device->Backend != NULL &&
+            InterlockedExchange(&device->Direct.BgRestartPending, 0) != 0) {
+            (VOID)KeWaitForSingleObject(&device->RestartLock, Executive,
+                                        KernelMode, FALSE, NULL);
+            if (!device->Streaming && device->CapturePin == NULL &&
+                (device->Direct.NeedColdRestart ||
+                 device->SharedSurfaceCount > 100u ||
+                 device->Telemetry.CommandTimeouts > 0u)) {
+                (VOID)AppleIspDirectColdRestart(device);
+            }
+            (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
+            continue;
+        }
+
         device->Telemetry.ServiceTicks++;
         if (device->IsT8152)
             AppleIspT8152ServiceChannels(device);

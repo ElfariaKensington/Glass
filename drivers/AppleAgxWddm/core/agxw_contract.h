@@ -3348,7 +3348,16 @@ enum agxw_alloc_flags {
      * stays out of AGXW_ALLOC_FLAGS_ALL and every consumer refuses it.  It
      * joins FLAGS_ALL only in the same commit as the kernel's check.
      */
-    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10)
+    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10),
+    /*
+     * AGXW_ALLOC_EXPLICIT_CPU_SYNC: VM-private, CPU-visible read-only or
+     * executable command-memory allocation whose CPU writes are explicitly
+     * declared in the submit v6 read_ranges vector before GPU use (or synced
+     * as a whole via AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS on overflow). KMD
+     * skips these allocations during the unconditional per-submit
+     * CpuAuthShadow walk unless AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS is set.
+     */
+    AGXW_ALLOC_EXPLICIT_CPU_SYNC = (1u << 11)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
@@ -3356,8 +3365,8 @@ enum agxw_alloc_flags {
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
      AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
-     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                 \
-     AGXW_ALLOC_DIRECT_SCANOUT)
+     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                   \
+     AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_EXPLICIT_CPU_SYNC)
 
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_LINEAR_TIGHT) == 0,
                "LINEAR_TIGHT is reserved until the kernel checks its layout");
@@ -3800,6 +3809,11 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 /* Negotiated v6 only: every possible primary write in this one hardware
  * command is covered by its write vector. Not a claim about private scratch. */
 #define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u
+/* Negotiated v6 only: UMD overflowed the bounded read_ranges vector for
+ * AGXW_ALLOC_EXPLICIT_CPU_SYNC command-memory allocations in this submit; KMD
+ * must include explicit-sync allocations in its pre-submit CpuAuthShadow walk
+ * for this submission. */
+#define AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS  0x00000020u
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)

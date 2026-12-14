@@ -54,8 +54,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
 void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
                                uint16_t vdm_barrier, uint16_t cdm_barrier);
 void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
-                                   uint32_t context_id,
+                                   uint64_t context_key,
                                    uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_forget_vm(struct agxw_g17_job *job, uint64_t vm_ttb0);
 void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode);
 
 int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag);
@@ -95,6 +96,8 @@ void agxw_g15_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
 
 uint32_t agxw_g15_job_copy_fault_work_regs(const struct agxw_g17_job *job, uint8_t *dst,
                                            size_t dst_cap, uint32_t *out_cdm_len);
+
+void agxw_g15_job_record_fault_log(struct agxw_g17_job *job, uint32_t pid, int32_t result);
 
 #if defined(__cplusplus)
 }

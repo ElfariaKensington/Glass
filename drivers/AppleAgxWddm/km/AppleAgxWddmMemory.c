@@ -294,6 +294,12 @@ NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
         return STATUS_INVALID_PARAMETER;
     if (Epoch == 0u || Adapter->AllocationShadowActiveCopyEpoch != Epoch)
         status = STATUS_INVALID_DEVICE_STATE;
+    if (Adapter->ShadowCopyInQueueCount != 0u) {
+        if (NT_SUCCESS(status))
+            status = AgxwFlushShadowCopyInQueueLocked(Adapter);
+        else
+            AgxwDiscardShadowCopyInQueueLocked(Adapter);
+    }
     /* Never let an internal mismatch leave standalone display/paging callers
      * inheriting a stale submit epoch. The submit still fails closed. */
     Adapter->AllocationShadowActiveCopyEpoch = 0u;
@@ -612,6 +618,7 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
             RtlZeroMemory(&record->Page, sizeof(record->Page));
             RtlZeroMemory(&record->Lookup, sizeof(record->Lookup));
             record->LastCopyInSyncEpoch = 0u;
+            record->UatLeafRefCount = 0u;
             (VOID)InterlockedExchange(
                 &record->DisplayReferenceCount, 0);
             if (record->TransactionReserve) {
@@ -663,8 +670,12 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     if (Adapter->G17PrimaryWriteContract && allocation != NULL &&
         !AgxwStandardPrimary(allocation) &&
         (InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0 ||
-         (record != NULL && InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0)))
+         (record != NULL && InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail,
+            AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE);
         return STATUS_DEVICE_BUSY;
+    }
     if (!Plan->WasBound)
         return STATUS_SUCCESS;
     if (record == NULL)
@@ -733,6 +744,7 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackReserveLocked(
         /* A free allocation record can be reused after a failed transaction;
          * it must never inherit the same-submit authority of its old source. */
         record->LastCopyInSyncEpoch = 0u;
+        record->UatLeafRefCount = 0u;
         if (record->TransactionReserve) {
             if (record->BackingOwnership !=
                 AGXW_SHADOW_BACKING_INACTIVE) {
@@ -1665,7 +1677,8 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             status = STATUS_DATATYPE_MISALIGNMENT;
             goto fail;
         }
-        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+        if (allocation->Plan.cpu_visible != 0u &&
+            ((DriverProtection & AGXW_VAPROT_USC) != 0u ||
              source[0].read_only != 0u) &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(
                 &plan->PreparedRecord->Page) !=
@@ -1921,9 +1934,13 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     if (Record->Allocation != NULL &&
         !Record->Allocation->Plan.primary &&
         !Record->Allocation->DirectScanout &&
-        Record->Allocation->Plan.cpu_visible != 0u &&
-        Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
-        Adapter->NonPrimaryCpuVisibleShadowCount--;
+        Record->Allocation->Plan.cpu_visible != 0u) {
+        if (Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
+            Adapter->NonPrimaryCpuVisibleShadowCount--;
+        if (Record->Allocation->Plan.explicit_cpu_sync != 0u &&
+            Adapter->ExplicitCpuSyncShadowPageCount != 0u)
+            Adapter->ExplicitCpuSyncShadowPageCount--;
+    }
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowRemoveLocked(Adapter, Record->Allocation);
     RtlZeroMemory(&Record->Lookup, sizeof(Record->Lookup));
@@ -1945,14 +1962,31 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
     if (Adapter->AllocationShadowLookupGeneration == 0u)
         Adapter->AllocationShadowLookupGeneration++;
     entry->Generation = Adapter->AllocationShadowLookupGeneration;
+    if (Record->UatLeafRefCount == 0u) {
+        PAGXW_SHADOW_LOOKUP_ENTRY sib;
+
+        for (sib = Adapter->AllocationShadowLookupBuckets[bucket];
+             sib != NULL; sib = sib->Next) {
+            if (sib->PhysicalAddress == entry->PhysicalAddress &&
+                sib->Record != NULL) {
+                Record->UatLeafRefCount =
+                    ((PAGXW_ALLOCATION_FALLBACK_RECORD)sib->Record)
+                        ->UatLeafRefCount;
+                break;
+            }
+        }
+    }
     entry->Next = Adapter->AllocationShadowLookupBuckets[bucket];
     Adapter->AllocationShadowLookupBuckets[bucket] = entry;
     Adapter->AllocationShadowLookupCount++;
     if (Record->Allocation != NULL &&
         !Record->Allocation->Plan.primary &&
         !Record->Allocation->DirectScanout &&
-        Record->Allocation->Plan.cpu_visible != 0u)
+        Record->Allocation->Plan.cpu_visible != 0u) {
         Adapter->NonPrimaryCpuVisibleShadowCount++;
+        if (Record->Allocation->Plan.explicit_cpu_sync != 0u)
+            Adapter->ExplicitCpuSyncShadowPageCount++;
+    }
     if (Record->Page.cpu_authoritative != 0u)
         AgxwCpuAuthShadowAddLocked(Adapter, Record->Allocation, Record->PageIndex);
 }
@@ -1993,6 +2027,7 @@ static VOID AgxwMemoryFallbackReleaseCommittedLocked(
     AgxwMemorySourceAliasRelease(&Record->Alias);
     RtlZeroMemory(&Record->Page, sizeof(Record->Page));
     Record->LastCopyInSyncEpoch = 0u;
+    Record->UatLeafRefCount = 0u;
     (VOID)InterlockedExchange(&Record->DisplayReferenceCount, 0);
     if (!Record->TransactionReserve && Record->Allocation != NULL &&
         Record->Allocation->Plan.sparse_shadow != 0u) {
@@ -2428,6 +2463,8 @@ static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
     if (Adapter == NULL || record == NULL || record->Page.bound == 0u ||
         record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
         return FALSE;
+    if (InterlockedCompareExchange(&Allocation->DestroyPending, 0, 0) != 0)
+        return FALSE;
     if (record->Page.gpu_dirty != 0u)
         return FALSE;
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
@@ -2456,23 +2493,243 @@ static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
     return TRUE;
 }
 
-/* Copy a run of consecutive shadow pages through ONE mapping.
+_Use_decl_annotations_
+VOID AgxwDiscardShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
+{
+    ULONG count;
+    ULONG i;
+
+    if (Adapter == NULL || Adapter->ShadowCopyInQueue == NULL ||
+        Adapter->ShadowCopyInQueueCount == 0u) {
+        if (Adapter != NULL)
+            Adapter->ShadowCopyInQueueCount = 0u;
+        return;
+    }
+    count = Adapter->ShadowCopyInQueueCount;
+    Adapter->ShadowCopyInQueueCount = 0u;
+    for (i = 0u; i < count; i++) {
+        PAGXW_ALLOCATION alloc = Adapter->ShadowCopyInQueue[i].Allocation;
+        SIZE_T page_index = Adapter->ShadowCopyInQueue[i].PageIndex;
+        if (alloc != NULL && alloc->FallbackRecords != NULL &&
+            page_index < alloc->ShadowPageCount) {
+            alloc->FallbackRecords[page_index].LastCopyInSyncEpoch = 0u;
+        }
+    }
+}
+
+static VOID AgxwClearShadowCopyInEpochsLocked(
+    PAGXW_SHADOW_COPY_IN_ITEM Items, ULONG StartIndex, ULONG Count)
+{
+    ULONG i;
+
+    for (i = StartIndex; i < Count; i++) {
+        PAGXW_ALLOCATION alloc = Items[i].Allocation;
+        SIZE_T page_index = Items[i].PageIndex;
+        if (alloc != NULL && alloc->FallbackRecords != NULL &&
+            page_index < alloc->ShadowPageCount) {
+            alloc->FallbackRecords[page_index].LastCopyInSyncEpoch = 0u;
+        }
+    }
+}
+
+/* Flush all scattered shadow pages queued during the current submit epoch in
+ * ONE source-only reserved mapping (no BackingMapping map/unmap, no
+ * KeFlushIoBuffers cross-CPU IPIs on ARM64). Each 16 KiB slice is copied
+ * straight into its permanently mapped Backing.CpuAddress with 128-byte
+ * unrolled ldp/stp and cleaned locally to PoC via hardware-broadcast DC CVAC
+ * while still hot in L1D, followed by one DSB SY and one TLB unmap. */
+_Use_decl_annotations_
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_SHADOW_COPY_IN_ITEM items;
+    ULONG count;
+    MEMORY_CACHING_TYPE cache;
+    ULONG i;
+    BOOLEAN can_batch;
+
+    if (Adapter == NULL || Adapter->ShadowCopyInQueueCount == 0u)
+        return STATUS_SUCCESS;
+    if (Adapter->ShadowCopyInQueue == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    items = Adapter->ShadowCopyInQueue;
+    count = Adapter->ShadowCopyInQueueCount;
+    cache = Adapter->ShadowCopyInQueueCache;
+    Adapter->ShadowCopyInQueueCount = 0u;
+
+    (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInFlushes);
+    (VOID)InterlockedExchangeAdd64(&Adapter->ShadowCopyInQueuedPages,
+                                   (LONG64)count);
+
+    can_batch =
+        count >= 2u &&
+        Adapter->AllocationSourceAliasBatchScratch != NULL &&
+        Adapter->AllocationSourceAliasBatchMdl != NULL &&
+        Adapter->AllocationSourceAliasBatchPageCapacity >= count;
+
+    if (can_batch) {
+        for (i = 0u; i < count; i++) {
+            PAGXW_ALLOCATION alloc = items[i].Allocation;
+            SIZE_T page_index = items[i].PageIndex;
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec;
+            PAGXW_KERNEL_ALLOCATION backing;
+
+            if (alloc == NULL || alloc->FallbackRecords == NULL ||
+                page_index >= alloc->ShadowPageCount) {
+                can_batch = FALSE;
+                break;
+            }
+            rec = &alloc->FallbackRecords[page_index];
+            backing = AgxwMemoryShadowBackingAt(alloc, page_index);
+            if (rec->Alias.Mdl == NULL ||
+                (rec->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0 ||
+                rec->Alias.CacheType != cache ||
+                MmGetMdlByteCount(rec->Alias.Mdl) !=
+                    NTASI_AGX_BO_UAT_PAGE_SIZE ||
+                MmGetMdlByteOffset(rec->Alias.Mdl) != 0u ||
+                backing == NULL || backing->CpuAddress == NULL ||
+                backing->Mdl == NULL) {
+                can_batch = FALSE;
+                break;
+            }
+        }
+    }
+
+    if (can_batch) {
+        PMDL batch_mdl = Adapter->AllocationSourceAliasBatchMdl;
+        SIZE_T byte_count = (SIZE_T)count * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        PPFN_NUMBER source_pfns;
+        AGXW_ALLOCATION_SOURCE_ALIAS batch_alias;
+        PVOID source_mapping;
+
+        MmInitializeMdl(batch_mdl, NULL, (ULONG)byte_count);
+        source_pfns = MmGetMdlPfnArray(batch_mdl);
+        for (i = 0u; i < count; i++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                &items[i].Allocation->FallbackRecords[items[i].PageIndex];
+            RtlCopyMemory(
+                &source_pfns[(SIZE_T)i * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
+                MmGetMdlPfnArray(rec->Alias.Mdl),
+                (SIZE_T)NTASI_AGX_BO_SHADOW_MAX_SUBPAGES * sizeof(PFN_NUMBER));
+        }
+        batch_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        RtlZeroMemory(&batch_alias, sizeof(batch_alias));
+        batch_alias.Mdl = batch_mdl;
+        batch_alias.CacheType = cache;
+
+        source_mapping = AgxwMemorySourceAliasMapLocked(
+            Adapter, &batch_alias, AGXW_SOURCE_ALIAS_BATCH_SLOT);
+        if (source_mapping != NULL) {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            if (cache == MmCached)
+                AgxwCleanDcachePoc(source_mapping, byte_count);
+            else
+                __dsb(_ARM64_BARRIER_SY);
+            if (cache != MmCached && count >= 12u &&
+                Adapter->ShadowCopyWorkers != NULL &&
+                Adapter->ShadowCopyWorkers->HelperCount != 0u) {
+                PAGXW_SHADOW_COPY_WORKERS w = Adapter->ShadowCopyWorkers;
+                ULONG active = w->HelperCount;
+                if (active + 1u > count / 2u)
+                    active = (count / 2u) > 1u ? (count / 2u - 1u) : 1u;
+                ULONG total_threads = active + 1u;
+                ULONG base_chunk = count / total_threads;
+                ULONG rem = count % total_threads;
+                ULONG cursor = base_chunk + (rem > 0u ? 1u : 0u);
+                ULONG caller_end = cursor;
+
+                w->SourceMapping = (const UCHAR *)source_mapping;
+                w->Items = items;
+                (VOID)InterlockedExchange(&w->Remaining, (LONG)active);
+                for (ULONG h = 0u; h < active; h++) {
+                    ULONG len = base_chunk + ((h + 1u) < rem ? 1u : 0u);
+                    w->SliceStart[h] = cursor;
+                    cursor += len;
+                    w->SliceEnd[h] = cursor;
+                    (VOID)KeSetEvent(&w->WakeEvents[h], IO_NO_INCREMENT, FALSE);
+                }
+                AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
+                                    0u, caller_end);
+                (VOID)KeWaitForSingleObject(&w->DoneEvent, Executive,
+                                            KernelMode, FALSE, NULL);
+            } else {
+                AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
+                                    0u, count);
+            }
+            __dsb(_ARM64_BARRIER_SY);
+#else
+            if (cache == MmCached)
+                KeFlushIoBuffers(batch_mdl, FALSE, TRUE);
+            KeMemoryBarrier();
+            AgxwShadowCopySlice((const UCHAR *)source_mapping, items,
+                                0u, count);
+            KeMemoryBarrier();
+#endif
+            AgxwMemorySourceAliasUnmapLocked(
+                Adapter, &batch_alias, source_mapping,
+                AGXW_SOURCE_ALIAS_BATCH_SLOT);
+            batch_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+
+            (VOID)InterlockedIncrement(&Adapter->AllocationSourceAliasBatchMaps);
+            (VOID)InterlockedExchangeAdd(
+                &Adapter->AllocationSourceAliasBatchMappedPages, (LONG)count);
+            if ((LONG)count > InterlockedCompareExchange(
+                                  &Adapter->AllocationSourceAliasBatchLargestRun,
+                                  0, 0)) {
+                (VOID)InterlockedExchange(
+                    &Adapter->AllocationSourceAliasBatchLargestRun,
+                    (LONG)count);
+            }
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyInBytes, (LONG64)byte_count);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyInUniquePages, (LONG64)count);
+            return STATUS_SUCCESS;
+        }
+
+        batch_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+        (VOID)InterlockedIncrement(
+            &Adapter->AllocationSourceAliasBatchMapFailures);
+        (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInBatchFallbacks);
+    }
+
+    /* Single-page fast path (count == 1) or defensive fallback if the batch
+     * window could not be mapped. */
+    for (i = 0u; i < count; i++) {
+        PAGXW_ALLOCATION alloc = items[i].Allocation;
+        SIZE_T page_index = items[i].PageIndex;
+        PAGXW_ALLOCATION_FALLBACK_RECORD rec;
+        PAGXW_KERNEL_ALLOCATION backing;
+        NTSTATUS status;
+
+        if (alloc == NULL || alloc->FallbackRecords == NULL ||
+            page_index >= alloc->ShadowPageCount) {
+            AgxwClearShadowCopyInEpochsLocked(items, i, count);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        rec = &alloc->FallbackRecords[page_index];
+        backing = AgxwMemoryShadowBackingAt(alloc, page_index);
+        status = AgxwMemoryCopySourceIntoShadowLocked(
+            Adapter, &rec->Alias, rec->Page.source_pa, backing);
+        if (!NT_SUCCESS(status)) {
+            AgxwClearShadowCopyInEpochsLocked(items, i, count);
+            return status;
+        }
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowCopyInUniquePages);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Copy a run of shadow pages for GPU consumption.
  *
- * The per-page path costs a map and an unmap for every 16 KiB, and
- * MmUnmapReservedMapping is a multi-CPU TLB shootdown: measured live, one CPU
- * sat in KxFlushMultipleTb <- MiFlushTbList <- MmUnmapReservedMapping while
- * every other processor idled, starved by the shootdown traffic. The declared
- * read set syncs about 2,237 shadow pages per submit, so that was 2,237
- * shootdowns per submit.
- *
- * The batched window already existed and the shadow WRITEBACK path already
- * used it; only this read direction was still per page. A 512-page batch turns
- * those 2,237 pairs into about five.
- *
- * Pages that do not need a copy break the run rather than being copied
- * needlessly, and a run the batch declines falls back to the per-page path, so
- * no page is ever skipped. Cache ordering is unchanged: clean the source
- * aliases before the read, clean the native shadow after the write. */
+ * Inside an active submit copy epoch, pages are appended to the adapter-wide
+ * gather queue (ShadowCopyInQueue) so isolated 1-page shadows, gaps across
+ * direct pages, and cross-allocation boundaries are ALL coalesced into a
+ * single source-only reserved mapping (512 pages / 8 MiB per flush) instead of
+ * firing hundreds of multi-CPU TLB shootdowns per submit. Outside a submit
+ * epoch, consecutive runs copy immediately through the same source-only path. */
 NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T FirstPage, SIZE_T PageCount)
@@ -2487,6 +2744,38 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
         PageCount > Allocation->ShadowPageCount - FirstPage)
         return STATUS_INVALID_PARAMETER;
     limit = FirstPage + PageCount;
+
+    if (Adapter->AllocationShadowActiveCopyEpoch != 0u &&
+        Adapter->ShadowCopyInQueue != NULL &&
+        Adapter->ShadowCopyInQueueCapacity != 0u) {
+        for (index = FirstPage; index < limit; index++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec;
+
+            if (!AgxwAllocationShadowPageNeedsGpuCopyLocked(
+                    Adapter, Allocation, index, TRUE))
+                continue;
+            rec = &Allocation->FallbackRecords[index];
+            if (Adapter->ShadowCopyInQueueCount != 0u &&
+                (Adapter->ShadowCopyInQueueCount >=
+                     Adapter->ShadowCopyInQueueCapacity ||
+                 Adapter->ShadowCopyInQueueCache != rec->Alias.CacheType)) {
+                NTSTATUS status = AgxwFlushShadowCopyInQueueLocked(Adapter);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+            if (Adapter->ShadowCopyInQueueCount == 0u)
+                Adapter->ShadowCopyInQueueCache = rec->Alias.CacheType;
+            rec->LastCopyInSyncEpoch = Adapter->AllocationShadowActiveCopyEpoch;
+            (VOID)InterlockedIncrement64(
+                &Adapter->AllocationShadowCopyInCandidatePages);
+            Adapter->ShadowCopyInQueue[Adapter->ShadowCopyInQueueCount]
+                .Allocation = Allocation;
+            Adapter->ShadowCopyInQueue[Adapter->ShadowCopyInQueueCount]
+                .PageIndex = index;
+            Adapter->ShadowCopyInQueueCount++;
+        }
+        return STATUS_SUCCESS;
+    }
 
     for (index = FirstPage; index < limit;) {
         AGXW_SOURCE_ALIAS_BATCH batch;
@@ -2537,12 +2826,32 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
                 &Adapter->AllocationShadowCopyInCandidatePages,
                 (LONG64)run);
         }
-        KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (batch.Alias.CacheType == MmCached)
+            AgxwCleanDcachePoc(batch.Mapping, byte_count);
+        else
+            __dsb(_ARM64_BARRIER_SY);
+        for (SIZE_T p = 0u; p < run; p++) {
+            PAGXW_KERNEL_ALLOCATION b =
+                AgxwMemoryShadowBackingAt(Allocation, index + p);
+            AgxwShadowCopy16K(
+                (PUCHAR)b->CpuAddress,
+                (const UCHAR *)batch.Mapping +
+                    p * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE);
+            if (b->CacheType == MmCached)
+                AgxwShadowCleanPageNoDsb(b->CpuAddress);
+        }
+        __dsb(_ARM64_BARRIER_SY);
+#else
+        if (batch.Alias.CacheType == MmCached)
+            KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(batch.BackingMapping, batch.Mapping, byte_count);
         KeMemoryBarrier();
-        KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
+        if (batch.BackingAlias.CacheType == MmCached)
+            KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
         KeMemoryBarrier();
+#endif
         AgxwMemorySourceAliasBatchUnmapLocked(&batch);
         (VOID)InterlockedExchangeAdd64(
             &Adapter->AllocationShadowCopyInBytes, (LONG64)byte_count);
@@ -2565,24 +2874,53 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(PAGXW_ADAPTER Adapter)
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId, BOOLEAN SyncExplicit)
 {
     PAGXW_ALLOCATION alloc;
+    HANDLE submit_kmd_process = NULL;
+    LONG64 cand_before;
+    LONG64 skip_before;
 
-    if (Adapter == NULL || Adapter->CpuAuthShadowPageCount == 0u ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
+    if (Adapter->CpuAuthShadowPageCount == 0u &&
+        (!SyncExplicit || Adapter->NonPrimaryCpuVisibleShadowCount == 0u))
+        return STATUS_SUCCESS;
+    cand_before = Adapter->AllocationShadowCopyInCandidatePages;
+    skip_before = Adapter->AllocationShadowCopyInSameSyncSkips;
+    if (VmId > 0u && VmId < AGXW_VM_CONTEXT_COUNT &&
+        Adapter->UserDevices[VmId] != NULL) {
+        submit_kmd_process = Adapter->UserDevices[VmId]->KmdProcess;
+    }
     for (alloc = Adapter->CpuAuthShadowHead; alloc != NULL;
          alloc = alloc->CpuAuthShadowNext) {
         SIZE_T limit;
         SIZE_T idx;
 
         if (!AgxwAllocationValid(alloc, Adapter) ||
+            InterlockedCompareExchange(&alloc->DestroyPending, 0, 0) != 0 ||
             alloc->CpuAuthShadowCount == 0u ||
             alloc->FallbackRecords == NULL ||
             alloc->CpuAuthShadowMaxPage >= alloc->ShadowPageCount ||
             alloc->CpuAuthShadowMinPage > alloc->CpuAuthShadowMaxPage)
             continue;
+        if (!SyncExplicit && alloc->Plan.explicit_cpu_sync != 0u)
+            continue;
+        /* Keep cross-process shareable allocations and same-process multi-device
+         * allocations coherent across devices (DWM/Explorer/WinUI), while
+         * isolating VM-private and other-process private allocations so one
+         * process never stalls or touches another process's private buffers. */
+        if (VmId != 0u && alloc->Plan.shareable == 0u) {
+            if (alloc->Plan.vm_private != 0u &&
+                alloc->OwnerVmId != 0u &&
+                alloc->OwnerVmId != VmId)
+                continue;
+            if (submit_kmd_process != NULL &&
+                alloc->OwnerKmdProcess != NULL &&
+                alloc->OwnerKmdProcess != submit_kmd_process)
+                continue;
+        }
         limit = alloc->CpuAuthShadowMaxPage + 1u;
         idx = alloc->CpuAuthShadowMinPage;
         while (idx < limit) {
@@ -2611,7 +2949,493 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(PAGXW_ADAPTER Adapter)
             idx = run_end;
         }
     }
+    if (SyncExplicit && Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
+        Adapter->AllocationShadowLookupBuckets != NULL &&
+        Adapter->AllocationShadowLookupCapacity != 0u) {
+        ULONG bucket;
+
+        for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
+             bucket++) {
+            PAGXW_SHADOW_LOOKUP_ENTRY entry;
+
+            for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+                 entry != NULL; entry = entry->Next) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD r =
+                    (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+                PAGXW_ALLOCATION a = entry->Allocation;
+                NTSTATUS status;
+
+                if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
+                    InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
+                    r->State != 2u || r->Page.bound == 0u ||
+                    r->Page.cpu_authoritative != 0u ||
+                    !AgxwCpuAuthShadowEligible(a))
+                    continue;
+                if (VmId != 0u && a->Plan.shareable == 0u) {
+                    if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
+                        a->OwnerVmId != VmId)
+                        continue;
+                    if (submit_kmd_process != NULL &&
+                        a->OwnerKmdProcess != NULL &&
+                        a->OwnerKmdProcess != submit_kmd_process)
+                        continue;
+                }
+                status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, a, r->PageIndex, 1u);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        }
+    }
+    {
+        LONG64 new_pages =
+            (Adapter->AllocationShadowCopyInCandidatePages - cand_before) -
+            (Adapter->AllocationShadowCopyInSameSyncSkips - skip_before);
+        if (new_pages > 0) {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->ShadowCopyInCpuAuthPages, new_pages);
+        }
+    }
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN AgxwSortedU64Contains(
+    const uint64_t *Values, ULONG Count, uint64_t Needle)
+{
+    ULONG low = 0u;
+    ULONG high = Count;
+
+    while (low < high) {
+        ULONG mid = low + (high - low) / 2u;
+
+        if (Values[mid] == Needle)
+            return TRUE;
+        if (Values[mid] < Needle)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    return FALSE;
+}
+
+static VOID AgxwReleaseOneShadowRecordLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    BOOLEAN AllowCopyBack)
+{
+    PAGXW_ALLOCATION alloc;
+
+    if (Adapter == NULL || Record == NULL || Record->State != 2u)
+        return;
+    alloc = Record->Allocation;
+    if (alloc == NULL || AgxwAllocationOwnsCanonicalBacking(alloc))
+        return;
+    if (InterlockedCompareExchange(&Record->DisplayReferenceCount, 0, 0) != 0 ||
+        Record->NonPrimaryWriteRefs != 0u)
+        return;
+    if (Record->Page.gpu_dirty != 0u) {
+        if (InterlockedCompareExchange(&alloc->DestroyPending, 0, 0) == 0) {
+            if (!AllowCopyBack ||
+                KeGetCurrentIrql() != PASSIVE_LEVEL ||
+                Record->Alias.Mdl == NULL ||
+                (Record->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0) {
+                /* Never silently discard GPU-rendered shadow bytes for a live
+                 * allocation; keep the record until UnmapApertureSegment or
+                 * DestroyAllocation copies it back or tears it down. */
+                return;
+            }
+            AgxwMemoryCopyShadowBytesCommittedLocked(Adapter, Record);
+        }
+        Record->Page.gpu_dirty = 0u;
+        (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
+    }
+    AgxwMemoryShadowLookupRemoveCommittedLocked(Adapter, Record);
+    if (Record->Page.bound != 0u) {
+        uint32_t sb = alloc->ShadowBucketVmId < AGXW_VM_CONTEXT_COUNT
+                          ? alloc->ShadowBucketVmId : 0u;
+        (VOID)InterlockedDecrement(&Adapter->AllocationShadowBoundPages);
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowPagesByVm[sb]);
+    }
+    AgxwMemoryFallbackReleaseCommittedLocked(Adapter, Record);
+}
+
+_Use_decl_annotations_
+VOID AgxwShadowUatLeafRefIncLocked(
+    PAGXW_ADAPTER Adapter, uint64_t Pte)
+{
+    uint64_t pa;
+    ULONG bucket;
+    PAGXW_SHADOW_LOOKUP_ENTRY entry;
+
+    if (Adapter == NULL || Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u ||
+        (Pte & NTASI_AGX_UAT_PTE_VALID) == 0u)
+        return;
+    pa = AgxwUatEntryFrame(Pte) << NTASI_AGX_UAT_PAGE_BITS;
+    bucket = AgxwMemoryShadowLookupBucket(Adapter, pa);
+    for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+         entry != NULL; entry = entry->Next) {
+        if (entry->PhysicalAddress == pa && entry->Record != NULL) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+            if (rec->State == 2u && rec->UatLeafRefCount < MAXULONG)
+                rec->UatLeafRefCount++;
+        }
+    }
+}
+
+static VOID AgxwShadowDeferReleaseRecordLocked(
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record, PVOID *DeferredHead)
+{
+    if (Record == NULL || DeferredHead == NULL || Record->DeferredReleasePending)
+        return;
+    Record->DeferredReleasePending = TRUE;
+    Record->DeferredReleaseNext = (PAGXW_ALLOCATION_FALLBACK_RECORD)*DeferredHead;
+    *DeferredHead = Record;
+}
+
+_Use_decl_annotations_
+VOID AgxwShadowUatLeafRefDecDeferredLocked(
+    PAGXW_ADAPTER Adapter, uint64_t Pte, PVOID *DeferredHead)
+{
+    uint64_t pa;
+    ULONG bucket;
+    PAGXW_SHADOW_LOOKUP_ENTRY entry;
+
+    if (Adapter == NULL || Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u ||
+        (Pte & NTASI_AGX_UAT_PTE_VALID) == 0u)
+        return;
+    pa = AgxwUatEntryFrame(Pte) << NTASI_AGX_UAT_PAGE_BITS;
+    bucket = AgxwMemoryShadowLookupBucket(Adapter, pa);
+    entry = Adapter->AllocationShadowLookupBuckets[bucket];
+    while (entry != NULL) {
+        PAGXW_SHADOW_LOOKUP_ENTRY next = entry->Next;
+
+        if (entry->PhysicalAddress == pa && entry->Record != NULL) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+            if (rec->State == 2u) {
+                if (rec->UatLeafRefCount > 0u)
+                    rec->UatLeafRefCount--;
+                if (rec->UatLeafRefCount == 0u &&
+                    entry->Allocation != NULL &&
+                    !AgxwAllocationOwnsCanonicalBacking(entry->Allocation)) {
+                    AgxwShadowDeferReleaseRecordLocked(rec, DeferredHead);
+                }
+            }
+        }
+        entry = next;
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwShadowReleaseDeferredListLocked(
+    PAGXW_ADAPTER Adapter, PVOID DeferredHead, BOOLEAN AllowCopyBack,
+    BOOLEAN RequireZeroLeafRef)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+        (PAGXW_ALLOCATION_FALLBACK_RECORD)DeferredHead;
+
+    while (rec != NULL) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD next = rec->DeferredReleaseNext;
+
+        rec->DeferredReleaseNext = NULL;
+        rec->DeferredReleasePending = FALSE;
+        if (Adapter != NULL && rec->State == 2u &&
+            (!RequireZeroLeafRef || rec->UatLeafRefCount == 0u) &&
+            rec->Allocation != NULL &&
+            !AgxwAllocationOwnsCanonicalBacking(rec->Allocation)) {
+            AgxwReleaseOneShadowRecordLocked(Adapter, rec, AllowCopyBack);
+        }
+        rec = next;
+    }
+}
+
+_Use_decl_annotations_
+ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t *SortedPfns,
+    ULONG PfnCount,
+    uint64_t *OutFrames,
+    ULONG OutCapacity,
+    PBOOLEAN AnyWriteInflightOut,
+    PBOOLEAN OverflowOut)
+{
+    ULONG bucket;
+    ULONG visited = 0u;
+    ULONG total_live;
+    ULONG count = 0u;
+    uint64_t min_pfn;
+    uint64_t max_pfn;
+
+    if (AnyWriteInflightOut != NULL)
+        *AnyWriteInflightOut = FALSE;
+    if (OverflowOut != NULL)
+        *OverflowOut = FALSE;
+    if (Adapter == NULL || SortedPfns == NULL || PfnCount == 0u ||
+        Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u)
+        return 0u;
+    total_live = Adapter->AllocationShadowLookupCount;
+    min_pfn = SortedPfns[0];
+    max_pfn = SortedPfns[PfnCount - 1u];
+    for (bucket = 0u;
+         bucket < Adapter->AllocationShadowLookupCapacity &&
+         visited < total_live;
+         bucket++) {
+        PAGXW_SHADOW_LOOKUP_ENTRY entry;
+
+        for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+             entry != NULL; entry = entry->Next) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+            PAGXW_ALLOCATION alloc = entry->Allocation;
+            BOOLEAN matched = FALSE;
+            SIZE_T sub;
+
+            visited++;
+            if (rec == NULL || alloc == NULL || rec->State != 2u ||
+                rec->Page.bound == 0u ||
+                AgxwAllocationOwnsCanonicalBacking(alloc))
+                continue;
+            for (sub = 0u; sub < rec->Page.source_count &&
+                           sub < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
+                 sub++) {
+                uint64_t pfn = rec->Page.source_pa[sub] >> PAGE_SHIFT;
+
+                if (pfn >= min_pfn && pfn <= max_pfn &&
+                    AgxwSortedU64Contains(SortedPfns, PfnCount, pfn)) {
+                    matched = TRUE;
+                    break;
+                }
+            }
+            if (!matched)
+                continue;
+            if (rec->NonPrimaryWriteRefs != 0u) {
+                if (AnyWriteInflightOut != NULL)
+                    *AnyWriteInflightOut = TRUE;
+                return count;
+            }
+            if (rec->UatLeafRefCount != 0u) {
+                if (OutFrames == NULL || count >= OutCapacity) {
+                    if (OverflowOut != NULL)
+                        *OverflowOut = TRUE;
+                    return count;
+                }
+                OutFrames[count++] =
+                    entry->PhysicalAddress >> NTASI_AGX_UAT_PAGE_BITS;
+            }
+        }
+    }
+    return count;
+}
+
+_Use_decl_annotations_
+ULONG AgxwRetireShadowsForUnmappedApertureLocked(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t *SortedPfns,
+    ULONG PfnCount,
+    uint64_t *RevokeFramesOut,
+    ULONG RevokeFramesCapacity,
+    PVOID *DeferredReleaseHead,
+    PULONG CursorBucket,
+    PBOOLEAN RevokeOverflowOut)
+{
+    ULONG bucket;
+    ULONG start_bucket = (CursorBucket != NULL) ? *CursorBucket : 0u;
+    ULONG revoke_count = 0u;
+    BOOLEAN overflow = FALSE;
+    uint64_t min_pfn;
+    uint64_t max_pfn;
+
+    if (RevokeOverflowOut != NULL)
+        *RevokeOverflowOut = FALSE;
+    if (Adapter == NULL || SortedPfns == NULL || PfnCount == 0u ||
+        Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u ||
+        start_bucket >= Adapter->AllocationShadowLookupCapacity) {
+        if (CursorBucket != NULL && Adapter != NULL)
+            *CursorBucket = Adapter->AllocationShadowLookupCapacity;
+        return 0u;
+    }
+
+    min_pfn = SortedPfns[0];
+    max_pfn = SortedPfns[PfnCount - 1u];
+    for (bucket = start_bucket;
+         bucket < Adapter->AllocationShadowLookupCapacity;
+         bucket++) {
+        PAGXW_SHADOW_LOOKUP_ENTRY entry =
+            Adapter->AllocationShadowLookupBuckets[bucket];
+
+        while (entry != NULL) {
+            PAGXW_SHADOW_LOOKUP_ENTRY next = entry->Next;
+            PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+            PAGXW_ALLOCATION alloc = entry->Allocation;
+            BOOLEAN matched = FALSE;
+            SIZE_T sub;
+
+            if (rec == NULL || alloc == NULL || rec->State != 2u ||
+                rec->Page.bound == 0u) {
+                entry = next;
+                continue;
+            }
+            for (sub = 0u; sub < rec->Page.source_count &&
+                           sub < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
+                 sub++) {
+                uint64_t pfn = rec->Page.source_pa[sub] >> PAGE_SHIFT;
+
+                if (pfn >= min_pfn && pfn <= max_pfn &&
+                    AgxwSortedU64Contains(SortedPfns, PfnCount, pfn)) {
+                    matched = TRUE;
+                    break;
+                }
+            }
+            if (!matched) {
+                entry = next;
+                continue;
+            }
+            if (AgxwAllocationOwnsCanonicalBacking(alloc)) {
+                /* Canonical scanout donors keep their driver-owned backing,
+                 * but must drop the VidMm source alias before VidMm unlocks
+                 * those pages. */
+                AgxwMemorySourceAliasRelease(&rec->Alias);
+                entry = next;
+                continue;
+            }
+            if (InterlockedCompareExchange(&rec->DisplayReferenceCount, 0, 0) != 0 ||
+                rec->NonPrimaryWriteRefs != 0u) {
+                /* Still pinned by display scanout or an in-flight GPU write:
+                 * never revoke its live backing UAT leaf or spin-loop trying
+                 * to release it. Drop only the VidMm source alias before VidMm
+                 * unlocks those source pages. */
+                AgxwMemorySourceAliasRelease(&rec->Alias);
+                entry = next;
+                continue;
+            }
+            if (rec->UatLeafRefCount != 0u) {
+                uint64_t backing_frame =
+                    entry->PhysicalAddress >> NTASI_AGX_UAT_PAGE_BITS;
+                if (RevokeFramesOut != NULL &&
+                    revoke_count >= RevokeFramesCapacity) {
+                    if (CursorBucket != NULL)
+                        *CursorBucket = bucket;
+                    overflow = TRUE;
+                    goto done;
+                }
+                if (RevokeFramesOut != NULL &&
+                    (revoke_count == 0u ||
+                     RevokeFramesOut[revoke_count - 1u] != backing_frame))
+                    RevokeFramesOut[revoke_count++] = backing_frame;
+                /* Defer backing release until caller has cleared UAT PTEs,
+                 * cleaned them to PoC, and invalidated GPU TLBs. */
+                AgxwShadowDeferReleaseRecordLocked(rec, DeferredReleaseHead);
+            } else {
+                AgxwReleaseOneShadowRecordLocked(Adapter, rec, TRUE);
+            }
+            entry = next;
+        }
+    }
+    if (CursorBucket != NULL)
+        *CursorBucket = Adapter->AllocationShadowLookupCapacity;
+done:
+    if (RevokeOverflowOut != NULL)
+        *RevokeOverflowOut = overflow;
+    return revoke_count;
+}
+
+static VOID AgxwDetachAllocationSourceAliasesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation, BOOLEAN FlushDirty)
+{
+    SIZE_T idx;
+    BOOLEAN can_flush;
+
+    if (Adapter == NULL || Allocation == NULL ||
+        Allocation->FallbackRecords == NULL)
+        return;
+    can_flush = FlushDirty &&
+                !AgxwAllocationOwnsCanonicalBacking(Allocation) &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                InterlockedCompareExchange(&Allocation->DestroyPending, 0, 0) == 0;
+    for (idx = 0u; idx < Allocation->ShadowPageCount; idx++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+            &Allocation->FallbackRecords[idx];
+
+        if (rec->State != 2u || rec->Allocation != Allocation)
+            continue;
+        if (rec->Page.cpu_authoritative != 0u) {
+            rec->Page.cpu_authoritative = 0u;
+            AgxwCpuAuthShadowRemoveLocked(Adapter, Allocation);
+        }
+        if (rec->Page.gpu_dirty != 0u) {
+            if (can_flush &&
+                rec->Alias.Mdl != NULL &&
+                (rec->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) != 0 &&
+                AgxwAllocationSourcePagesMapped(
+                    Adapter, Allocation, rec->Page.source_pa)) {
+                AgxwMemoryCopyShadowBytesCommittedLocked(Adapter, rec);
+            }
+            rec->Page.gpu_dirty = 0u;
+            (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
+        }
+        AgxwMemorySourceAliasRelease(&rec->Alias);
+    }
+}
+
+static VOID AgxwDetachDestroyedAllocationSourceAliasesLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+{
+    AgxwDetachAllocationSourceAliasesLocked(Adapter, Allocation, FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN FlushDirty)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || AgxwAllocationOwnsCanonicalBacking(allocation))
+        return;
+    AgxwDetachAllocationSourceAliasesLocked(Adapter, allocation, FlushDirty);
+}
+
+_Use_decl_annotations_
+VOID AgxwDetachSourceAliasesOnResetLocked(
+    PAGXW_ADAPTER Adapter, BOOLEAN DropAll, uint32_t FaultVmId)
+{
+    PAGXW_ALLOCATION alloc;
+
+    if (Adapter == NULL)
+        return;
+    if (!DropAll && FaultVmId == 0u)
+        return;
+    for (alloc = Adapter->AllocationList; alloc != NULL;
+         alloc = alloc->Next) {
+        if (!AgxwAllocationValid(alloc, Adapter) ||
+            alloc->FallbackRecords == NULL ||
+            alloc->ShadowPageCount == 0u ||
+            AgxwAllocationOwnsCanonicalBacking(alloc))
+            continue;
+        if (!DropAll) {
+            if (alloc->Plan.shareable != 0u ||
+                (alloc->Plan.vm_private == 0u && alloc->OpenCount > 1u))
+                continue;
+            if (alloc->OwnerVmId != FaultVmId &&
+                !(alloc->ShadowBucketLatched &&
+                  alloc->ShadowBucketVmId == FaultVmId))
+                continue;
+        }
+        AgxwDetachAllocationSourceAliasesLocked(Adapter, alloc, FALSE);
+    }
 }
 
 _Use_decl_annotations_
@@ -5471,6 +6295,10 @@ BOOLEAN AgxwReferenceDisplayAllocation(
             (volatile LONG *)&allocation->DestroyPending, 0, 0) != 0) {
         return FALSE;
     }
+    if (InterlockedCompareExchangePointer(
+            &Adapter->DisplayRevokeAllocation, NULL, NULL) == allocation) {
+        return FALSE;
+    }
     /* dxgkrnl owns allocation/DDI serialization and guarantees hAllocation
      * remains live for the duration of SetVidPnSourceAddress. Publish our
      * additional retirement reference before queuing deferred scanout work;
@@ -5487,6 +6315,41 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     View->Height = allocation->Height;
     View->Format = allocation->Format;
     return TRUE;
+}
+
+_Use_decl_annotations_
+ULONG AgxwDisplayAllocationStride(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return 0u;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || allocation->Width == 0u)
+        return 0u;
+    return agxw_alloc_pitch(allocation->Width, allocation->Plan.flags);
+}
+
+_Use_decl_annotations_
+HANDLE AgxwCanonicalAllocationHandle(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return NULL;
+    return (HANDLE)AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwDisplayAllocationIsPrimary(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return FALSE;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    return allocation != NULL && allocation->Plan.primary != 0u;
 }
 
 _Use_decl_annotations_
@@ -5714,6 +6577,15 @@ static NTSTATUS AgxwOpenAllocationImpl(
         allocation->OwnerVmId = device->VmId;
     } else if (allocation->OpenCount > 1u && !allocation->ShadowBucketLatched) {
         allocation->OwnerVmId = 0u;
+    }
+    if (allocation->Plan.shareable == 0u) {
+        if (pOpenAllocation->Flags.Create) {
+            allocation->OwnerKmdProcess = device->KmdProcess;
+        } else if (allocation->OwnerKmdProcess != device->KmdProcess) {
+            allocation->OwnerKmdProcess = NULL;
+        }
+    } else {
+        allocation->OwnerKmdProcess = NULL;
     }
     device->OpenAllocationCount++;
     open->Magic = AGXW_OPEN_ALLOCATION_MAGIC;
@@ -6289,7 +7161,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
         uint64_t pitch, bytes;
         if (agxw_standard_desc_unpack(private_data->reserved, &width, &height, &format) != 0 ||
             width == 0 || height == 0 ||
-            (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8))
+            (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8 &&
+             format != D3DDDIFMT_A8B8G8R8))
             return STATUS_INVALID_PARAMETER;
         pitch = agxw_alloc_pitch(width, plan.flags);
         bytes = pitch * height;
@@ -7292,7 +8165,10 @@ static NTSTATUS AgxwDestroyAllocationSingle(
          * ReadMappingReferenceCount until invalidation, and display references
          * are counted the same way. */
         if (!AgxwAllocationQuiescentLocked(allocation)) {
-            /* Kill the runtime handle now, retire the backing later. */
+            /* Kill the runtime handle now, retire the backing later.
+             * dxgmms2 immediately unlocks/frees the VidMm source pages once
+             * DestroyAllocation returns STATUS_SUCCESS, so detach every source
+             * alias and unlink from CpuAuthShadowHead right now. */
             if (InterlockedCompareExchange(
                     &allocation->DestroyPending, 1, 0) == 0) {
                 (VOID)InterlockedIncrement(
@@ -7300,6 +8176,8 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
             }
+            AgxwDetachDestroyedAllocationSourceAliasesLocked(
+                adapter, allocation);
             if (InterlockedCompareExchange(
                     &allocation->DisplayReferenceCount, 0, 0) != 0) {
                 request_display_reap = TRUE;
@@ -7341,6 +8219,8 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
             }
+            AgxwDetachDestroyedAllocationSourceAliasesLocked(
+                adapter, allocation);
             if (InterlockedCompareExchange(
                     &allocation->DisplayReferenceCount, 0, 0) != 0) {
                 request_display_reap = TRUE;

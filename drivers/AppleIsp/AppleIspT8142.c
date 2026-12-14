@@ -1037,17 +1037,10 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
      * after any command timeout so repeated open/close cycles never exhaust the
      * pool or hit CImageFlowH17.cpp hithOutputBuffer != 0.
      */
-    if (Device->SharedSurfaceCount > 120u || Device->Telemetry.CommandTimeouts > 0u) {
-        PKSPIN savedPin = Device->CapturePin;
-        KIRQL irql;
-        AppleIspT8142Teardown(Device);
-        KeAcquireSpinLock(&Device->StateLock, &irql);
-        Device->CapturePin = savedPin;
-        KeReleaseSpinLock(&Device->StateLock, irql);
-        Device->Telemetry.Phase = (ULONG)NtasiIspPhaseResourcesMapped;
-        Device->Telemetry.FailureStatus = STATUS_SUCCESS;
-        Device->Telemetry.CommandTimeouts = 0u;
-        st = AppleIspT8142Bring(Device);
+    if (Device->Direct.NeedColdRestart ||
+        Device->SharedSurfaceCount > 180u ||
+        Device->Telemetry.CommandTimeouts > 0u) {
+        st = AppleIspDirectColdRestart(Device);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -1308,10 +1301,11 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
+        Device->Telemetry.CommandTimeouts == 0u &&
         Device->CommandBlock && s->Gpio) {
         size_t len = ntasi_isp_cmd_stop(Device->CommandBlock, (size_t)Device->Layout.cmd_space, 0u);
         if (len)
-            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, (ULONG)len);
+            (VOID)AppleIspDirectCommandSend(Device, (ULONG)len, 0u);
 
         /* POWER_DOWN is posted (CISP_POST_INOUT) and answered in GPIO[0] == 0x8042006 */
         AppleIspWr32(s->Gpio, 0u, NTASI_ISP_FW_MAGIC_REQUEST);
@@ -1324,7 +1318,7 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
             AppleIspDirectWriteMsg(Device, mut, mut->cursor, &req);
             AppleIspDirectRingDoorbell(Device, mut);
         }
-        (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 1000u);
+        (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
     if (s->Mbox) {

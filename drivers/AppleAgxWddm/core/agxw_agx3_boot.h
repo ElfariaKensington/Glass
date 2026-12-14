@@ -49,6 +49,12 @@ extern "C" {
 #define AGXW_G15C_ASC_BASE UINT64_C(0x40a400000)
 #define AGXW_G15C_ASC_SIZE UINT64_C(0x6c000)
 
+/* Fixed J514s (T6030, G15S, 26C60) windows (GPUF.asl indices 0..1). */
+#define AGXW_G15S_SGX_BASE UINT64_C(0x290000000)
+#define AGXW_G15S_SGX_SIZE UINT64_C(0x2000000)
+#define AGXW_G15S_ASC_BASE UINT64_C(0x292400000)
+#define AGXW_G15S_ASC_SIZE UINT64_C(0x6c000)
+
 /* Firmware segment sizes for J516c 26B123 (RTKit-3514.41.1). */
 #define AGXW_G15C_TEXT_SIZE UINT64_C(0x60000)
 #define AGXW_G15C_DATA_SIZE UINT64_C(0x12c000)
@@ -222,8 +228,8 @@ struct agxw_g17_boot_config {
         uint64_t counter_ticks; /* ops.counter delta over the window */
         uint64_t qpc_ticks;     /* KeQueryPerformanceCounter delta, same window */
     } counter_windows[5];
-    /* Nonzero selects T6031 G15C 26B123 single-ASC boot & runtime path
-     * (agxw_g15_boot.c / agxw_g15_job.c); zero keeps J813 G17 unchanged. */
+    /* 0 = J813 G17, 1 = T6031 G15C, 2 = T6030 G15S single-ASC boot & runtime
+     * path (agxw_g15_boot.c / agxw_g15_job.c). */
     uint32_t is_g15c;
     /* Nonzero selects J313 T8103 G13G 26B131 (g14_v27_2) single-ASC boot &
      * runtime path (agxw_g14_v27_2_boot.c / agxw_g14_v27_2_job.c). */

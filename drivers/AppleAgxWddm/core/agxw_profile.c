@@ -77,6 +77,19 @@ static const struct agxw_hardware_profile profiles[] = {
      0,
      0,
      AGXW_VM_USER_START},
+    /* J514s (T6030, G15S, 26B123/26C60): 42/42 UAT with dual 32 MiB-aligned KMD
+     * driver ranges matching J516c G15C layout. */
+    {AGXW_PROFILE_J514S,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
 };
 
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id)
@@ -90,20 +103,22 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
      * pointer to decide whether that pointer was valid. */
     return profile == &profiles[0] || profile == &profiles[1] ||
            profile == &profiles[2] || profile == &profiles[3] ||
-           profile == &profiles[4];
+           profile == &profiles[4] || profile == &profiles[5];
 }
 
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
 {
     return agxw_profile_valid(profile) &&
-           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C);
+           (profile->id == AGXW_PROFILE_J813 ||
+            profile->id == AGXW_PROFILE_J516C ||
+            profile->id == AGXW_PROFILE_J514S);
 }
 
 int agxw_profile_is_unified(const struct agxw_hardware_profile *profile)
 {
     return agxw_profile_valid(profile) &&
            (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C ||
-            profile->id == AGXW_PROFILE_J313);
+            profile->id == AGXW_PROFILE_J514S || profile->id == AGXW_PROFILE_J313);
 }
 
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,

@@ -178,14 +178,56 @@ AppleKblRefreshLocked(
     _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
     )
 {
-    ULONG target = apple_kbl_la_target_brightness(
-        &Context->LampArray, Context->AutonomousBrightness);
+    ULONG target = Context->DisplayOff
+                       ? 0u
+                       : apple_kbl_la_target_brightness(
+                             &Context->LampArray,
+                             Context->AutonomousBrightness);
 
     if (!Context->PoweredOn) {
         Context->Brightness = target;
         return STATUS_SUCCESS;
     }
     return AppleKblApplyBrightness(Context, target);
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kConsoleDisplayStateGuid = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static
+NTSTATUS
+AppleKblDisplayPowerCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_KBL_DEVICE_CONTEXT context = (PAPPLE_KBL_DEVICE_CONTEXT)Context;
+    ULONG displayState;
+    BOOLEAN displayOff;
+    KIRQL irql;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kConsoleDisplayStateGuid))
+        return STATUS_SUCCESS;
+
+    displayState = *(const ULONG *)Value;
+    displayOff = (displayState == 0u) ? TRUE : FALSE;
+
+    KeAcquireSpinLock(&context->StateLock, &irql);
+    if (context->DisplayOff != displayOff) {
+        context->DisplayOff = displayOff;
+        (VOID)AppleKblRefreshLocked(context);
+    }
+    KeReleaseSpinLock(&context->StateLock, irql);
+    KBL_LOG(DPFLTR_INFO_LEVEL, "display-state=%lu backlight=%s\n",
+            displayState, displayOff ? "off" : "restored");
+    return STATUS_SUCCESS;
 }
 
 static
@@ -482,6 +524,20 @@ AppleKblEvtPrepareHardware(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Exit;
     }
+    if (context->DisplayPowerCallback == NULL) {
+        NTSTATUS cbStatus = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kConsoleDisplayStateGuid,
+            AppleKblDisplayPowerCallback,
+            context,
+            &context->DisplayPowerCallback);
+        if (!NT_SUCCESS(cbStatus)) {
+            context->DisplayPowerCallback = NULL;
+            KBL_LOG(DPFLTR_WARNING_LEVEL,
+                    "PoRegisterPowerSettingCallback(DISPLAY_STATE) failed: %08lx\n",
+                    cbStatus);
+        }
+    }
     return STATUS_SUCCESS;
 
 Exit:
@@ -501,6 +557,10 @@ AppleKblEvtReleaseHardware(
     KIRQL irql;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    if (context->DisplayPowerCallback != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(context->DisplayPowerCallback);
+        context->DisplayPowerCallback = NULL;
+    }
     /* VHF callbacks can still run; fence them off the mappings first. */
     KeAcquireSpinLock(&context->StateLock, &irql);
     context->PoweredOn = FALSE;
@@ -555,9 +615,7 @@ AppleKblEvtD0Entry(
      * is otherwise healthy and controllable through the IOCTL path. */
     KeAcquireSpinLock(&context->StateLock, &irql);
     context->PoweredOn = TRUE;
-    (VOID)AppleKblApplyBrightness(
-        context, apple_kbl_la_target_brightness(
-                     &context->LampArray, context->AutonomousBrightness));
+    (VOID)AppleKblRefreshLocked(context);
     KeReleaseSpinLock(&context->StateLock, irql);
     return STATUS_SUCCESS;
 }

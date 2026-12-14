@@ -3926,6 +3926,9 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         if (NrIrqOut != NULL) {
             *NrIrqOut = NTASI_AIC3_T6030_NR_IRQ;
         }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
         return TRUE;
     }
     return FALSE;

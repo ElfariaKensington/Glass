@@ -162,6 +162,36 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
     .Quirks = 0u,
 };
 
+/* T6030 (J514s / M3 Pro): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
+ * Live ADT (/arm-io/avd @ 0x30A000000, /arm-io/dart-avd @ 0x30B010000,
+ * PMGR 0x350700000 + 0x490 AVD_SYS; IOA2/LS2/LW20 are no_ps in T6030 PMGR). */
+static const AVD_SOC_PROFILE g_AvdProfileT6030 = {
+    .SocId = 0x6030u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
+    .PmgrBase = 0x350700000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 0u,
+    .FabricParentOff = { 0u, 0u, 0u, 0u },
+    .AvdSysOff = 0x490u,
+    .DartBase = 0x30B010000ULL,
+    .DartSize = 0x4000u,
+    .CodeBase = 0x30B080000ULL,
+    .CodeSize = 0x10000u,
+    .SramBase = 0x30B090000ULL,
+    .SramSize = 0x12000u,
+    .MboxBase = 0x30B0A4000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x30B100000ULL,
+    .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedAperture = 0x01092000u,
+    .FwWords = g_AppleAvdFwV4T0,
+    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
+    .Quirks = 0u,
+};
+
 /* T8152 (J804 / M6 / Kopsia): PMGR2 PSD #50, Gen3 dart-avd (1 TiB IOVA window),
  * direct host-driven backend (no CM3 firmware), VPs: HEVC=0..1, H264=4, VP9=8, AV1=9. */
 static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
@@ -561,6 +591,8 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
 
+    if (chipId == 0x6030u)
+        return &g_AvdProfileT6030;
     if (chipId == 0x6031u || chipId == 0x6034u)
         return &g_AvdProfileT6031;
     if (chipId == 0x8142u)

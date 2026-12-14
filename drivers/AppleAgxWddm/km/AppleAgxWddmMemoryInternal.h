@@ -114,6 +114,7 @@ struct _AGXW_ALLOCATION {
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
     uint32_t OwnerVmId;
+    HANDLE OwnerKmdProcess;
     uint32_t ShadowBucketVmId;
     BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;
@@ -212,6 +213,9 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount;
     ULONG NonPrimaryWriteRefs;
+    ULONG UatLeafRefCount;
+    struct _AGXW_ALLOCATION_FALLBACK_RECORD *DeferredReleaseNext;
+    BOOLEAN DeferredReleasePending;
     BOOLEAN TransactionReserve;
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;
@@ -282,6 +286,7 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
 #define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
+#define AGXW_G17_PRIMARY_PAGES_J514S 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games */
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
@@ -382,6 +387,7 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     const AGXW_STANDARD_SNAPSHOT *SnapTarget;
     const UCHAR *SnapSrc;
     SIZE_T SnapPieceFrom;
+    BOOLEAN SnapSwizzleRb;
     SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
     SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
 #endif
@@ -516,7 +522,8 @@ VOID AgxwStandardSnapshotCopyRange(
     const UCHAR *whole_bytes,
     SIZE_T piece_from,
     SIZE_T slice_from,
-    SIZE_T slice_to);
+    SIZE_T slice_to,
+    BOOLEAN swizzle_rb);
 NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages);
 BOOLEAN AgxwG17PrimaryPlanValid(const struct agxw_allocation_plan *Plan);
 BOOLEAN AgxwG17StandardPrimaryPlanValid(const struct agxw_allocation_plan *Plan);
@@ -625,5 +632,86 @@ BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, SIZE_T Length,
     PAGXW_DISPLAY_PHYSICAL_REFERENCE References, SIZE_T Capacity, SIZE_T *Count);
+
+static __forceinline VOID AgxwShadowCopy16K(PUCHAR Dst, const UCHAR *Src)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 15u) == 0u) {
+        SIZE_T blocks = NTASI_AGX_BO_UAT_PAGE_SIZE >> 7;
+        PUCHAR d = Dst;
+        const UCHAR *s = Src;
+        while (blocks-- != 0u) {
+            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+            __asm__ __volatile__(
+                "ldp %0, %1, [%16, #0]\n\t"
+                "ldp %2, %3, [%16, #16]\n\t"
+                "ldp %4, %5, [%16, #32]\n\t"
+                "ldp %6, %7, [%16, #48]\n\t"
+                "ldp %8, %9, [%16, #64]\n\t"
+                "ldp %10, %11, [%16, #80]\n\t"
+                "ldp %12, %13, [%16, #96]\n\t"
+                "ldp %14, %15, [%16, #112]\n\t"
+                "stp %0, %1, [%17, #0]\n\t"
+                "stp %2, %3, [%17, #16]\n\t"
+                "stp %4, %5, [%17, #32]\n\t"
+                "stp %6, %7, [%17, #48]\n\t"
+                "stp %8, %9, [%17, #64]\n\t"
+                "stp %10, %11, [%17, #80]\n\t"
+                "stp %12, %13, [%17, #96]\n\t"
+                "stp %14, %15, [%17, #112]\n\t"
+                : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                  "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                  "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                  "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                : "r"(s), "r"(d)
+                : "memory");
+            s += 128u;
+            d += 128u;
+        }
+        return;
+    }
+#endif
+    RtlCopyMemory(Dst, Src, NTASI_AGX_BO_UAT_PAGE_SIZE);
+}
+
+static __forceinline VOID AgxwShadowCleanPageNoDsb(const VOID *Ptr)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+    uintptr_t end = (uintptr_t)Ptr + NTASI_AGX_BO_UAT_PAGE_SIZE;
+    __dsb(_ARM64_BARRIER_ISHST);
+    while (addr < end) {
+        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+        addr += 64u;
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+#endif
+}
+
+static __forceinline VOID AgxwShadowCopySlice(
+    const UCHAR *SourceMapping,
+    const AGXW_SHADOW_COPY_IN_ITEM *Items,
+    ULONG Start,
+    ULONG End)
+{
+    ULONG i;
+
+    for (i = Start; i < End; i++) {
+        PAGXW_KERNEL_ALLOCATION backing = AgxwMemoryShadowBackingAt(
+            Items[i].Allocation, Items[i].PageIndex);
+        const UCHAR *src_page =
+            SourceMapping + (SIZE_T)i * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        AgxwShadowCopy16K((PUCHAR)backing->CpuAddress, src_page);
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (backing->CacheType == MmCached)
+            AgxwShadowCleanPageNoDsb(backing->CpuAddress);
+#else
+        if (backing->CacheType == MmCached)
+            KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
+#endif
+    }
+}
 
 #endif /* APPLE_AGX_WDDM_MEMORY_INTERNAL_H */

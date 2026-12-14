@@ -139,6 +139,10 @@ static const uint64_t AgxwG15cWindowBase[2] = {
     AGXW_G15C_SGX_BASE, AGXW_G15C_ASC_BASE};
 static const uint64_t AgxwG15cWindowSize[2] = {
     AGXW_G15C_SGX_SIZE, AGXW_G15C_ASC_SIZE};
+static const uint64_t AgxwG15sWindowBase[2] = {
+    AGXW_G15S_SGX_BASE, AGXW_G15S_ASC_BASE};
+static const uint64_t AgxwG15sWindowSize[2] = {
+    AGXW_G15S_SGX_SIZE, AGXW_G15S_ASC_SIZE};
 static const uint64_t AgxwG14V27WindowBase[3] = {
     G14V27_SGX_BASE, G14V27_ASC_BASE, G14V27_PMGR_BASE};
 static const uint64_t AgxwG14V27WindowSize[3] = {
@@ -1114,8 +1118,14 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u)
     {
-        const uint64_t *wb = P->config.is_g14_v27_2 != 0u ? AgxwG14V27WindowBase : AgxwG15cWindowBase;
-        const uint64_t *ws = P->config.is_g14_v27_2 != 0u ? AgxwG14V27WindowSize : AgxwG15cWindowSize;
+        const uint64_t *wb = P->config.is_g14_v27_2 != 0u
+                                 ? AgxwG14V27WindowBase
+                                 : ((P->config.is_g15c == 2u) ? AgxwG15sWindowBase
+                                                              : AgxwG15cWindowBase);
+        const uint64_t *ws = P->config.is_g14_v27_2 != 0u
+                                 ? AgxwG14V27WindowSize
+                                 : ((P->config.is_g15c == 2u) ? AgxwG15sWindowSize
+                                                              : AgxwG15cWindowSize);
         for (uint32_t w = 0; w < 2u; w++)
             if (P->resources.base[w] != wb[w] || P->resources.size[w] != ws[w])
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1217,12 +1227,16 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
     {
         uint64_t base = P->config.is_g14_v27_2 != 0u
                             ? AgxwG14V27WindowBase[w]
-                            : (P->config.is_g15c != 0u ? AgxwG15cWindowBase[w]
-                                                       : AgxwG17WindowBase[w]);
+                            : ((P->config.is_g15c == 2u)
+                                   ? AgxwG15sWindowBase[w]
+                                   : (P->config.is_g15c != 0u ? AgxwG15cWindowBase[w]
+                                                              : AgxwG17WindowBase[w]));
         uint64_t size = P->config.is_g14_v27_2 != 0u
                             ? AgxwG14V27WindowSize[w]
-                            : (P->config.is_g15c != 0u ? AgxwG15cWindowSize[w]
-                                                       : AgxwG17WindowSize[w]);
+                            : ((P->config.is_g15c == 2u)
+                                   ? AgxwG15sWindowSize[w]
+                                   : (P->config.is_g15c != 0u ? AgxwG15cWindowSize[w]
+                                                              : AgxwG17WindowSize[w]));
         pa.QuadPart = (LONGLONG)base;
         P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)size,
                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -1514,6 +1528,12 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     /* Every wait's figures on success as well as on expiry. */
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    if (P->boot.roles[0].crashed != 0u)
+    {
+        RtlInitUnicodeString(&name, L"AgxwReportLog");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
+                            sizeof(P->boot.report_log));
+    }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -1535,6 +1555,24 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
                         sizeof(P->boot.trace));
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    if (Step == 3u)
+    {
+        /* Reset prior-boot fault scalars when a clean GPU boot begins so stale
+         * faults from earlier boots never masquerade as current-boot faults. */
+        static const PCWSTR kClearFaultScalars[] = {
+            L"AgxwFaultInfoLo", L"AgxwFaultInfoHi",
+            L"AgxwFaultAddrLo", L"AgxwFaultAddrHi",
+            L"AgxwFaultGen",    L"AgxwFaultGeom",
+            L"AgxwFaultSlotMeta",
+            L"AgxwJobResult",
+        };
+        ULONG zero = 0u;
+        for (ULONG ci = 0u; ci < RTL_NUMBER_OF(kClearFaultScalars); ci++)
+        {
+            RtlInitUnicodeString(&name, kClearFaultScalars[ci]);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
+        }
+    }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -2008,7 +2046,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->adapter = Adapter;
-    p->config.is_g15c = AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ? 1u : 0u;
+    p->config.is_g15c = (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J514S)
+        ? 2u
+        : (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ? 1u : 0u);
     p->config.is_g14_v27_2 = AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J313 ? 1u : 0u;
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;

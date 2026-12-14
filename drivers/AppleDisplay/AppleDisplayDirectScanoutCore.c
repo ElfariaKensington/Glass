@@ -174,10 +174,15 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_DIRECT_SESSION_ERR_STATE;
+    uint32_t max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
     if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
          format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
-        width != b->inherited.width || height != b->inherited.height ||
-        stride != b->inherited.stride || width == 0 || height == 0 ||
+        width < 32u || height < 32u ||
+        width > b->inherited.width || height > b->inherited.height ||
+        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
+        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
+        stride < width * 4u || (stride & 63u) != 0u ||
+        stride > max_stride ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
         (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
         { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
@@ -215,6 +220,9 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     memset(f, 0, sizeof(*f));
     f->token = b->next_token++;
     f->fb = b->inherited;
+    f->fb.width = width;
+    f->fb.height = height;
+    f->fb.stride = stride;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
     f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
@@ -305,6 +313,36 @@ int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     f->fb.colorspace = colorspace;
     f->fb.xfer_func = xfer_func;
     f->fb.edr_headroom_x1000 = edr_headroom_x1000;
+    return 0;
+}
+int asi_direct_external_reconfigure(struct asi_direct_external *b,
+    uint64_t token, uint32_t width, uint32_t height, uint32_t stride)
+{
+    struct asi_direct_external_surface *f;
+    uint32_t max_stride;
+    uint64_t bytes;
+
+    if (b == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    f = find(b, token);
+    if (f == NULL || !f->ready)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!f->retired)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
+    bytes = (uint64_t)stride * height;
+    if (width < 32u || height < 32u ||
+        width > b->inherited.width || height > b->inherited.height ||
+        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
+        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
+        stride < width * 4u || (stride & 63u) != 0u ||
+        stride > max_stride || bytes == 0u || bytes > f->mapped)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    f->fb.width = width;
+    f->fb.height = height;
+    f->fb.stride = stride;
     return 0;
 }
 int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,

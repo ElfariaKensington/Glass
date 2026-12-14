@@ -78,6 +78,42 @@ struct agxw_g15_recover_diag {
 };
 
 /*
+ * Per-fault ring & non-flag event census, persisted as REG_BINARY AgxwG15FaultLog
+ * ('G15F'). Entries [0..3] preserve the first 4 faults of the boot (never overwritten);
+ * entries [4..7] roll over the latest 4 faults. event_kind_counts[0..15] counts every
+ * firmware event words[0] drained (e.g., 0=FAULT, 1=FLAG, 4=TIMEOUT, 6/7=GROW/ERR, 8=CHERR).
+ */
+#define AGXW_G15_FAULT_LOG_MAGIC UINT32_C(0x46353147) /* 'G15F' */
+#define AGXW_G15_FAULT_LOG_VERSION 1u
+#define AGXW_G15_FAULT_LOG_ENTRIES 8u
+struct agxw_g15_fault_log_entry {
+    uint32_t seq;
+    uint32_t pid;
+    uint32_t gen;
+    int32_t result;
+    uint32_t words[4];
+    uint32_t elapsed_us;
+    uint32_t width_height;
+    uint32_t render_flags;
+    uint32_t extra_flags;
+    uint64_t ta_start;
+    uint64_t ta_end;
+    uint64_t frag_start;
+    uint64_t frag_end;
+    uint64_t gmmu_info;
+    uint64_t gmmu_addr;
+};
+struct agxw_g15_fault_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t total_faults;
+    uint32_t event_kind_counts[16];
+    uint32_t last_other_words[8];
+    struct agxw_g15_fault_log_entry entries[AGXW_G15_FAULT_LOG_ENTRIES];
+};
+
+/*
  * Process-teardown and hang evidence, persisted as registry REG_BINARY
  * AgxwG15HangDiag ('G15H') with the DDI journal (at most once a second while
  * anything changed, at once on an urgent event, and as a heartbeat while a
@@ -282,6 +318,8 @@ struct agxw_g15_boot_state {
     /* Same-boot recovery evidence (AgxwG15RecoverDiag): which step of the
      * newest agxw_g15_job_recover attempt ended it, and the queue state then. */
     struct agxw_g15_recover_diag recover_diag;
+    /* Persistent multi-fault & non-flag event history (AgxwG15FaultLog). */
+    struct agxw_g15_fault_log fault_log;
 };
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
@@ -327,6 +365,7 @@ int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
                           void (*on_phase1)(void *ctx), void *ctx);
 /* NULL unless b is a G15C session; the record lives in the boot state. */
 struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b);
+struct agxw_g15_fault_log *agxw_g15_boot_fault_log(struct agxw_g17_boot *b);
 
 /* Protection classes for agxw_g15_boot_map_fw() */
 #define AGXW_G15_PROT_FW 0u            /* 0x00c000000000044b */

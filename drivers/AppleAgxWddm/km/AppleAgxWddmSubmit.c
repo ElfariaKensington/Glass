@@ -1799,6 +1799,10 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
      * uncovered or legacy range takes its local publish-before-read path. */
     source_start = AgxwPerfCounterStart(Adapter);
     flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
+    if (NT_SUCCESS(status) && NT_SUCCESS(flush_status) &&
+        Adapter->ShadowCopyInQueueCount != 0u) {
+        flush_status = AgxwFlushShadowCopyInQueueLocked(Adapter);
+    }
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
     Adapter->SubmitDirectFlushRun = NULL;

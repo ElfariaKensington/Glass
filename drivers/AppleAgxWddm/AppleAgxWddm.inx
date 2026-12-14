@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/25/2026,0.1.874.0
+DriverVer   = 12/14/2026,0.1.957.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3462,6 +3462,7 @@ asahi_d3dkmt_icd.json     = 1,,
 
 [Standard.NT$ARCH$.10.0...26100]
 %AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
+%AppleAgxWddm.T6030DeviceDesc% = AppleAgxWddm_T6030_Device, ACPI\AURA6030
 %AppleAgxWddm.T6031DeviceDesc% = AppleAgxWddm_T6031_Device, ACPI\AURA6031
 %AppleAgxWddm.T8103DeviceDesc% = AppleAgxWddm_T8103_Device, ACPI\AURA8101
 %AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_T8142_Device, ACPI\AURA8171
@@ -3510,6 +3511,29 @@ HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max G15C"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max G15C"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+
+[AppleAgxWddm_T6030_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_T6030_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
+
+[AppleAgxWddm_T6030_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_T6030_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+[AppleAgxWddm_T6030_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 2
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 5
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Pro G15S"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Pro G15S"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
 
@@ -3759,6 +3783,7 @@ ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
 AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S / M2 Pro G14S"
+AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro G15S"
 AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
 AppleAgxWddm.T8103DeviceDesc  = "Apple M1 G13G"
 AppleAgxWddm.T8142DeviceDesc  = "Apple M5 G17G"

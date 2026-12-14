@@ -686,6 +686,9 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     UCHAR DeclaredMaxScoChannels;
     UCHAR DeclaredFlags;
 
+    volatile LONG BarGateClosed;
+    BOOLEAN SuspendedByD0Exit;
+
     APPLE_BCM_BT_TELEMETRY_RECORD Telemetry;
 } APPLE_BCM_BT_DEVICE_CONTEXT, *PAPPLE_BCM_BT_DEVICE_CONTEXT;
 
@@ -699,6 +702,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmBtEvtReleaseHardware;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP AppleBcmBtEvtDeviceCleanup;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmBtEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT AppleBcmBtEvtD0Exit;
 /*
  * BOTH major functions are routed, on BOTH devices.
  *

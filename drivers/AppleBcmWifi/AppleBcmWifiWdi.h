@@ -268,6 +268,11 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * RSNE no longer advertises a BIP IGTK the AP never agreed to.
      */
     uint8_t ConnectMfpFromRsne;
+    uint32_t ConnectAuthAlgo; /* WDI_AUTH_ALGORITHM negotiated for connect */
+    uint8_t ConnectBssMfpCapable;
+    uint8_t ConnectPairwiseKeyInstalled;
+    uint8_t ConnectHasPmkid;
+    uint8_t ConnectPmkid[16];
 
     /*
      * DOT11_RESET per-port MAC (0.139.0.0). WdiHandleDot11Reset stashes the
