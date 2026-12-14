@@ -4046,7 +4046,7 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN J813FirstDrawLift;
     BOOLEAN IsJ516cUnified;
     BOOLEAN IsJ313Unified;
-    UCHAR J813NoProducerReserved[1];
+    BOOLEAN IsJ804Unified;
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -4416,6 +4416,12 @@ typedef struct _AGXW_ADAPTER {
      * a cached direct primary (mode switch / VidMm eviction). Appended at tail
      * so all earlier crash-forensics offsets remain frozen. */
     PVOID volatile DisplayRevokeAllocation;
+    /* J804 (T8152, M6 G18G) extra subpage post-office & PSD MMIOs (appended at
+     * tail; all earlier crash-forensics offsets unchanged). */
+    struct agxw_j804_extra_resources J804ExtraResources;
+    /* Unified ACPI HWID-selected profile ID (AGXW_PROFILE_*, appended at tail;
+     * 0 when non-unified or legacy J813 fallback; all earlier offsets frozen). */
+    uint32_t UnifiedProfileId;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -4877,83 +4883,86 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    (0x9006) uplift (2 * +0x80 for AGXW_ADAPTER::DxgkInterface and embedded
  *    APPLE_DISPLAY_DEVICE::DxgkInterface, 16 callbacks added in 2.2/2.3/2.4);
  * -> +0x58 after DisplayApertureRemovalEvent for 0.1.922.0/0.1.923.0 submit-wide
- *    ShadowCopyInQueue, shadow copy telemetry, and ShadowCopyWorkers pointer. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c220u,
+ *    ShadowCopyInQueue, shadow copy telemetry, and ShadowCopyWorkers pointer;
+ * -> +0x20 at TdrInPlaceRecoveryStage/Identity and +0x40 across post-Display
+ *    fields after PR #121 DCP S2R fields and ASCWrap v8 mailbox_read/write_pair
+ *    in asi_direct_session_ops. */
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c260u,
                "AGXW_ADAPTER VideoNodes append offset");
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
-                   0x5c220u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+                   0x5c260u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
                "AGXW_ADAPTER TopoBlank append offset");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc10u &&
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc50u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
                "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2a0u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2e0u,
     "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x590f8u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x59138u,
     "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57480u,
+    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x574c0u,
     "AGXW_ADAPTER CreateAllocation failure offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5190u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x51b0u,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x54f0u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x5510u,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48010u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48050u,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4854cu,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4858cu,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x497e4u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x49824u,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49828u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49868u,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b30u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b70u,
                "AGXW_ADAPTER completion offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58588u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x585c8u,
     "AGXW_ADAPTER v119 mailbox tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585a4u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585e4u,
     "AGXW_ADAPTER v119 mailbox tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585a8u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585e8u,
     "AGXW_ADAPTER v120 read-set tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f20u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f60u,
     "AGXW_ADAPTER v120 read-set tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f28u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f68u,
     "AGXW_ADAPTER v121 preempt-tail offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
-        0x58f40u,
+        0x58f80u,
     "AGXW_ADAPTER v121 preempt-tail order-failure offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f48u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f88u,
     "AGXW_ADAPTER v121 scheduler-worker offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58f64u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58fa4u,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58f68u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58fa8u,
     "AGXW_ADAPTER v122 submit phases offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59050u,
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59090u,
     "AGXW_ADAPTER v122 attribution tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59058u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59098u,
     "AGXW_ADAPTER v123 materializer offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590a8u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590e8u,
     "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
@@ -5303,33 +5312,57 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmUnifiedRender.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
  * display DDIs while using the admitted J813 G17 session for GPU operations. */
-static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+static __forceinline uint32_t AgxwUnifiedExpectedProfileId(const AGXW_ADAPTER *Adapter)
+{
+    if (Adapter == NULL)
+        return AGXW_PROFILE_G14;
+    if (Adapter->UnifiedProfileId != 0u)
+        return Adapter->UnifiedProfileId;
+    if (Adapter->IsJ804Unified)
+        return AGXW_PROFILE_J804;
+    if (Adapter->IsJ313Unified)
+        return AGXW_PROFILE_J313;
+    if (Adapter->IsJ516cUnified)
+        return AGXW_PROFILE_J516C;
+    return AGXW_PROFILE_J813;
+}
+static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
-           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
-           Adapter->HardwareProfile != NULL &&
-           (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
-            Adapter->HardwareProfile->id == AGXW_PROFILE_J514S);
+           Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
+           agxw_profile_is_unified(Adapter->HardwareProfile) &&
+           Adapter->HardwareProfile->id == AgxwUnifiedExpectedProfileId(Adapter);
+}
+static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+}
+static __forceinline BOOLEAN AgxwIsJ514sUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J514S;
 }
 static __forceinline BOOLEAN AgxwIsJ313UnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
-           Adapter->J813UnifiedResourcesReady && Adapter->IsJ313Unified &&
-           Adapter->HardwareProfile != NULL &&
+    return AgxwIsUnifiedOwner(Adapter) &&
            Adapter->HardwareProfile->id == AGXW_PROFILE_J313;
+}
+static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
 static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
-    return AgxwIsJ516cUnifiedOwner(Adapter) || AgxwIsJ313UnifiedOwner(Adapter);
+    return AgxwIsUnifiedOwner(Adapter) &&
+           agxw_profile_is_single_asc(Adapter->HardwareProfile);
 }
-/* T6031 G15C, T6030 G15S, and T8103 G13G GPU UAT table walkers do not snoop CPU data caches
+/* G13/G14/G15/G16 GPU UAT table walkers do not snoop CPU data caches
  * (Linux asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
 static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter != NULL && Adapter->HardwareProfile != NULL &&
-           (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
-            Adapter->HardwareProfile->id == AGXW_PROFILE_J514S ||
-            Adapter->HardwareProfile->id == AGXW_PROFILE_J313);
+    return Adapter != NULL && agxw_profile_needs_uat_clean(Adapter->HardwareProfile);
 }
 static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
 {
@@ -5348,18 +5381,6 @@ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
     UNREFERENCED_PARAMETER(Ptr);
     UNREFERENCED_PARAMETER(Len);
 #endif
-}
-static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
-           Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
-           ((!Adapter->IsJ516cUnified && !Adapter->IsJ313Unified &&
-             Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
-            (Adapter->IsJ516cUnified &&
-             (Adapter->HardwareProfile->id == AGXW_PROFILE_J516C ||
-              Adapter->HardwareProfile->id == AGXW_PROFILE_J514S)) ||
-            (Adapter->IsJ313Unified &&
-             Adapter->HardwareProfile->id == AGXW_PROFILE_J313));
 }
 static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {

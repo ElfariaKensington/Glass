@@ -74,7 +74,10 @@ int ntasi_dart_t8110_handoff_attach(
     if ((snapshot->ttbr & NTASI_DART_T8110_HANDOFF_TTBR_VALID) == 0) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TTBR;
     }
-    if ((snapshot->tlb_command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) != 0) {
+    /* Gen3 DART (PARAMS3 version >= 0x0300) repurposes +0x80 for translation
+     * queries and invalidates via the 128-bit TLBI broadcast aperture instead. */
+    if ((snapshot->params3 & 0xffffu) < 0x0300u &&
+        (snapshot->tlb_command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) != 0) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_BUSY;
     }
     root_page =

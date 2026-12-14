@@ -73,9 +73,10 @@ typedef int (*agxw_g14v27_grow_fn)(void *ctx, uint32_t vm_slot, uint32_t buffer_
 #define G14V27_ARENA_GPU 3u
 #define G14V27_ARENA_TIMESTAMP 4u
 
-/* Per-boot T8103 G13G 27.2 runtime state stored in boot->g14. */
+/* Per-boot G13/G14 27.2 runtime state stored in boot->g14. */
 struct agxw_g14v27_boot_state {
     struct agxw_g17_buffer self_buf;
+    const struct agxw_g14v27_chip_spec *chip;
     struct agxw_kernel_uat_page shadow_upper;
 
     /* Bump VA allocators per kernel half arena. */
@@ -101,6 +102,7 @@ struct agxw_g14v27_boot_state {
     struct agxw_g14v27_fw_obj flush_ring;
     struct agxw_g14v27_fw_obj log_payloads;
     struct agxw_g14v27_fw_obj bufmgr_ctl;
+    struct agxw_g14v27_fw_obj pb_desc; /* G14X GPU-accessible PB descriptor page (dir+0x2d0/+0x2d8) */
     struct agxw_g14v27_fw_obj gpu_anchor;
 
     /* 5 directory engine records: 0x10, 0x254(TA), 0x25c(FS), 0x264(CP), 0x26c(recov). */
@@ -125,13 +127,18 @@ struct agxw_g14v27_boot_state {
     struct agxw_g14v27_fw_obj boot_cursor;
     struct agxw_g14v27_fw_obj boot_ts;
 
-    /* Cached hardware identity (read dynamically from T8103 SGX ID regs). */
+    /* Cached hardware identity (read dynamically from SGX ID regs). */
     uint32_t gpu_rev_id;
+    uint32_t num_dies;
     uint32_t num_clusters;
     uint32_t num_cores;
     uint32_t total_active_cores;
     uint32_t core_mask_0;
     uint32_t core_mask_1;
+    uint32_t core_mask_2;
+    uint32_t id_unk18;
+    uint32_t id_clusters;
+    uint64_t sram_va;
 
     /* Runtime tracking & telemetry. */
     uint32_t pstate_ceiling; /* current Globals ceiling (100..600) */
@@ -257,6 +264,8 @@ struct agxw_g14v27_compute_desc {
     uint32_t helper_config;
     uint64_t sampler_heap;
     uint32_t sampler_count;
+    uint32_t preempt1_size; /* 0 -> G14V27_COMPUTE_PREEMPT1_SIZE */
+    uint32_t is_g14x;       /* 0 = COMPUTE_G14G, 1 = COMPUTE_G14X */
 };
 
 int agxw_g14_v27_2_encode_compute(uint8_t *cmd, size_t cmd_len, uint8_t *stream, size_t stream_len,

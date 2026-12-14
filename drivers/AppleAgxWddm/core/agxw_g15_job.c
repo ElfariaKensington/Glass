@@ -199,13 +199,17 @@ _Static_assert(G15_PB_HEAP_CHUNKS + 1u + G15_CP_UMA_POOL_CHUNKS + 2u + G15_CP_UN
 #define TA_FINALIZE_OFF 0x268u
 
 #define FS_WORK_SIZE 0xca0u
-#define FS_SEQ_SIZE 0x370u
+#define FS_SEQ_SIZE 0x380u
+#define FS_SEQ_SIZE_T6031 0x370u
+#define FS_SEQ_SIZE_G15S 0x340u
+#define FS_SEQ_SIZE_G16G 0x380u
 #define FS_REGS_OFF 0x80u
 #define FS_GENERATION_OFF 0xc5fu
 #define FS_COMPLETION_OFF 0xc67u
 #define FS_AUXILIARY_OFF 0xc77u
 #define FS_FLAG_OFF 0xc8bu
 #define FS_FINALIZE_OFF 0x280u
+#define FS_FINALIZE_OFF_G16G 0x288u
 
 #define CP_WORK_SIZE 0x2000u
 #define CP_WORK_COPY_BYTES 0xc00u /* Active work header + embedded microsequence (0..0xc00) */
@@ -277,6 +281,65 @@ static const uint32_t g15_cp_sel[25] = {
     0x1a089u, 0x1a091u, 0x1a059u, 0x1a061u, 0x1a0b9u, 0x1a0c1u,
     0x101d1u, 0xd479u,  0x1a0e9u, 0x107a1u,
     0xa599u,  0xd411u,  0x1a540u, 0x14a9u,  0xa351u,
+};
+
+/* T8122 (G15G) / T6030 (G15S) 26B123 TA/FS selector tables (g16/fw/work.rs SEL_G15S). */
+static const uint32_t g15s_ta_sel[74] = {
+    0x10141u, 0x1c039u, 0x1c9c8u, 0x1c041u, 0x1c9d0u, 0x1c0a1u, 0x1c031u, 0x1c9c0u, 0x1c051u,
+    0x1c061u, 0x10149u, 0x10139u, 0x10111u, 0x1c9b0u, 0x10119u, 0x1c9b8u, 0x1c958u, 0x1c950u,
+    0x1c930u, 0x1c880u, 0x1c898u, 0x1c948u, 0x1c888u, 0x1c890u, 0x1c918u, 0x1c079u, 0x1c9d8u,
+    0x1c089u, 0x1c9e0u, 0x16c41u, 0x1ca40u, 0x1c9a8u, 0x1c920u, 0x10151u, 0x1c199u, 0x1c1a1u,
+    0x1c1a9u, 0x1c1b1u, 0x1c1b9u, 0x1c8f8u, 0x1c0b1u, 0x1c850u, 0x10131u, 0x10121u, 0x10129u,
+    0x101b9u, 0x1c069u, 0x1c071u, 0x1c081u, 0x1c0a9u, 0x10171u, 0x10169u, 0x12099u, 0x101e1u,
+    0x1c9e8u, 0x1a099u, 0x1a0a1u, 0x1a069u, 0x1a071u, 0x1a0c9u, 0x1a0d1u, 0x101c9u, 0xd471u,
+    0x1a0f1u, 0x10799u, 0xa5a1u,  0xd419u,  0x1ca10u, 0x14a1u,  0xa349u,  0x1c830u, 0x1ca30u,
+    0x16c39u, 0x1c910u,
+};
+
+static const uint32_t g15s_fs_sel[82] = {
+    0x1739u,  0x10009u, 0x15379u, 0x15381u, 0x15369u, 0x15371u, 0x15131u, 0x15139u, 0x100a1u,
+    0x15069u, 0x15071u, 0x16058u, 0x10019u, 0x100b1u, 0x16030u, 0x100d9u, 0x10791u, 0x16098u,
+    0x15109u, 0x15101u, 0x15021u, 0x15211u, 0x15049u, 0x10051u, 0x15321u, 0x15301u, 0x15309u,
+    0x15311u, 0x15319u, 0x15349u, 0x15351u, 0x15329u, 0x15331u, 0x15339u, 0x15341u, 0x15231u,
+    0x15221u, 0x15239u, 0x15229u, 0x15401u, 0x15421u, 0x15409u, 0x15429u, 0x153c1u, 0x15411u,
+    0x153c9u, 0x15431u, 0x153d1u, 0x15419u, 0x153d9u, 0x15439u, 0x16429u, 0x16060u, 0x16431u,
+    0x10039u, 0x16020u, 0x16451u, 0x15359u, 0x100b8u, 0x16461u, 0x16090u, 0x120a1u, 0x101e9u,
+    0x160a8u, 0x16068u, 0x160b8u, 0x1a0a9u, 0x1a0b1u, 0x1a079u, 0x1a081u, 0x1a0d9u, 0x1a0e1u,
+    0x101c1u, 0xd469u,  0x1a0f9u, 0x1c838u, 0x1ca28u, 0xa5a9u,  0xd429u,  0x160e0u, 0x1499u,
+    0xa341u,
+};
+
+/* T8132 (G16G, M4 HAL200) 26B123 TA/FS/Compute selector tables (g16/fw/work.rs SEL). */
+static const uint32_t g16g_ta_sel[66] = {
+    0x1748u,  0x10141u, 0x1c039u, 0x1c9c8u, 0x1c0a1u, 0x1c031u, 0x1c9c0u, 0x1c051u, 0x1c061u,
+    0x10149u, 0x10139u, 0x10111u, 0x1c9b0u, 0x10119u, 0x1c9b8u, 0x1c958u, 0x1c950u, 0x1c930u,
+    0x1c880u, 0x1c079u, 0x1c9d8u, 0x10151u, 0x1c199u, 0x1c1a1u, 0x1c1a9u, 0x1c1b1u, 0x1c1b9u,
+    0x1c8f8u, 0x1c0b1u, 0x1c850u, 0x10131u, 0x10121u, 0x10129u, 0x101b9u, 0x1c069u, 0x1c071u,
+    0x1c081u, 0x1c0a9u, 0x10171u, 0x10169u, 0xa309u,  0x1c8e0u, 0x1c8e8u, 0x1c898u, 0x101e1u,
+    0x1c9e8u, 0x1a099u, 0x1a0a1u, 0x1a069u, 0x1a071u, 0x1a0c9u, 0x1a0d1u, 0x101c9u, 0xd471u,
+    0x1a0f1u, 0x10799u, 0x1c830u, 0x1ca30u, 0x16c39u, 0x1c910u, 0xa5a1u,  0xd419u,  0x1ca10u,
+    0x14a1u,  0xa349u,  0x10061u,
+};
+
+static const uint32_t g16g_fs_sel[82] = {
+    0x1739u,  0x10009u, 0x15379u, 0x15381u, 0x15369u, 0x15371u, 0x15131u, 0x15139u, 0x100a1u,
+    0x15069u, 0x15071u, 0x16058u, 0x10019u, 0x100b1u, 0x16030u, 0x100d9u, 0xa301u,  0x10791u,
+    0x16098u, 0x15109u, 0x15101u, 0x15021u, 0x15211u, 0x15049u, 0x10051u, 0x15321u, 0x15301u,
+    0x15309u, 0x15311u, 0x15319u, 0x15349u, 0x15351u, 0x15329u, 0x15331u, 0x15339u, 0x15341u,
+    0x15231u, 0x15221u, 0x15239u, 0x15229u, 0x15401u, 0x15421u, 0x15409u, 0x15429u, 0x153c1u,
+    0x15411u, 0x153c9u, 0x15431u, 0x153d1u, 0x15419u, 0x153d9u, 0x15439u, 0x16429u, 0x16060u,
+    0x16431u, 0x10039u, 0x16020u, 0x16451u, 0x15359u, 0x100b8u, 0x16461u, 0x16090u, 0x101e9u,
+    0x160a8u, 0x16068u, 0x1a0a9u, 0x1a0b1u, 0x1a079u, 0x1a081u, 0x1a0d9u, 0x1a0e1u, 0x101c1u,
+    0xd469u,  0x1a0f9u, 0xa5a9u,  0xd429u,  0x160e0u, 0x1499u,  0xa341u,  0x1c838u, 0x1ca28u,
+    0x10069u,
+};
+
+static const uint32_t g16g_cp_sel[25] = {
+    0x1a510u, 0x1a420u, 0x1a4d0u, 0x1a4d8u, 0x1a4e0u, 0x1a4e8u, 0x1a440u, 0x1a458u,
+    0x101d9u,
+    0x1a089u, 0x1a091u, 0x1a059u, 0x1a061u, 0x1a0b9u, 0x1a0c1u,
+    0x101d1u, 0xd479u,  0x1a0e9u, 0x107a1u,
+    0xa599u,  0xd411u,  0x1a540u, 0x14a9u,  0xa351u,  0x10071u,
 };
 
 /* ---- State structures -------------------------------------------------------------- */
@@ -1073,38 +1136,86 @@ static int check_range(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *ma
     return mapper_covers(mapper, va, size, write);
 }
 
+static const struct agxw_g15_chip_spec *g15_boot_chip(const struct agxw_g17_boot *boot)
+{
+    const struct agxw_g15_boot_state *bs =
+        (boot != NULL) ? (const struct agxw_g15_boot_state *)boot->g15 : NULL;
+    if (bs != NULL && bs->chip != NULL)
+        return bs->chip;
+    if (boot != NULL)
+    {
+        uint32_t cid = boot->config.chip_id;
+        if (cid == 0u && boot->config.is_g15c == 2u)
+            cid = 0x6030u;
+        const struct agxw_g15_chip_spec *spec = agxw_g15_chip_lookup(cid);
+        if (spec != NULL)
+            return spec;
+    }
+    return agxw_g15_chip_lookup(0x6031u);
+}
+
+static const struct agxw_g15_chip_spec *g15_job_chip(const struct agxw_g17_job *j)
+{
+    return g15_boot_chip(j != NULL ? j->boot : NULL);
+}
+
+static enum agxw_g15_work_abi g15_bs_work_abi(const struct agxw_g15_boot_state *bs)
+{
+    if (bs != NULL && bs->chip != NULL)
+        return bs->chip->work_abi;
+    return AGXW_G15_WORK_ABI_T6031;
+}
+
+static uint32_t g15_fs_seq_size(enum agxw_g15_work_abi abi)
+{
+    if (abi == AGXW_G15_WORK_ABI_G15S)
+        return FS_SEQ_SIZE_G15S;
+    if (abi == AGXW_G15_WORK_ABI_G16G)
+        return FS_SEQ_SIZE_G16G;
+    return FS_SEQ_SIZE_T6031;
+}
+
 /* ---- Geometry, PB/UMA initialization, and work encoders ---------------------------- */
 
 static uint32_t g15_r_uma_pool_chunks(const struct agxw_g17_boot *boot)
 {
-    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_R_UMA_POOL_CHUNKS
-                                                        : G15_R_UMA_POOL_CHUNKS;
+    const struct agxw_g15_chip_spec *chip = g15_boot_chip(boot);
+    return (chip != NULL && chip->num_clusters <= 2u) ? G15S_R_UMA_POOL_CHUNKS
+                                                      : G15_R_UMA_POOL_CHUNKS;
 }
 
 static uint32_t g15_cp_uma_pool_chunks(const struct agxw_g17_boot *boot)
 {
-    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_CP_UMA_POOL_CHUNKS
-                                                        : G15_CP_UMA_POOL_CHUNKS;
+    const struct agxw_g15_chip_spec *chip = g15_boot_chip(boot);
+    return (chip != NULL && chip->num_clusters <= 2u) ? G15S_CP_UMA_POOL_CHUNKS
+                                                      : G15_CP_UMA_POOL_CHUNKS;
 }
 
 static uint32_t g15_tpc_chunks(const struct agxw_g17_boot *boot)
 {
-    return (boot != NULL && boot->config.is_g15c == 2u) ? G15S_TPC_CHUNKS : G15_TPC_CHUNKS;
+    const struct agxw_g15_chip_spec *chip = g15_boot_chip(boot);
+    return (chip != NULL && chip->num_clusters <= 2u) ? G15S_TPC_CHUNKS : G15_TPC_CHUNKS;
 }
 
 static uint32_t g15_has_ct(const struct agxw_g17_boot *boot)
 {
-    return (boot != NULL && boot->config.is_g15c == 2u) ? 0u : 1u;
+    const struct agxw_g15_chip_spec *chip = g15_boot_chip(boot);
+    return (chip != NULL && chip->num_clusters == 4u) ? 1u : 0u;
 }
 
-static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t heap_gva,
-                             uint32_t clusters, struct g15_geometry *g)
+static void compute_geometry(const struct agxw_g15_chip_spec *chip,
+                             const struct agxw_g17_render_command *u, uint64_t heap_gva,
+                             struct g15_geometry *g)
 {
     uint32_t w = u->width;
     uint32_t h = u->height;
     uint32_t l = u->layers;
     uint32_t empty = (u->flags & AGXW_G17_RENDER_PROCESS_EMPTY_TILES) != 0u ? 1u : 0u;
     uint32_t log2s = u32_log2(u->samples > 0u ? u->samples : 1u);
+    uint64_t clusters = (chip != NULL && chip->num_clusters != 0u) ? (uint64_t)chip->num_clusters
+                                                                   : UINT64_C(4);
+    uint64_t tile_base =
+        (chip != NULL && chip->gpu_generation >= 16u) ? UINT64_C(0x3717f) : UINT64_C(0x36011);
 
     memset(g, 0, sizeof(*g));
     g->tx = (uint32_t)div_round_up64(w, 32u);
@@ -1127,8 +1238,8 @@ static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t h
         (u->utile_width == 32u ? 0x2000u : 0x1000u) | (u->utile_height == 32u ? 0x8000u : 0x4000u) |
         log2s;
     g->tilemap_bytes = align64(5u * g->e * (uint64_t)l, 0x1000u);
-    /* T6031 G15C has 4 clusters; T6030 G15S has 2 clusters. */
-    g->tpc_bytes = (uint64_t)clusters * g->e * 8u * (uint64_t)l;
+    /* T6031 G15C has 4 clusters; T6030 G15S has 2 clusters; T8122/T8132 have 1 cluster. */
+    g->tpc_bytes = clusters * g->e * 8u * (uint64_t)l;
     g->layer_metadata = heap_gva + (l > 1u ? 0x200u : 0u);
     g->layer_mode = (l == 1u) ? 0x8000u : (0xc000u | (empty ? 0x2000u : 0x1000u) | (l - 1u));
     g->tilebuffer_control =
@@ -1139,10 +1250,8 @@ static void compute_geometry(const struct agxw_g17_render_command *u, uint64_t h
     g->tile_mode = 0x280u | (l > 1u ? 1u : 0u) | (empty ? (1u << 16) : 0u);
     g->isp_control = 0xc000u | (u->flags & (1u << 18)) |
                      ((u->flags & G15_RENDER_FEW_PRIMITIVES) != 0u ? 1u : 0u);
-    /* G15C multi-cluster tile-state base 0x36011 (221201, matching Linux g15/encode.rs
-     * and g17/fw/render.rs TILE_STATE_BASE_25G83). Single-cluster 0x3717f stalls FS on
-     * large passes (>80 tiles wide and >4096 tiles, e.g. 3456x2048 and 3456x2234). */
-    g->native_tiles = UINT64_C(0x36011) | ((uint64_t)(l > 1u ? 1u : 0u) << 32) |
+    /* G15 (T8122/T6030/T6031) uses 0x36011; G16G (T8132 HAL200) uses 0x3717f. */
+    g->native_tiles = tile_base | ((uint64_t)(l > 1u ? 1u : 0u) << 32) |
                       ((uint64_t)(g->tx - 1u) << 44) | ((uint64_t)(g->ty - 1u) << 53) |
                       UINT64_C(137438953472) | ((uint64_t)(g->utile_config & 0xf000u) << 28);
 }
@@ -1197,13 +1306,16 @@ static void encode_uma_manager(uint8_t *out, uint64_t self_va, uint32_t slot, ui
     put32(out, 0x94u, 2u);
 }
 
-static void init_pb_shared(struct agxw_g15_job_state *gs, uint64_t heap_gva)
+static void init_pb_shared(struct agxw_g15_job_state *gs, uint64_t heap_gva,
+                           enum agxw_g15_work_abi work_abi)
 {
     uint8_t *pages_cpu = gs->pb_pages.memory.cpu;
     uint8_t *blocks_cpu = gs->pb_blocks.mem.cpu;
     uint8_t *rec = gs->pb_records.mem.cpu;
     uint64_t rec_va = gs->pb_records.va;
     uint32_t num_pages = G15_PB_BLOCKS * G15_PB_PAGES_PER_BLOCK;
+    /* G16G (T8132) pb_manager is shifted +4 bytes from ID_A onward (g16/fw/buffer.rs). */
+    size_t sh = (work_abi == AGXW_G15_WORK_ABI_G16G) ? 4u : 0u;
 
     memset(pages_cpu, 0, G15_PB_PAGE_LIST_SIZE);
     for (uint32_t i = 0; i < num_pages; i++)
@@ -1227,26 +1339,26 @@ static void init_pb_shared(struct agxw_g15_job_state *gs, uint64_t heap_gva)
     /* counter at +0x200: 1 */
     put64(rec, 0x200u, 1u);
 
-    /* J516c 26B123 pb_manager layout. */
+    /* 26B123 pb_manager layout (G15/G15S/G15C sh=0; G16G sh=4). */
     put32(rec, 0x00u, 0u);
-    put32(rec, 0x08u, 0u); /* slot = 0 (single shared PB manager) */
-    put32(rec, 0x0cu, 0u); /* parameter_id = 0 */
-    put32(rec, 0x10u, 0u);
-    put32(rec, 0x14u, 0u);
-    put64(rec, 0x1cu, gs->pb_pages_fw);
-    put64(rec, 0x24u, gs->pb_pages.va);
-    put32(rec, 0x2cu, G15_PB_PAGE_LIST_SIZE);
-    put32(rec, 0x30u, num_pages);
-    put32(rec, 0x34u, G15_PB_K);
-    put32(rec, 0x38u, 0u);
-    put32(rec, 0x3cu, 0u);
-    put64(rec, 0x40u, gs->pb_blocks.va);
-    put64(rec, 0x48u, rec_va + 0x100u);
-    put32(rec, 0x50u, G15_PB_MAX_PAGES - 1u);
-    put32(rec, 0x54u, (uint32_t)G15_PB_BLOCK_BYTES);
-    put64(rec, 0x60u, rec_va + 0x200u);
-    put32(rec, 0x78u, G15_PB_MAX_PAGES);
-    put32(rec, 0x7cu, G15_PB_MAX_PAGES);
+    put32(rec, 0x08u + sh, 0u); /* slot = 0 (single shared PB manager) */
+    put32(rec, 0x0cu + sh, 0u); /* parameter_id = 0 */
+    put32(rec, 0x10u + sh, 0u);
+    put32(rec, 0x14u + sh, 0u);
+    put64(rec, 0x1cu + sh, gs->pb_pages_fw);
+    put64(rec, 0x24u + sh, gs->pb_pages.va);
+    put32(rec, 0x2cu + sh, G15_PB_PAGE_LIST_SIZE);
+    put32(rec, 0x30u + sh, num_pages);
+    put32(rec, 0x34u + sh, G15_PB_K);
+    put32(rec, 0x38u + sh, 0u);
+    put32(rec, 0x3cu + sh, 0u);
+    put64(rec, 0x40u + sh, gs->pb_blocks.va);
+    put64(rec, 0x48u + sh, rec_va + 0x100u);
+    put32(rec, 0x50u + sh, G15_PB_MAX_PAGES - 1u);
+    put32(rec, 0x54u + sh, (uint32_t)G15_PB_BLOCK_BYTES);
+    put64(rec, 0x60u + sh, rec_va + 0x200u);
+    put32(rec, 0x78u + sh, G15_PB_MAX_PAGES);
+    put32(rec, 0x7cu + sh, G15_PB_MAX_PAGES);
 }
 
 static void encode_initbm(uint8_t *out, uint32_t ctx, uint32_t param_id, uint64_t pb_mgr_va,
@@ -1277,22 +1389,22 @@ static void encode_barrier(uint8_t *out, uint64_t stamp_va, uint32_t wait, uint3
     put32(out, 0x3cu, type);
 }
 
-static void init_queue_26b123(struct g15_queue *q, uint64_t sched_ctx_va, uint32_t uuid)
+static void init_queue_26b123(struct g15_queue *q, uint64_t sched_ctx_va, uint32_t uuid,
+                              enum agxw_g15_work_abi work_abi)
 {
     uint8_t *qi = q->qinfo.mem.cpu;
     uint8_t *qs = q->qstate.mem.cpu;
     uint8_t *jl = q->job_list.mem.cpu;
+    int is_g16g = (work_abi == AGXW_G15_WORK_ABI_G16G);
 
     memset(qi, 0, QINFO_SIZE);
-    /* J516c 26B123 QueueInfo header layout (0x88 bytes invalidated at 0x222cc/0x2302c/0x3971c,
-     * matching Linux g16/fw/graph.rs qinfo::V26B123_G15S):
-     * +0x00 state, +0x08 ring, +0x10 job_list, +0x18 qinfo+0x88,
-     * +0x2c 0xffffffff, +0x30 2, +0x34 2, +0x38 0xffff000000000000,
-     * +0x44 2, +0x48 0xffffffff, +0x4c uuid, +0x78 sched_ctx, +0x80 4. */
+    /* 26B123 QueueInfo header layout (g16/fw/graph.rs):
+     *   - G16G (T8132): +0x18 = qinfo+0x80 (0x80-byte header, no +0x80 word)
+     *   - G15/G15S/G15C (T8122/T6030/T6031): +0x18 = qinfo+0x88 and +0x80 = 4. */
     put64(qi, 0x00u, q->qstate.va);
     put64(qi, 0x08u, q->ring.va);
     put64(qi, 0x10u, q->job_list.va);
-    put64(qi, 0x18u, q->qinfo.va + 0x88u);
+    put64(qi, 0x18u, q->qinfo.va + (is_g16g ? 0x80u : 0x88u));
     put32(qi, 0x2cu, 0xffffffffu);
     put32(qi, 0x30u, 2u);
     put32(qi, 0x34u, 2u);
@@ -1301,7 +1413,8 @@ static void init_queue_26b123(struct g15_queue *q, uint64_t sched_ctx_va, uint32
     put32(qi, 0x48u, 0xffffffffu);
     put32(qi, 0x4cu, uuid);
     put64(qi, 0x78u, sched_ctx_va);
-    put64(qi, 0x80u, 4u);
+    if (!is_g16g)
+        put64(qi, 0x80u, 4u);
 
     memset(qs, 0, 0x60u);
     put32(qs, QSTATE_CAP, G15_QUEUE_CAP);
@@ -1348,9 +1461,10 @@ static uint64_t g15_scs_extra_pages(uint16_t scs_pages, uint32_t active_cores)
 {
     if (scs_pages == 0u)
         return 0u;
+    uint64_t cores = (active_cores != 0u) ? (uint64_t)active_cores : (uint64_t)G15_ACTIVE_CORES;
     uint64_t small = (uint64_t)scs_pages;
     uint64_t per_core = small + ((small + 255u) / 256u) + 8u;
-    return per_core * (uint64_t)active_cores;
+    return per_core * cores;
 }
 
 static int g15_parse_scratch(uint64_t layout, struct g15_scratch_req *out)
@@ -1659,13 +1773,14 @@ static void encode_render_metadata(uint8_t *w, size_t off, uint64_t user_stamp, 
 }
 
 static void encode_inline_uma(uint8_t *q, size_t off, uint64_t uma_mgr, uint64_t uma_gpu,
-                              uint64_t counter, uint32_t engine)
+                              uint64_t counter, uint32_t engine, int write_engine_byte)
 {
     put64(q, off + 0x00u, uma_mgr);
     put64(q, off + 0x18u, uma_gpu + (engine == 0u ? 0x100u : 0x200u));
     put64(q, off + 0x28u, counter);
     put32(q, off + 0x30u, 0x70u + engine);
-    put8(q, off + 0x34u, (uint8_t)engine);
+    if (write_engine_byte)
+        put8(q, off + 0x34u, (uint8_t)engine);
 }
 
 static void encode_render_timestamps(uint8_t *q, size_t off, uint64_t work, uint64_t queue,
@@ -1742,6 +1857,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
 {
     uint8_t *w = gs->scratch_ta_work;
     uint8_t *q = gs->scratch_ta_seq;
+    enum agxw_g15_work_abi work_abi = g15_bs_work_abi(bs);
     uint64_t ift_w[6];
     g15_ift_words(&rt->ift, ift_w);
     uint64_t scratch = ru->scene_user.va;
@@ -1749,112 +1865,269 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         1u | ((scratch + (((scratch & (UINT64_C(1) << 42)) != 0u) ? 0u : UINT64_C(0x7000000000))) &
               UINT64_C(0x7ffffffffe)) |
         ((scratch & (UINT64_C(1) << 42)) >> 3);
-    uint64_t val[79] = {
-        1u,
-        0x200u,
-        compact_va(ru->tilemap[0].va),
-        compact_va(ru->tilemap[0].va),
-        0u, /* 0x1c041 (G15C multi-cluster) */
-        0u, /* 0x1c9d0 */
-        compact_va(ru->tpc[0].va),
-        compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63),
-        compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63),
-        UINT64_C(0x003a0012006b0003),
-        1u,
-        (uint64_t)geo->utile_config,
-        u->multisample_control,
-        compact_va(ru->pre[0].va),
-        compact_va(ru->pre[0].va),
-        compact_va(ru->pre[1].va),
-        compact_va(ru->pre[1].va),
-        1u,
-        compact_va(ru->pre[2].va) | (UINT64_C(1) << 50),
-        0u,
-        compact_va(u->vdm_base) & ~UINT64_C(3),
-        0u, /* 0x1c948 */
-        0u, /* 0x1c888 */
-        1u, /* 0x1c890: G15C non-clustered mode */
-        0u, /* 0x1c918 */
-        compact_va(geo->layer_metadata),
-        compact_va(geo->layer_metadata),
-        0u, /* 0x1c089 */
-        0u, /* 0x1c9e0 */
-        0u, /* 0x16c41 */
-        0u, /* 0x1ca40 */
-        (uint64_t)(G15_PB_BLOCKS * G15_PB_PAGES_PER_BLOCK), /* 0x1c9a8: PBREQ initial PB pages */
-        0u, /* 0x1c920 */
-        0u,
-        0u,
-        0u,
-        0u,
-        0u,
-        0u,
-        0x8860u,
-        (uint64_t)geo->region_stride,
-        (uint64_t)geo->region_stride,
-        0x88u,
-        (uint64_t)(2u | (u->ppp_control & 0x201u)),
-        (uint64_t)geo->pixels,
-        (uint64_t)geo->screen,
-        geo->x_blocks,
-        geo->y_blocks,
-        (uint64_t)geo->blocks,
-        (uint64_t)geo->tpc_stride,
-        0x100u,
-        (uint64_t)geo->layer_mode,
-        0u,
-        UINT64_MAX,
-        UINT64_MAX,
-        0u,
-        0x1cu,
-        (uint64_t)(geo->layer_mode & 0x47ffu),
-        ift_w[0],
-        ift_w[1],
-        ift_w[2],
-        ift_w[3],
-        ift_w[4],
-        ift_w[5],
-        rt->scs.size_word,
-        rt->scs.tail,
-        rt->scs.stack,
-        rt->scs.window,
-        0u, /* shared PB manager parameter_id = 0 */
-        compact_va(ru->scene_list.va),
-        compact_va(ru->scene_list.va),
-        scratch_word,
-        UINT64_C(0x6000400020),
-        UINT64_C(0x200000001),
-        (uint64_t)uuid,
-        (uint64_t)uuid,
-        (uint64_t)uuid,
-        G15_USC_BASE,
-        33u, /* 0x14308: 26B123 shared render UMA free-list slot */
-    };
+    /* Single shared value table keeps ARM64 kernel stack frame <= 1 KiB. */
+    uint64_t val[79];
+    uint16_t reg_count;
     uint64_t act_ta = bs->init[AGXW_G15_ID_ACTIVITY_TILER].va + 4u;
     uint64_t work = ru->ta_work.va;
-
-    if (cl != NULL && cl->enabled)
-    {
-        /* 4-cluster T6031 G15C vertex tiling (g15/encode.rs:648-660 + g17/fw/render.rs:764-778). */
-        val[4] = compact_va(cl->ct);
-        val[5] = compact_va(cl->ct);
-        val[21] = compact_va(cl->m2);
-        val[22] = compact_va(cl->m3);
-        val[23] = cl->control;
-        val[24] = G15_CLUSTER_INDEX;
-        val[27] = (cl->layermeta != 0u) ? compact_va(cl->layermeta) : 0u;
-        val[28] = (cl->layermeta != 0u) ? compact_va(cl->layermeta) : 0u;
-        val[29] = compact_va(cl->m4) & ~UINT64_C(127);
-        val[30] = compact_va(cl->m4) & ~UINT64_C(127);
-        val[31] = (uint64_t)G15_CLUSTER_PB_PAGES;
-        val[32] = compact_va(cl->m1);
-    }
 
     memset(w, 0, TA_WORK_SIZE);
     memset(q, 0, TA_SEQ_SIZE);
 
-    uint16_t reg_count = encode_regs_bracketed(w + TA_REGS_OFF, g15_ta_sel, val, 79u,
-                                               rt->scs.enabled != 0u, 0u);
+    if (work_abi == AGXW_G15_WORK_ABI_G16G)
+    {
+        uint32_t i = 0u;
+        val[i++] = 1u;
+        val[i++] = 0x200u;
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = compact_va(ru->tpc[0].va);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = UINT64_C(0x003a0012006b0003);
+        val[i++] = 1u;
+        val[i++] = (uint64_t)geo->utile_config;
+        val[i++] = u->multisample_control;
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = 1u;
+        val[i++] = compact_va(ru->pre[2].va) | (UINT64_C(1) << 50);
+        val[i++] = 0u;
+        val[i++] = compact_va(u->vdm_base) & ~UINT64_C(3);
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x8860u;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = 0x88u;
+        val[i++] = (uint64_t)(2u | (u->ppp_control & 0x201u));
+        val[i++] = (uint64_t)geo->pixels;
+        val[i++] = (uint64_t)geo->screen;
+        val[i++] = geo->x_blocks;
+        val[i++] = geo->y_blocks;
+        val[i++] = (uint64_t)geo->blocks;
+        val[i++] = (uint64_t)geo->tpc_stride;
+        val[i++] = 0x100u;
+        val[i++] = (uint64_t)geo->layer_mode;
+        val[i++] = 0u;
+        val[i++] = UINT64_MAX;
+        val[i++] = UINT64_MAX;
+        val[i++] = 0u;
+        val[i++] = 0x1cu;
+        val[i++] = 0u;
+        val[i++] = ift_w[0];
+        val[i++] = ift_w[1];
+        val[i++] = ift_w[2];
+        val[i++] = ift_w[3];
+        val[i++] = ift_w[4];
+        val[i++] = ift_w[5];
+        val[i++] = rt->scs.size_word;
+        val[i++] = rt->scs.tail;
+        val[i++] = rt->scs.stack;
+        val[i++] = rt->scs.window;
+        val[i++] = 0u;
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = scratch_word;
+        val[i++] = UINT64_C(0x6000400020);
+        val[i++] = UINT64_C(0x200000001);
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = G15_USC_BASE;
+        reg_count = encode_regs_bracketed(w + TA_REGS_OFF, g16g_ta_sel, val, i,
+                                          rt->scs.enabled != 0u, 0u);
+    }
+    else if (work_abi == AGXW_G15_WORK_ABI_G15S)
+    {
+        uint32_t i = 0u;
+        val[i++] = 0x200u;
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = compact_va(ru->tpc[0].va);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = UINT64_C(0x003a0012006b0003);
+        val[i++] = 1u;
+        val[i++] = (uint64_t)geo->utile_config;
+        val[i++] = u->multisample_control;
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = 1u;
+        val[i++] = compact_va(ru->pre[2].va) | (UINT64_C(1) << 50);
+        val[i++] = 0u;
+        val[i++] = compact_va(u->vdm_base) & ~UINT64_C(3);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 1u;
+        val[i++] = 0u;
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)(G15_PB_BLOCKS * G15_PB_PAGES_PER_BLOCK);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x8860u;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = 0x88u;
+        val[i++] = (uint64_t)(2u | (u->ppp_control & 0x201u));
+        val[i++] = (uint64_t)geo->pixels;
+        val[i++] = (uint64_t)geo->screen;
+        val[i++] = geo->x_blocks;
+        val[i++] = geo->y_blocks;
+        val[i++] = (uint64_t)geo->blocks;
+        val[i++] = (uint64_t)geo->tpc_stride;
+        val[i++] = 0x100u;
+        val[i++] = (uint64_t)geo->layer_mode;
+        val[i++] = 0x1cu; /* 0x12099 */
+        val[i++] = 0x1cu; /* 0x101e1 */
+        val[i++] = 0u;    /* 0x1c9e8 */
+        val[i++] = ift_w[0];
+        val[i++] = ift_w[1];
+        val[i++] = ift_w[2];
+        val[i++] = ift_w[3];
+        val[i++] = ift_w[4];
+        val[i++] = ift_w[5];
+        val[i++] = rt->scs.size_word;
+        val[i++] = rt->scs.tail;
+        val[i++] = rt->scs.stack;
+        val[i++] = rt->scs.window;
+        val[i++] = UINT64_C(0x7f00400020); /* G15S_TA_UMA_PTC */
+        val[i++] = UINT64_C(0x200000001);
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = 0u;
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = scratch_word;
+        reg_count = encode_regs_bracketed(w + TA_REGS_OFF, g15s_ta_sel, val, i,
+                                          rt->scs.enabled != 0u, 0u);
+    }
+    else
+    {
+        uint32_t i = 0u;
+        val[i++] = 1u;
+        val[i++] = 0x200u;
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = compact_va(ru->tilemap[0].va);
+        val[i++] = 0u; /* 0x1c041 (G15C multi-cluster) */
+        val[i++] = 0u; /* 0x1c9d0 */
+        val[i++] = compact_va(ru->tpc[0].va);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = compact_va(ru->heap_meta.va) | (UINT64_C(1) << 63);
+        val[i++] = UINT64_C(0x003a0012006b0003);
+        val[i++] = 1u;
+        val[i++] = (uint64_t)geo->utile_config;
+        val[i++] = u->multisample_control;
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[0].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = compact_va(ru->pre[1].va);
+        val[i++] = 1u;
+        val[i++] = compact_va(ru->pre[2].va) | (UINT64_C(1) << 50);
+        val[i++] = 0u;
+        val[i++] = compact_va(u->vdm_base) & ~UINT64_C(3);
+        val[i++] = 0u; /* 0x1c948 */
+        val[i++] = 0u; /* 0x1c888 */
+        val[i++] = 1u; /* 0x1c890: G15C non-clustered mode */
+        val[i++] = 0u; /* 0x1c918 */
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = compact_va(geo->layer_metadata);
+        val[i++] = 0u; /* 0x1c089 */
+        val[i++] = 0u; /* 0x1c9e0 */
+        val[i++] = 0u; /* 0x16c41 */
+        val[i++] = 0u; /* 0x1ca40 */
+        val[i++] = (uint64_t)(G15_PB_BLOCKS * G15_PB_PAGES_PER_BLOCK);
+        val[i++] = 0u; /* 0x1c920 */
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x8860u;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = (uint64_t)geo->region_stride;
+        val[i++] = 0x88u;
+        val[i++] = (uint64_t)(2u | (u->ppp_control & 0x201u));
+        val[i++] = (uint64_t)geo->pixels;
+        val[i++] = (uint64_t)geo->screen;
+        val[i++] = geo->x_blocks;
+        val[i++] = geo->y_blocks;
+        val[i++] = (uint64_t)geo->blocks;
+        val[i++] = (uint64_t)geo->tpc_stride;
+        val[i++] = 0x100u;
+        val[i++] = (uint64_t)geo->layer_mode;
+        val[i++] = 0u;
+        val[i++] = UINT64_MAX;
+        val[i++] = UINT64_MAX;
+        val[i++] = 0u;
+        val[i++] = 0x1cu;
+        val[i++] = (uint64_t)(geo->layer_mode & 0x47ffu);
+        val[i++] = ift_w[0];
+        val[i++] = ift_w[1];
+        val[i++] = ift_w[2];
+        val[i++] = ift_w[3];
+        val[i++] = ift_w[4];
+        val[i++] = ift_w[5];
+        val[i++] = rt->scs.size_word;
+        val[i++] = rt->scs.tail;
+        val[i++] = rt->scs.stack;
+        val[i++] = rt->scs.window;
+        val[i++] = 0u; /* shared PB manager parameter_id = 0 */
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = scratch_word;
+        val[i++] = UINT64_C(0x6000400020);
+        val[i++] = UINT64_C(0x200000001);
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = G15_USC_BASE;
+        val[i++] = 33u; /* 0x14308: 26B123 shared render UMA free-list slot */
+        if (cl != NULL && cl->enabled)
+        {
+            /* 4-cluster T6031 G15C vertex tiling (g15/encode.rs:648-660). */
+            val[4] = compact_va(cl->ct);
+            val[5] = compact_va(cl->ct);
+            val[21] = compact_va(cl->m2);
+            val[22] = compact_va(cl->m3);
+            val[23] = cl->control;
+            val[24] = G15_CLUSTER_INDEX;
+            val[27] = (cl->layermeta != 0u) ? compact_va(cl->layermeta) : 0u;
+            val[28] = (cl->layermeta != 0u) ? compact_va(cl->layermeta) : 0u;
+            val[29] = compact_va(cl->m4) & ~UINT64_C(127);
+            val[30] = compact_va(cl->m4) & ~UINT64_C(127);
+            val[31] = (uint64_t)G15_CLUSTER_PB_PAGES;
+            val[32] = compact_va(cl->m1);
+        }
+        reg_count = encode_regs_bracketed(w + TA_REGS_OFF, g15_ta_sel, val, i,
+                                          rt->scs.enabled != 0u, 0u);
+    }
+
     put32(w, 0x00u, 0u); /* work_type::TA */
     put64(w, 0x04u, ta_counter);
     put32(w, 0x0cu, ctx);
@@ -1866,7 +2139,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(w, 0x740u, ru->ta_work.lower_va + TA_REGS_OFF);
     put16(w, 0x748u, reg_count);
     put16(w, 0x74au, (uint16_t)(reg_count * 12u));
-    put64(w, 0x760u, ru->tpc_fw);
+    put64(w, 0x760u, (work_abi == AGXW_G15_WORK_ABI_G15S) ? ru->tpc[0].va : ru->tpc_fw);
     put64(w, 0x768u, geo->tpc_bytes);
     put64(w, 0x770u, ru->ta_seq.va);
     put32(w, 0x778u, TA_SEQ_SIZE);
@@ -1898,7 +2171,8 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(q, 0x64u, work + 0x784u);
     put64(q, 0x6cu, work + 0x8a8u);
     put32(q, 0x7cu, uuid);
-    encode_inline_uma(q, 0x190u, gs->r_descriptor.va, ru->aux.va, ta_counter, 0u);
+    encode_inline_uma(q, 0x190u, gs->r_descriptor.va, ru->aux.va, ta_counter, 0u,
+                      work_abi != AGXW_G15_WORK_ABI_G15S);
     encode_render_timestamps(q, 0x1ccu, work, gs->q_ta.qinfo.va, uuid, 0u, TA_AUXILIARY_OFF);
     {
         size_t f = TA_FINALIZE_OFF;
@@ -1916,7 +2190,7 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         put64(q, f + 0x78u, ru->ta_seq.va + 0x190u);
         put32(q, f + 0x80u, (uint32_t)(0u - (uint32_t)f));
         put64(q, f + 0x85u, work + TA_COMPLETION_OFF);
-        put8(q, f + 0x8du, 1u);
+        put8(q, f + 0x8du, (work_abi == AGXW_G15_WORK_ABI_G15S) ? 0u : 1u);
         put32(q, f + 0x94u, 0x40000002u); /* END */
     }
 }
@@ -1929,6 +2203,8 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
 {
     uint8_t *w = gs->scratch_fs_work;
     uint8_t *q = gs->scratch_fs_seq;
+    enum agxw_g15_work_abi work_abi = g15_bs_work_abi(bs);
+    uint32_t seq_size = g15_fs_seq_size(work_abi);
     uint64_t ift_w[6];
     g15_ift_words(&rt->ift, ift_w);
     uint64_t eot_r = prog_rsrc(u, &u->end_of_tile);
@@ -1939,115 +2215,224 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     uint64_t pbg_a = prog_addr(G15_USC_BASE, &u->partial_background);
     uint64_t peot_r = prog_rsrc(u, &u->partial_end_of_tile);
     uint64_t peot_a = prog_addr(G15_USC_BASE, &u->partial_end_of_tile);
-    uint64_t val[84] = {
-        1u,
-        (uint64_t)geo->utile_config,
-        eot_r,
-        eot_a,
-        bg_r,
-        bg_a,
-        (uint64_t)u->merge_upper_x,
-        (uint64_t)u->merge_upper_y,
-        0u,
-        0u,
-        0u,
-        0u,
-        u->multisample_control,
-        (uint64_t)geo->isp_blocks,
-        (uint64_t)geo->isp_blocks,
-        (uint64_t)geo->screen,
-        0u,
-        rt->scs.window | (UINT64_C(1) << 9),
-        ru->heap_meta.va & ~UINT64_C(63),
-        u->scissor_base & ~UINT64_C(3),
-        u->depth_bias_base & ~UINT64_C(3),
-        (uint64_t)geo->isp_control,
-        ((uint64_t)u->height << 32) | (uint64_t)u->width,
-        0x100000u,
-        (uint64_t)geo->tilebuffer_control,
-        (uint64_t)u->depth_dimensions,
-        (uint64_t)u->depth_clear,
-        (uint64_t)u->stencil_clear,
-        u->occlusion_query_base & ~UINT64_C(15),
-        u->zls_control,
-        0x04040404u,
-        0u,
-        u->depth.base,
-        u->depth.base,
-        u->stencil.base,
-        u->stencil.base,
-        0u,
-        0u,
-        0u,
-        0u,
-        (uint64_t)u->depth.stride,
-        (uint64_t)u->depth.stride,
-        (uint64_t)u->stencil.stride,
-        (uint64_t)u->stencil.stride,
-        u->depth.compression_base,
-        (uint64_t)u->depth.compression_stride,
-        u->depth.compression_base,
-        (uint64_t)u->depth.compression_stride,
-        u->stencil.compression_base,
-        (uint64_t)u->stencil.compression_stride,
-        u->stencil.compression_base,
-        (uint64_t)u->stencil.compression_stride,
-        ru->tilemap[0].va,
-        geo->layer_metadata,
-        (uint64_t)geo->region_stride << 26,
-        (uint64_t)geo->tile_mode,
-        0u,
-        0u,
-        0u,
-        0x8860u,
-        ru->pass_aux.va,
-        ru->pass_aux.va,
-        0x1cu,
-        0u,
-        geo->native_tiles,
-        0u, /* 0x160b8 (G15C multi-cluster) */
-        ift_w[0],
-        ift_w[1],
-        ift_w[2],
-        ift_w[3],
-        ift_w[4],
-        ift_w[5],
-        rt->scs.size_word,
-        rt->scs.tail,
-        rt->scs.stack,
-        UINT64_C(0x6000400020),
-        UINT64_C(0x200000001),
-        (uint64_t)uuid,
-        (uint64_t)uuid,
-        (uint64_t)uuid,
-        0u, /* shared PB manager parameter_id = 0 */
-        compact_va(ru->scene_list.va),
-        G15_USC_BASE,
-        33u, /* 0x14048: 26B123 shared render UMA free-list slot */
-    };
+    /* Single shared value table keeps ARM64 kernel stack frame <= 1 KiB. */
+    uint64_t val[84];
+    uint16_t reg_count;
     uint64_t act_fs = bs->init[AGXW_G15_ID_ACTIVITY_FRAGMENT].va + 8u;
     uint64_t work = ru->fs_work.va;
 
     memset(w, 0, FS_WORK_SIZE);
     memset(q, 0, FS_SEQ_SIZE);
 
-    uint16_t reg_count = encode_regs_bracketed(w + FS_REGS_OFF, g15_fs_sel, val, 84u,
-                                               rt->scs.enabled != 0u, 1u);
+    if (work_abi == AGXW_G15_WORK_ABI_G15S)
+    {
+        uint32_t i = 0u;
+        val[i++] = 1u;
+        val[i++] = (uint64_t)geo->utile_config;
+        val[i++] = eot_r;
+        val[i++] = eot_a;
+        val[i++] = bg_r;
+        val[i++] = bg_a;
+        val[i++] = (uint64_t)u->merge_upper_x;
+        val[i++] = (uint64_t)u->merge_upper_y;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = u->multisample_control;
+        val[i++] = (uint64_t)geo->isp_blocks;
+        val[i++] = (uint64_t)geo->isp_blocks;
+        val[i++] = (uint64_t)geo->screen;
+        val[i++] = rt->scs.window | (UINT64_C(1) << 9);
+        val[i++] = ru->heap_meta.va & ~UINT64_C(63);
+        val[i++] = u->scissor_base & ~UINT64_C(3);
+        val[i++] = u->depth_bias_base & ~UINT64_C(3);
+        val[i++] = (uint64_t)geo->isp_control;
+        val[i++] = ((uint64_t)u->height << 32) | (uint64_t)u->width;
+        val[i++] = 0x100000u;
+        val[i++] = (uint64_t)geo->tilebuffer_control;
+        val[i++] = (uint64_t)u->depth_dimensions;
+        val[i++] = (uint64_t)u->depth_clear;
+        val[i++] = (uint64_t)u->stencil_clear;
+        val[i++] = u->occlusion_query_base & ~UINT64_C(15);
+        val[i++] = u->zls_control;
+        val[i++] = 0x04040404u;
+        val[i++] = 0u;
+        val[i++] = u->depth.base;
+        val[i++] = u->depth.base;
+        val[i++] = u->stencil.base;
+        val[i++] = u->stencil.base;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)u->depth.stride;
+        val[i++] = (uint64_t)u->depth.stride;
+        val[i++] = (uint64_t)u->stencil.stride;
+        val[i++] = (uint64_t)u->stencil.stride;
+        val[i++] = u->depth.compression_base;
+        val[i++] = (uint64_t)u->depth.compression_stride;
+        val[i++] = u->depth.compression_base;
+        val[i++] = (uint64_t)u->depth.compression_stride;
+        val[i++] = u->stencil.compression_base;
+        val[i++] = (uint64_t)u->stencil.compression_stride;
+        val[i++] = u->stencil.compression_base;
+        val[i++] = (uint64_t)u->stencil.compression_stride;
+        val[i++] = ru->tilemap[0].va;
+        val[i++] = geo->layer_metadata;
+        val[i++] = (uint64_t)geo->region_stride << 26;
+        val[i++] = (uint64_t)geo->tile_mode;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x8860u;
+        val[i++] = ru->pass_aux.va;
+        val[i++] = ru->pass_aux.va;
+        val[i++] = 0x1cu; /* 0x120a1 */
+        val[i++] = 0x1cu; /* 0x101e9 */
+        val[i++] = 0u;    /* 0x160a8 */
+        val[i++] = geo->native_tiles;
+        val[i++] = 0u;    /* 0x160b8 */
+        val[i++] = ift_w[0];
+        val[i++] = ift_w[1];
+        val[i++] = ift_w[2];
+        val[i++] = ift_w[3];
+        val[i++] = ift_w[4];
+        val[i++] = ift_w[5];
+        val[i++] = rt->scs.size_word;
+        val[i++] = rt->scs.tail;
+        val[i++] = rt->scs.stack;
+        val[i++] = 0u;
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = UINT64_C(0x9f00400020); /* G15S_FS_UMA_PTC */
+        val[i++] = UINT64_C(0x200000001);
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        reg_count = encode_regs_bracketed(w + FS_REGS_OFF, g15s_fs_sel, val, i,
+                                          rt->scs.enabled != 0u, 1u);
+    }
+    else
+    {
+        uint32_t i = 0u;
+        val[i++] = 1u;
+        val[i++] = (uint64_t)geo->utile_config;
+        val[i++] = eot_r;
+        val[i++] = eot_a;
+        val[i++] = bg_r;
+        val[i++] = bg_a;
+        val[i++] = (uint64_t)u->merge_upper_x;
+        val[i++] = (uint64_t)u->merge_upper_y;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = u->multisample_control;
+        val[i++] = (uint64_t)geo->isp_blocks;
+        val[i++] = (uint64_t)geo->isp_blocks;
+        val[i++] = (uint64_t)geo->screen;
+        val[i++] = 0u;
+        val[i++] = rt->scs.window | (UINT64_C(1) << 9);
+        val[i++] = ru->heap_meta.va & ~UINT64_C(63);
+        val[i++] = u->scissor_base & ~UINT64_C(3);
+        val[i++] = u->depth_bias_base & ~UINT64_C(3);
+        val[i++] = (uint64_t)geo->isp_control;
+        val[i++] = ((uint64_t)u->height << 32) | (uint64_t)u->width;
+        val[i++] = 0x100000u;
+        val[i++] = (uint64_t)geo->tilebuffer_control;
+        val[i++] = (uint64_t)u->depth_dimensions;
+        val[i++] = (uint64_t)u->depth_clear;
+        val[i++] = (uint64_t)u->stencil_clear;
+        val[i++] = u->occlusion_query_base & ~UINT64_C(15);
+        val[i++] = u->zls_control;
+        val[i++] = 0x04040404u;
+        val[i++] = 0u;
+        val[i++] = u->depth.base;
+        val[i++] = u->depth.base;
+        val[i++] = u->stencil.base;
+        val[i++] = u->stencil.base;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)u->depth.stride;
+        val[i++] = (uint64_t)u->depth.stride;
+        val[i++] = (uint64_t)u->stencil.stride;
+        val[i++] = (uint64_t)u->stencil.stride;
+        val[i++] = u->depth.compression_base;
+        val[i++] = (uint64_t)u->depth.compression_stride;
+        val[i++] = u->depth.compression_base;
+        val[i++] = (uint64_t)u->depth.compression_stride;
+        val[i++] = u->stencil.compression_base;
+        val[i++] = (uint64_t)u->stencil.compression_stride;
+        val[i++] = u->stencil.compression_base;
+        val[i++] = (uint64_t)u->stencil.compression_stride;
+        val[i++] = ru->tilemap[0].va;
+        val[i++] = geo->layer_metadata;
+        val[i++] = (uint64_t)geo->region_stride << 26;
+        val[i++] = (uint64_t)geo->tile_mode;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x8860u;
+        val[i++] = ru->pass_aux.va;
+        val[i++] = ru->pass_aux.va;
+        val[i++] = 0x1cu;
+        val[i++] = 0u;
+        val[i++] = geo->native_tiles;
+        if (work_abi == AGXW_G15_WORK_ABI_T6031)
+            val[i++] = 0u; /* 0x160b8 (G15C multi-cluster) */
+        val[i++] = ift_w[0];
+        val[i++] = ift_w[1];
+        val[i++] = ift_w[2];
+        val[i++] = ift_w[3];
+        val[i++] = ift_w[4];
+        val[i++] = ift_w[5];
+        val[i++] = rt->scs.size_word;
+        val[i++] = rt->scs.tail;
+        val[i++] = rt->scs.stack;
+        val[i++] = UINT64_C(0x6000400020);
+        val[i++] = UINT64_C(0x200000001);
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = (uint64_t)uuid;
+        val[i++] = 0u; /* shared PB manager parameter_id = 0 */
+        val[i++] = compact_va(ru->scene_list.va);
+        val[i++] = G15_USC_BASE;
+        if (work_abi == AGXW_G15_WORK_ABI_T6031)
+            val[i++] = 33u; /* 0x14048: 26B123 shared render UMA free-list slot */
+        reg_count = encode_regs_bracketed(
+            w + FS_REGS_OFF,
+            (work_abi == AGXW_G15_WORK_ABI_G16G) ? g16g_fs_sel : g15_fs_sel, val, i,
+            rt->scs.enabled != 0u, 1u);
+    }
+
     put32(w, 0x00u, 1u); /* work_type::FS */
     put64(w, 0x04u, fs_counter);
     put32(w, 0x0cu, ctx);
     put64(w, 0x14u, ru->fs_seq.va);
-    put32(w, 0x1cu, FS_SEQ_SIZE);
+    put32(w, 0x1cu, seq_size);
     put64(w, 0x20u, gs->render_notifier.va + NOTIFIER_FS_REC);
     put64(w, 0x28u, gs->pb_records.va);
     put64(w, 0x30u, ru->scene.va);
     put64(w, 0x38u, ru->scene.va + 0x100u);
     put64(w, 0x40u, ru->tilemap[0].va);
-    put32(w, 0x50u, 1u);
-    put32(w, 0x54u, geo->isp_blocks);
-    put32(w, 0x60u, (uint32_t)geo->x_blocks);
-    put32(w, 0x64u, (uint32_t)geo->y_blocks);
-    put32(w, 0x68u, geo->blocks);
+    if (work_abi == AGXW_G15_WORK_ABI_G15S)
+    {
+        put32(w, 0x48u, 0x88u);
+        put32(w, 0x50u, 1u);
+        put32(w, 0x54u, geo->isp_blocks);
+        put32(w, 0x68u, u->merge_upper_x);
+        put32(w, 0x6cu, u->merge_upper_y);
+    }
+    else
+    {
+        put32(w, 0x50u, 1u);
+        put32(w, 0x54u, geo->isp_blocks);
+        put32(w, 0x60u, (uint32_t)geo->x_blocks);
+        put32(w, 0x64u, (uint32_t)geo->y_blocks);
+        put32(w, 0x68u, geo->blocks);
+    }
     put32(w, 0x78u, geo->tiles);
     put64(w, 0x780u, ru->fs_work.lower_va + FS_REGS_OFF);
     put16(w, 0x788u, reg_count);
@@ -2113,7 +2498,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(q, 0x1cu, ru->scene.va);
     put64(q, 0x24u, act_fs);
     put64(q, 0x2cu, work + 0xb70u);
-    put64(q, 0x34u, ru->scene.va + 0x54u);
+    put64(q, 0x34u, ru->scene.va + ((work_abi == AGXW_G15_WORK_ABI_G15S) ? 0x4cu : 0x54u));
     put64(q, 0x3cu, work + 0xbb0u);
     put64(q, 0x44u, work + 0xbb4u);
     put64(q, 0x4cu, gs->q_fs.qinfo.va);
@@ -2125,12 +2510,12 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     put64(q, 0x7cu, work + 0xa58u);
     put64(q, 0x84u, work + 0xbf0u);
     put32(q, 0xa0u, uuid);
-    encode_inline_uma(q, 0x1b0u, gs->r_descriptor.va, ru->aux.va, fs_counter, 1u);
-    /* J516c 26B123 microsequence: FS_START advances by 4 + 0x1e0 = 0x1e4,
-     * FS_FINALIZE at 0x280 advances by 0xb4 -> END at 0x334. */
-    encode_render_timestamps(q, 0x1e4u, work, gs->q_fs.qinfo.va, uuid, 1u, FS_AUXILIARY_OFF);
+    encode_inline_uma(q, 0x1b0u, gs->r_descriptor.va, ru->aux.va, fs_counter, 1u,
+                      work_abi != AGXW_G15_WORK_ABI_G15S);
     {
-        size_t f = FS_FINALIZE_OFF;
+        size_t ts_off = (work_abi == AGXW_G15_WORK_ABI_G16G) ? 0x1ecu : 0x1e4u;
+        size_t f = (work_abi == AGXW_G15_WORK_ABI_G16G) ? FS_FINALIZE_OFF_G16G : FS_FINALIZE_OFF;
+        encode_render_timestamps(q, ts_off, work, gs->q_fs.qinfo.va, uuid, 1u, FS_AUXILIARY_OFF);
         put32(q, f + 0x00u, 8u); /* FS_FINALIZE */
         put32(q, f + 0x04u, uuid);
         put64(q, f + 0x0cu, gs->q_fs.fw_stamp.va);
@@ -2149,10 +2534,25 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         put64(q, f + 0x98u, ru->fs_seq.va + 0x1b0u);
         put32(q, f + 0xa0u, (uint32_t)(0u - (uint32_t)f));
         put64(q, f + 0xa5u, work + FS_COMPLETION_OFF);
-        put32(q, f + 0xadu, 1u);
-        put8(q, f + 0xb1u, 1u);
-        put16(q, f + 0xb2u, (uint16_t)AGXW_G15_EVENT_FS);
-        put32(q, f + 0xb4u, 0x40000002u); /* END */
+        if (work_abi == AGXW_G15_WORK_ABI_G15S)
+        {
+            put32(q, f + 0xadu, AGXW_G15_EVENT_FS);
+            put32(q, f + 0xb4u, 0x40000002u); /* END */
+        }
+        else if (work_abi == AGXW_G15_WORK_ABI_G16G)
+        {
+            put32(q, f + 0xadu, 1u);
+            put8(q, f + 0xb1u, 1u);
+            put32(q, f + 0xb2u, AGXW_G15_EVENT_FS);
+            put32(q, f + 0xbcu, 0x40000002u); /* END */
+        }
+        else
+        {
+            put32(q, f + 0xadu, 1u);
+            put8(q, f + 0xb1u, 1u);
+            put16(q, f + 0xb2u, (uint16_t)AGXW_G15_EVENT_FS);
+            put32(q, f + 0xb4u, 0x40000002u); /* END */
+        }
     }
 }
 
@@ -2179,51 +2579,75 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
 {
     uint8_t *w = gs->scratch_cp_work;
     uint8_t *q = gs->scratch_cp_seq;
+    enum agxw_g15_work_abi work_abi = g15_bs_work_abi(bs);
     uint64_t ift_w[6];
     g15_ift_words(&rt->ift, ift_w);
     uint64_t work = cu->work.va;
     uint64_t seq_va = work + CP_SEQ_EMBED_OFF;
     uint64_t stats_fw = bs->init[AGXW_G15_ID_ACTIVITY_COMPUTE].va;
     uint64_t pre = cu->preempt.va;
-    /* Preempt tail: 0xd80 + clusters*0x700 (T6030 2-cluster=0x1b80, T6031 4-cluster=0x2980). */
-    uint64_t pre_tail = pre + (is_g15s ? UINT64_C(0x1b80) : UINT64_C(0x2980));
-    /* Match 26B123 G15S/G15C ABI (Linux g16/encode/compute.rs V26B123_G15S + T6031 4-cluster
-     * preempt_tail/PTC/DUPM): emit the 25 base regs (+0x12091=0x1c, 0x101d9=0x1c, no HAL200
-     * 0x10071, no duplicate HOST_RECORDS since 26B123 firmware appends UMA/ctx_store/0x017d9
-     * directly after reg_count). */
-    uint64_t val[25] = {
-        pre,
-        c->control_stream_base,
-        pre_tail,
-        pre_tail + 8u,
-        pre_tail + 0x10u,
-        pre_tail + 0x18u,
-        UINT64_C(0x154024201),
-        UINT64_C(0x10c08860),
-        UINT64_C(0x1c), /* 0x12091: REG_G15_STAGE_CTRL */
-        UINT64_C(0x1c), /* 0x101d9: REG_STAGE_CTRL */
-        ift_w[0],
-        ift_w[1],
-        ift_w[2],
-        ift_w[3],
-        ift_w[4],
-        ift_w[5],
-        rt->scs.size_word,
-        rt->scs.tail,
-        rt->scs.stack,
-        rt->scs.window,
-        UINT64_C(0x6000400020),  /* T6031/T6030 UMA PTC */
-        UINT64_C(0x200000001),   /* 26B123 DUPM control (lo=1, hi=2; matches TA 0xd419 / FS 0xd429 / g16) */
-        1u,                      /* 0x1a540 */
-        1u,                      /* 0x14a9 */
-        1u,                      /* 0xa351 */
-    };
+    /* Preempt tail: 0xd80 + clusters*0x700 (1c=0x1480, 2c T6030=0x1b80, 4c T6031=0x2980). */
+    uint64_t clusters = (bs != NULL && bs->chip != NULL && bs->chip->num_clusters != 0u)
+                            ? (uint64_t)bs->chip->num_clusters
+                            : (is_g15s ? UINT64_C(2) : UINT64_C(4));
+    uint64_t pre_tail_off = UINT64_C(0xd80) + clusters * UINT64_C(0x700);
+    uint64_t pre_tail = pre + pre_tail_off;
+    uint64_t cp_ptc = (work_abi == AGXW_G15_WORK_ABI_T6031) ? UINT64_C(0x6000400020)
+                                                            : UINT64_C(0x13200400020);
+    uint64_t pool_w0 = (work_abi == AGXW_G15_WORK_ABI_G16G) ? UINT64_C(0x1588000)
+                                                            : UINT64_C(0x31cc000);
+    uint64_t pool_w1 = (work_abi == AGXW_G15_WORK_ABI_G16G) ? UINT64_C(0xef8000)
+                                                            : UINT64_C(0x2308000);
+    uint64_t ctx_o1 = (work_abi == AGXW_G15_WORK_ABI_G16G)
+                          ? UINT64_C(0xf400)
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x1e400)
+                                                                  : UINT64_C(0x3c400));
+    uint64_t ctx_o2 = (work_abi == AGXW_G15_WORK_ABI_G16G)
+                          ? UINT64_C(0x1e800)
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x3c800)
+                                                                  : UINT64_C(0x78800));
+    uint64_t ctx_o3 = (work_abi == AGXW_G15_WORK_ABI_G16G)
+                          ? UINT64_C(0x1f000)
+                          : ((work_abi == AGXW_G15_WORK_ABI_G15S) ? UINT64_C(0x3d800)
+                                                                  : UINT64_C(0x7a800));
+    uint64_t val[25];
+    uint32_t i = 0u;
+    val[i++] = pre;
+    val[i++] = c->control_stream_base;
+    val[i++] = pre_tail;
+    val[i++] = pre_tail + 8u;
+    val[i++] = pre_tail + 0x10u;
+    val[i++] = pre_tail + 0x18u;
+    val[i++] = UINT64_C(0x154024201);
+    val[i++] = UINT64_C(0x10c08860);
+    if (work_abi != AGXW_G15_WORK_ABI_G16G)
+        val[i++] = UINT64_C(0x1c); /* 0x12091: REG_G15_STAGE_CTRL */
+    val[i++] = UINT64_C(0x1c);     /* 0x101d9: REG_STAGE_CTRL */
+    val[i++] = ift_w[0];
+    val[i++] = ift_w[1];
+    val[i++] = ift_w[2];
+    val[i++] = ift_w[3];
+    val[i++] = ift_w[4];
+    val[i++] = ift_w[5];
+    val[i++] = rt->scs.size_word;
+    val[i++] = rt->scs.tail;
+    val[i++] = rt->scs.stack;
+    val[i++] = rt->scs.window;
+    val[i++] = cp_ptc;
+    val[i++] = UINT64_C(0x200000001);
+    val[i++] = 1u;
+    val[i++] = 1u;
+    val[i++] = 1u;
+    if (work_abi == AGXW_G15_WORK_ABI_G16G)
+        val[i++] = G15_USC_BASE; /* 0x10071: REG_HAL200_USC_BASE */
 
     memset(w, 0, CP_WORK_COPY_BYTES);
     memset(q, 0, CP_SEQ_SIZE);
 
-    uint16_t reg_count = encode_regs_bracketed(w + CP_REGS_OFF, g15_cp_sel, val, 25u,
-                                               rt->scs.enabled != 0u, 0u);
+    uint16_t reg_count = encode_regs_bracketed(
+        w + CP_REGS_OFF,
+        (work_abi == AGXW_G15_WORK_ABI_G16G) ? g16g_cp_sel : g15_cp_sel, val, i,
+        rt->scs.enabled != 0u, 0u);
     put32(w, 0x00u, 3u); /* work_type::COMPUTE */
     put32(w, 0x0cu, ctx);
     put64(w, 0x10u, gs->compute_notifier.va + NOTIFIER_CP_REC);
@@ -2247,8 +2671,8 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
     put64(w, 0x83cu, cu->its.va + 8u);
     put64(w, 0x86au, gs->cp_descriptor.va);
     put8(w, 0x872u, 1u);
-    put64(w, 0x873u, 0x31cc000u);
-    put64(w, 0x87bu, 0x2308000u);
+    put64(w, 0x873u, pool_w0);
+    put64(w, 0x87bu, pool_w1);
     put64(w, 0x883u, cu->aux_fw);
     /* V26B123: 8-byte binding generation at 0x88b */
     put64(w, CP_GENERATION_OFF, (uint64_t)gs->binding_generation);
@@ -2268,12 +2692,10 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
     put32(q, 0x158u, 0u); /* attachment count */
     put64(q, 0x160u, gs->cp_descriptor.va);
     put64(q, 0x178u, cu->aux.va);
-    /* 40-core T6031 G15C: 26B123 firmware appends 0xa5c9 = [0x188] + 40*0x1800 (+0x3c000)
-     * and 0x10091 = [0x190] + 0x3c000, so size ctx_store to 0x80000 with 0x3c400 stride. */
     put64(q, 0x188u, cu->ctx_store.va);
-    put64(q, 0x190u, cu->ctx_store.va + 0x3c400u);
-    put64(q, 0x198u, cu->ctx_store.va + 0x78800u);
-    put64(q, 0x1a0u, cu->ctx_store.va + 0x7a800u);
+    put64(q, 0x190u, cu->ctx_store.va + ctx_o1);
+    put64(q, 0x198u, cu->ctx_store.va + ctx_o2);
+    put64(q, 0x1a0u, cu->ctx_store.va + ctx_o3);
     put64(q, 0x1a8u, work + CP_TARGET_OFF);
     put32(q, 0x1b8u, AGXW_G15_EVENT_COMPUTE);
     /* Start & end timestamp records at 0x1bc & 0x20c */
@@ -2604,9 +3026,13 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
     }
     /* G15C orders all render/compute submissions in strict submission order via
      * firmware barriers, so any valid prior_vdm / prior_cdm ordinal is satisfied. */
+    const struct agxw_g15_chip_spec *chip = g15_job_chip(j);
     uint32_t active_cores = (j->boot != NULL && j->boot->trace.total_cores != 0u)
                                 ? j->boot->trace.total_cores
-                                : ((j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES);
+                                : ((chip != NULL && chip->num_clusters != 0u &&
+                                    chip->cores_per_cluster != 0u)
+                                       ? (chip->num_clusters * chip->cores_per_cluster)
+                                       : G15_ACTIVE_CORES);
     if (G15_UMA_BASE_SEEDS + g15_scs_extra_pages(rt[0].scs.pages, active_cores) +
             g15_scs_extra_pages(rt[1].scs.pages, active_cores) >
         (uint64_t)g15_r_uma_pool_chunks(j->boot) * UINT64_C(1024))
@@ -2635,8 +3061,7 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         }
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    compute_geometry(&cmd, VA_HEAP_META(0),
-                     (j->boot != NULL && j->boot->config.is_g15c == 2u) ? 2u : 4u, &geo);
+    compute_geometry(chip, &cmd, VA_HEAP_META(0), &geo);
     if (geo.tpc_bytes > (uint64_t)g15_tpc_chunks(j->boot) * CHUNK_4M ||
         geo.tilemap_bytes > G15_TILEMAP_BYTES)
     {
@@ -2772,9 +3197,13 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
             avail = sizeof(tail);
         memcpy(tail, raw + AGXW_G17_UAPI_COMPUTE_UNSUPPORTED, avail);
     }
+    const struct agxw_g15_chip_spec *chip = g15_job_chip(j);
     uint32_t active_cores = (j->boot != NULL && j->boot->trace.total_cores != 0u)
                                 ? j->boot->trace.total_cores
-                                : ((j->boot != NULL && j->boot->config.is_g15c == 2u) ? 18u : G15_ACTIVE_CORES);
+                                : ((chip != NULL && chip->num_clusters != 0u &&
+                                    chip->cores_per_cluster != 0u)
+                                       ? (chip->num_clusters * chip->cores_per_cluster)
+                                       : G15_ACTIVE_CORES);
     if (get32_le(tail, 0u) != 0u || get32_le(tail, 4u) != 0u ||
         g15_parse_ift(get64_le(tail, 8u), get64_le(tail, 16u), get32_le(tail, 24u),
                       get32_le(tail, 28u), get64_le(tail, 32u), get64_le(tail, 40u),
@@ -2992,9 +3421,10 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     put64(gs->render_threshold.mem.cpu, 0u, 2u);
     put64(gs->render_threshold.mem.cpu, 8u, 2u);
     put64(gs->compute_threshold.mem.cpu, 0u, 1u);
-    init_queue_26b123(&gs->q_ta, gs->sched_ctx.va, 0u);
-    init_queue_26b123(&gs->q_fs, gs->sched_ctx.va, 0u);
-    init_queue_26b123(&gs->q_cp, gs->sched_ctx.va, 0u);
+    enum agxw_g15_work_abi open_abi = g15_bs_work_abi((const struct agxw_g15_boot_state *)boot->g15);
+    init_queue_26b123(&gs->q_ta, gs->sched_ctx.va, 0u, open_abi);
+    init_queue_26b123(&gs->q_fs, gs->sched_ctx.va, 0u, open_abi);
+    init_queue_26b123(&gs->q_cp, gs->sched_ctx.va, 0u, open_abi);
 
     /* 2. Allocate & map shared 64 MiB PB heap (16 x 4 MiB) + single PB manager (id=0). */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_PARAMETER_BUFFER;
@@ -3011,7 +3441,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_records)) != 0 ||
         (st = alloc_kobj(j, G15_PB_BLOCK_LIST_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_blocks)) != 0)
         return st;
-    init_pb_shared(gs, gs->pb_heap[0].va);
+    init_pb_shared(gs, gs->pb_heap[0].va, open_abi);
 
     /* 3. Allocate & map shared compute UMA pool + depth-12 compute work slots. */
     j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_STORAGE;
@@ -3561,10 +3991,16 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
             scrub_render_pass_fast(ru, gs->tpc_chunks);
     }
     ru->last_ttb0 = job->vm_ttb[0];
-    uint32_t clusters = (job->boot != NULL && job->boot->config.is_g15c == 2u) ? 2u : 4u;
-    compute_geometry(&cmd, ru->heap_meta.va, clusters, &geo);
+    const struct agxw_g15_chip_spec *chip = g15_job_chip(job);
+    enum agxw_g15_work_abi sub_abi = g15_bs_work_abi(bs);
+    uint32_t clusters = (chip != NULL && chip->num_clusters != 0u) ? chip->num_clusters : 4u;
+    compute_geometry(chip, &cmd, ru->heap_meta.va, &geo);
     struct g15_cluster_layout cl;
-    compute_cluster_layout(&cmd, &geo, ru->ct.va, clusters, gs->cluster_ta_mode, &cl);
+    compute_cluster_layout(&cmd, &geo, ru->ct.va, clusters,
+                           (sub_abi == AGXW_G15_WORK_ABI_T6031 && gs->has_ct != 0u)
+                               ? gs->cluster_ta_mode
+                               : 0u,
+                           &cl);
     if (geo.tpc_bytes > ru->tpc_dirty)
         ru->tpc_dirty = geo.tpc_bytes;
     ru->tilemap_dirty = geo.tilemap_bytes;
@@ -3580,7 +4016,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     memcpy(ru->ta_work.mem.cpu, gs->scratch_ta_work, TA_WORK_SIZE);
     memcpy(ru->ta_seq.mem.cpu, gs->scratch_ta_seq, TA_SEQ_SIZE);
     memcpy(ru->fs_work.mem.cpu, gs->scratch_fs_work, FS_WORK_SIZE);
-    memcpy(ru->fs_seq.mem.cpu, gs->scratch_fs_seq, FS_SEQ_SIZE);
+    memcpy(ru->fs_seq.mem.cpu, gs->scratch_fs_seq, g15_fs_seq_size(sub_abi));
     memcpy(ru->scene.mem.cpu, gs->scratch_scene, SCENE_COPY_BYTES);
 
     uint32_t ta_start = gs->q_ta.head;
@@ -3932,7 +4368,10 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     if (is_rt_cmd)
         cu->preempt_dirty = 1u;
     encode_compute_work(bs, gs, cu, &cmd, &rt, job->context, next_ord, target,
-                        (job->boot != NULL && job->boot->config.is_g15c == 2u) ? 1 : 0);
+                        ((bs != NULL && bs->chip != NULL && bs->chip->chip_id == 0x6030u) ||
+                         (job->boot != NULL && job->boot->config.is_g15c == 2u))
+                            ? 1
+                            : 0);
     memcpy(cu->work.mem.cpu, gs->scratch_cp_work, CP_WORK_COPY_BYTES);
 
     uint32_t cp_start = gs->q_cp.head;
@@ -4640,7 +5079,8 @@ int agxw_g15_job_recover(struct agxw_g17_job *job)
         put64(gs->r_descriptor.mem.cpu, UMA_COMPLETED_OFF, r_target);
         put64_v(gs->r_submitted_obj.mem.cpu, 0u, r_target);
         gs->r_uma_submitted = r_target;
-        init_pb_shared(gs, gs->pb_heap[0].va);
+        init_pb_shared(gs, gs->pb_heap[0].va,
+                       g15_bs_work_abi((const struct agxw_g15_boot_state *)job->boot->g15));
         gs->pb_exposed = 0u;
         gs->prev_render_was_initbm = 0u;
     }

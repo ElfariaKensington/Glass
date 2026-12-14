@@ -209,6 +209,12 @@ struct asi_direct_session_ops {
     int (*s2r_disp_dart_streams)(void *opaque, uint32_t on);
     int (*s2r_power_down)(void *opaque);
     int (*s2r_power_up)(void *opaque);
+    /* Optional. Atomic 128-bit mailbox accessors required for ASCWrap v8
+     * post-office mailboxes (J804 / T8152). */
+    void (*mailbox_read_pair)(void *opaque, uint32_t offset, uint64_t *lo,
+                              uint64_t *hi);
+    void (*mailbox_write_pair)(void *opaque, uint32_t offset, uint64_t lo,
+                               uint64_t hi);
 };
 
 struct asi_direct_session_config {

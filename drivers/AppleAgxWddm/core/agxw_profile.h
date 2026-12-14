@@ -20,8 +20,35 @@ enum agxw_profile_id
      * firmware backend. */
     AGXW_PROFILE_J313 = 4,
     /* J514s (T6030, Apple M3 Pro G15S): unified ACPI\AURA6030 adapter with
-     * 42/42 UAT, Direct DCP, and G15 firmware backend. */
-    AGXW_PROFILE_J514S = 5
+     * 42/42 UAT, Direct DCP, and G15 firmware backend (live-verified on J514s). */
+    AGXW_PROFILE_J514S = 5,
+    /* Compatibility alias for multi-GPU callers referencing T6030 by chip ID. */
+    AGXW_PROFILE_T6030 = AGXW_PROFILE_J514S,
+    /* J804 / J873 (T8152, Apple M6 G18G, macOS 27.0 / 26A428 & 27.2 / 26B123):
+     * unified ACPI\AURA8151 (GPU+DCP) / ACPI\AURA8152 (render-only) adapter with
+     * 42-bit IAS / 42-bit OAS UAT, dual ASCWrap-v8 post-office mailboxes, and
+     * HAL400 UMA/SMA firmware backend (DRM_ASAHI_GPU_HAL_300 uAPI). */
+    AGXW_PROFILE_J804 = 6,
+    /* Wave 1 — agxw_g14_v27_2 LAYOUT_G14G (0x0c8a_8342_8392_04c8): */
+    AGXW_PROFILE_T8112 = 7,      /* M2 G14G (5:2, 1x10, 39/40) */
+    AGXW_PROFILE_T6000_V27 = 8,  /* M1 Pro G13S v27.2 (4:3, 2x8, 39/42) */
+    AGXW_PROFILE_T6001 = 9,      /* M1 Max G13C v27.2 (4:4, 4x8, 39/42) */
+    AGXW_PROFILE_T6002 = 10,     /* M1 Ultra G13D v27.2 (4:4, 2 dies / 8x8, 39/42) */
+    /* Wave 2 — agxw_g15 31-obj single-ASC 26B123: */
+    AGXW_PROFILE_T8122 = 11,     /* M3 G15G (7:2, 1x10, 42/42, HAL0) */
+    AGXW_PROFILE_T8132 = 12,     /* M4 G16G (a:2, 1x10, 42/42, HAL200) */
+    /* Wave 3 — agxw_g14_v27_2 LAYOUT_G14X + A18 Pro G17P + M5 J704: */
+    AGXW_PROFILE_T6020 = 13,     /* M2 Pro G14S v27.2 (6:3, 2x10, 39/42) */
+    AGXW_PROFILE_T6021 = 14,     /* M2 Max G14C v27.2 (6:4, 4x10, 39/42) */
+    AGXW_PROFILE_T6022 = 15,     /* M2 Ultra G14D v27.2 (6:4, 2 dies / 8x10, 39/42) */
+    AGXW_PROFILE_T8140 = 16,     /* A18 Pro / J700 Neo G17P (a:0, 1x6, 42/42, HAL200) */
+    AGXW_PROFILE_J704 = 17,      /* M5 MBP 14" J704 G17G 13-OPP (b:2, 1x10, 42/42, HAL300) */
+    /* Wave 4 — M5 Pro/Max/Ultra G17S/C/D + M4 Pro/Max G16S/C (Mesa G17P): */
+    AGXW_PROFILE_T6050_S = 18,   /* M5 Pro G17S (b:3, 2x10, 42/42, HAL300) */
+    AGXW_PROFILE_T6050_C = 19,   /* M5 Max G17C (b:4, 4x10, 42/42, HAL300) */
+    AGXW_PROFILE_T6050_D = 20,   /* M5 Ultra G17D (b:6, 2 dies / 8x10, 42/42, HAL300) */
+    AGXW_PROFILE_T6040 = 21,     /* M4 Pro G16S -> Mesa G17P (a:3, 2x10, 42/42, HAL200) */
+    AGXW_PROFILE_T6041 = 22      /* M4 Max G16C -> Mesa G17P (a:4, 4x10, 42/42, HAL200) */
 };
 struct agxw_hardware_profile
 {
@@ -42,6 +69,18 @@ const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id);
 int agxw_profile_valid(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile);
 int agxw_profile_is_unified(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_g14_v27_2(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_g15(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_g16x(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_agx3_dual(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_g18(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile);
+int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile);
+uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile);
+uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile);
+uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile);
+uint32_t agxw_profile_t6050_variant_byte(const struct agxw_hardware_profile *profile);
+const char *agxw_profile_name(const struct agxw_hardware_profile *profile);
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
                                  uint64_t address, uint64_t size);
 int agxw_profile_user_range(const struct agxw_hardware_profile *profile,

@@ -34,6 +34,7 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     const struct asi_dcp_board_config *Board;
     PUCHAR Asc;      /* read only (item 7) */
     PUCHAR Mailbox;
+    SIZE_T MailboxLength;
     J813S_DART_WINDOW DcpDart;
     J813S_DART_WINDOW Disp0Dart;
     struct ntasi_dart_t8110_handoff_mmio_io DcpDartIo;
@@ -76,6 +77,8 @@ typedef struct _DIRECT_SESSION_IRQ_ENTRY {
 
 typedef struct _DIRECT_SESSION_IRQ_STATE {
     PUCHAR Mailbox;
+    SIZE_T MailboxLength;
+    BOOLEAN PostOffice;
     volatile LONG Armed;         /* 0=off (2-IRQ poll), 1=active, 2=silence */
     volatile LONG InBoot;        /* 1 during StartDevice, 0 in runtime */
     volatile LONG Observed;      /* 1 once real DIRQL AIC 779 RX observed */
@@ -203,6 +206,37 @@ typedef struct _DIRECT_SESSION_SYNC_DRAIN_CTX {
     uint64_t RxTimeUs;
 } J813S_SYNC_DRAIN_CTX;
 
+static VOID J813sRawMailboxReadPair(PUCHAR Base, uint32_t Offset,
+                                    uint64_t *Lo, uint64_t *Hi)
+{
+    uint64_t lo = 0, hi = 0;
+#if defined(_M_ARM64)
+    __asm__ __volatile__("ldp %0, %1, [%2]"
+                         : "=&r"(lo), "=&r"(hi)
+                         : "r"(Base + Offset)
+                         : "memory");
+#else
+    lo = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset));
+    hi = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset + 8u));
+#endif
+    *Lo = lo;
+    *Hi = hi;
+}
+
+static VOID J813sRawMailboxWritePair(PUCHAR Base, uint32_t Offset,
+                                     uint64_t Lo, uint64_t Hi)
+{
+#if defined(_M_ARM64)
+    __asm__ __volatile__("stp %0, %1, [%2]"
+                         :
+                         : "r"(Lo), "r"(Hi), "r"(Base + Offset)
+                         : "memory");
+#else
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset), Lo);
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Offset + 8u), Hi);
+#endif
+}
+
 static BOOLEAN J813sIrqSyncDrainOneDirql(PVOID Context)
 {
     J813S_SYNC_DRAIN_CTX *Ctx = (J813S_SYNC_DRAIN_CTX *)Context;
@@ -217,11 +251,17 @@ static BOOLEAN J813sIrqSyncDrainOneDirql(PVOID Context)
     Base = J813sIrq.Mailbox;
     if (Base == NULL)
         return FALSE;
-    if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
-        return FALSE;
-    Ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
-    Ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+    if (J813sIrq.PostOffice) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) & 0xfu) == 0u)
+            return FALSE;
+        J813sRawMailboxReadPair(Base, 0u, &Ctx->Low, &Ctx->High);
+    } else {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+             NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+            return FALSE;
+        Ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
+        Ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+    }
     Ctx->RxTimeUs = J813sNowUsAnyIrql();
     return TRUE;
 }
@@ -255,15 +295,25 @@ static BOOLEAN J813sIrqTryBootOrFallbackDrain(PDIRECT_SESSION_CONTEXT C)
     }
     /* During StartDevice only: if dxgkrnl has not connected interrupts yet,
      * SyncExec fails and a direct read is exclusive with no live ISR. */
-    if (InBoot && C->Mailbox != NULL &&
-        (READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
-        C->RxLow = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV0));
-        C->RxHigh = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV1));
-        C->RxTimeUs = J813sNowUsAnyIrql();
-        C->HasRxMsg = TRUE;
-        C->PumpSpins = 0u;
-        return TRUE;
+    if (InBoot && C->Mailbox != NULL) {
+        if (C->Board != NULL && C->Board->asc_v8_postoffice != 0u) {
+            if ((READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + 0x20u)) &
+                 0xfu) != 0u) {
+                J813sRawMailboxReadPair(C->Mailbox, 0u, &C->RxLow, &C->RxHigh);
+                C->RxTimeUs = J813sNowUsAnyIrql();
+                C->HasRxMsg = TRUE;
+                C->PumpSpins = 0u;
+                return TRUE;
+            }
+        } else if ((READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                    NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
+            C->RxLow = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV0));
+            C->RxHigh = READ_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + NTASI_ASC_MBOX_I2A_RECV1));
+            C->RxTimeUs = J813sNowUsAnyIrql();
+            C->HasRxMsg = TRUE;
+            C->PumpSpins = 0u;
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -280,15 +330,26 @@ NTSTATUS AppleDisplayDirectIrqPrepareEx(
     _In_opt_ PVOID SyncContext)
 {
     uint64_t MailboxPhys;
+    SIZE_T MailboxLen;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Board == NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+    if (Board->asc_v8_postoffice != 0u) {
+        MailboxPhys = Board->postoffice_mbox_pa;
+        MailboxLen = Board->postoffice_mbox_length != 0u
+                         ? (SIZE_T)Board->postoffice_mbox_length
+                         : 0x80u;
+    } else {
+        MailboxPhys = Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset;
+        MailboxLen = J813S_PAGE;
+    }
     if (J813sIrq.Mailbox == NULL) {
-        J813sIrq.Mailbox = J813sMap(MailboxPhys, J813S_PAGE, TRUE);
+        J813sIrq.Mailbox = J813sMap(MailboxPhys, MailboxLen, TRUE);
         if (J813sIrq.Mailbox == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
+        J813sIrq.MailboxLength = MailboxLen;
     }
+    J813sIrq.PostOffice = (Board->asc_v8_postoffice != 0u);
     if (!J813sIrq.WakeDpcInitialized) {
         KeInitializeDpc(&J813sIrq.WakeDpc, J813sIrqWakeDpcRoutine, NULL);
         KeSetImportanceDpc(&J813sIrq.WakeDpc, HighImportance);
@@ -342,9 +403,13 @@ BOOLEAN AppleDisplayDirectInterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc)
     if (Armed == 0 || Base == NULL)
         return FALSE;
     /* Fast exit on GFX/GFX1 line interrupts without dirtying ProducerBusy. */
-    if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-         NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+    if (J813sIrq.PostOffice) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) & 0xfu) == 0u)
+            return FALSE;
+    } else if ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u) {
         return FALSE;
+    }
     if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 1, 0) != 0) {
         (VOID)InterlockedExchange(&J813sIrq.Redrain, 1);
         return FALSE;
@@ -352,12 +417,21 @@ BOOLEAN AppleDisplayDirectInterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc)
     RxTimeUs = J813sNowUsAnyIrql();
     for (;;) {
         while (Count < J813S_IRQ_DRAIN_LIMIT &&
-               (READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
-                NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u) {
-            uint64_t Low = READ_REGISTER_ULONG64(
-                (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
-            uint64_t High = READ_REGISTER_ULONG64(
-                (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+               (J813sIrq.PostOffice
+                    ? ((READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x20u)) &
+                        0xfu) != 0u)
+                    : ((READ_REGISTER_ULONG((volatile ULONG *)(Base + NTASI_ASC_MBOX_I2A_CONTROL)) &
+                        NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u))) {
+            uint64_t Low = 0;
+            uint64_t High = 0;
+            if (J813sIrq.PostOffice) {
+                J813sRawMailboxReadPair(Base, 0u, &Low, &High);
+            } else {
+                Low = READ_REGISTER_ULONG64(
+                    (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV0));
+                High = READ_REGISTER_ULONG64(
+                    (volatile ULONG64 *)(Base + NTASI_ASC_MBOX_I2A_RECV1));
+            }
             Claimed = TRUE;
             Count++;
             if (Armed == 2) {
@@ -421,9 +495,29 @@ static uint32_t J813sCpuRead32(void *Opaque, uint32_t Offset)
 static uint32_t J813sMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 3u) != 0 || Offset > J813S_PAGE - sizeof(ULONG))
+    if ((Offset & 3u) != 0 || Offset + sizeof(ULONG) > Limit)
         return 0;
+    if (C->Board != NULL && C->Board->asc_v8_postoffice != 0u &&
+        Offset == 0x20u &&
+        InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
+        uint32_t TxStatus =
+            READ_REGISTER_ULONG((volatile ULONG *)(C->Mailbox + 0x20u)) & ~0xfu;
+        if (C->HasRxMsg)
+            return TxStatus | 1u;
+        if (J813sIrqRingPop(&C->RxLow, &C->RxHigh, &C->RxTimeUs)) {
+            C->HasRxMsg = TRUE;
+            C->PumpSpins = 0u;
+            return TxStatus | 1u;
+        }
+        if (InterlockedCompareExchange(&J813sIrq.InBoot, 0, 0) != 0 ||
+            InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) == 0) {
+            if (J813sIrqTryBootOrFallbackDrain(C))
+                return TxStatus | 1u;
+        }
+        return TxStatus;
+    }
     if (Offset == NTASI_ASC_MBOX_I2A_CONTROL &&
         InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
         if (C->HasRxMsg)
@@ -446,8 +540,9 @@ static uint32_t J813sMailboxRead32(void *Opaque, uint32_t Offset)
 static uint64_t J813sMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 7u) != 0 || Offset > J813S_PAGE - sizeof(ULONG64))
+    if ((Offset & 7u) != 0 || Offset + sizeof(ULONG64) > Limit)
         return 0;
     if (InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
         if (Offset == NTASI_ASC_MBOX_I2A_RECV0)
@@ -463,10 +558,46 @@ static uint64_t J813sMailboxRead64(void *Opaque, uint32_t Offset)
 static void J813sMailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
 
-    if ((Offset & 7u) != 0 || Offset > J813S_PAGE - sizeof(ULONG64))
+    if ((Offset & 7u) != 0 || Offset + sizeof(ULONG64) > Limit)
         return;
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)(C->Mailbox + Offset), Value);
+}
+
+static void J813sMailboxReadPair(void *Opaque, uint32_t Offset, uint64_t *Lo,
+                                 uint64_t *Hi)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
+
+    if (Lo == NULL || Hi == NULL || (Offset & 0xfu) != 0 ||
+        Offset + 16u > Limit) {
+        if (Lo != NULL)
+            *Lo = 0;
+        if (Hi != NULL)
+            *Hi = 0;
+        return;
+    }
+    if (Offset == 0u &&
+        InterlockedCompareExchange(&J813sIrq.Armed, 0, 0) == 1) {
+        *Lo = C->RxLow;
+        *Hi = C->RxHigh;
+        C->HasRxMsg = FALSE;
+        return;
+    }
+    J813sRawMailboxReadPair(C->Mailbox, Offset, Lo, Hi);
+}
+
+static void J813sMailboxWritePair(void *Opaque, uint32_t Offset, uint64_t Lo,
+                                  uint64_t Hi)
+{
+    PDIRECT_SESSION_CONTEXT C = Opaque;
+    SIZE_T Limit = C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE;
+
+    if ((Offset & 0xfu) != 0 || Offset + 16u > Limit)
+        return;
+    J813sRawMailboxWritePair(C->Mailbox, Offset, Lo, Hi);
 }
 
 static void J813sBarrier(void *Opaque)
@@ -648,6 +779,33 @@ static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
     const struct ntasi_dart_t8110_handoff_mmio_io *Io;
     uint32_t Reads = 0;
     int Status;
+
+    if (Board->dart_gen3 != 0u) {
+        if (Stream >= ASI_DIRECT_STREAM_COUNT)
+            return -1;
+        C->Gate->streams[Stream].invalidations++;
+#if defined(_M_ARM64)
+        {
+            register ULONGLONG x0 __asm__("x0") = ASI_J804_DISP_TLBI_HVC_CALL;
+            register ULONGLONG x1 __asm__("x1") = (ULONGLONG)Stream;
+            register ULONGLONG x2 __asm__("x2") = (ULONGLONG)Sid;
+
+            __dsb(_ARM64_BARRIER_SY);
+            __asm__ __volatile__("hvc #0"
+                                 : "+r"(x0), "+r"(x1), "+r"(x2)
+                                 :
+                                 : "x3", "memory");
+            if (x0 != ASI_J804_DISP_TLBI_HVC_ACK || x1 != 0ULL) {
+                C->Gate->streams[Stream].invalidate_failures++;
+                return -1;
+            }
+            return 0;
+        }
+#else
+        C->Gate->streams[Stream].invalidate_failures++;
+        return -1;
+#endif
+    }
 
     if (Stream == ASI_DIRECT_STREAM_DCP) {
         Io = &C->DcpDartIo;
@@ -1346,6 +1504,8 @@ static const struct asi_direct_session_ops J813sOps = {
     .crashed = J813sCrashed,
     .now_ticks_24mhz = J813sNowTicks24Mhz,
     .invalidate_stream = J813sInvalidateStream,
+    .mailbox_read_pair = J813sMailboxReadPair,
+    .mailbox_write_pair = J813sMailboxWritePair,
 };
 
 /* ---- Mappings ---- */
@@ -1393,7 +1553,8 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
     if (C->Asc != NULL)
         MmUnmapIoSpace(C->Asc, J813S_PAGE);
     if (C->Mailbox != NULL)
-        MmUnmapIoSpace(C->Mailbox, J813S_PAGE);
+        MmUnmapIoSpace(C->Mailbox,
+                       C->MailboxLength != 0u ? C->MailboxLength : J813S_PAGE);
     if (C->DcpDart.Base != NULL)
         MmUnmapIoSpace(C->DcpDart.Base, C->DcpDart.Length);
     if (C->Disp0Dart.Base != NULL)
@@ -2562,9 +2723,18 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
         C->Asc = J813sMap(
             Board->windows[ASI_DIRECT_DISP_3].start + Board->asc_offset,
             J813S_PAGE, C->S2rEnabled);
-        C->Mailbox = J813sMap(
-            Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
-            J813S_PAGE, TRUE);
+        if (Board->asc_v8_postoffice != 0u) {
+            C->MailboxLength = Board->postoffice_mbox_length != 0u
+                                   ? (SIZE_T)Board->postoffice_mbox_length
+                                   : 0x80u;
+            C->Mailbox = J813sMap(Board->postoffice_mbox_pa, C->MailboxLength,
+                                  TRUE);
+        } else {
+            C->MailboxLength = J813S_PAGE;
+            C->Mailbox = J813sMap(
+                Board->windows[ASI_DIRECT_DISP_3].start + Board->mailbox_offset,
+                J813S_PAGE, TRUE);
+        }
         C->DcpDart.Length = (ULONG)Board->windows[ASI_DIRECT_DCP_DART].length;
         C->DcpDart.Base = J813sMap(Board->windows[ASI_DIRECT_DCP_DART].start,
                                    C->DcpDart.Length, TRUE);

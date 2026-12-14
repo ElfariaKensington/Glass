@@ -144,6 +144,30 @@ static void asc_mailbox_write64(void *opaque, uint32_t offset, uint64_t value)
     s->ops.mailbox_write64(s->opaque, offset, value);
 }
 
+static void asc_mailbox_read_pair(void *opaque, uint32_t offset, uint64_t *lo,
+                                  uint64_t *hi)
+{
+    struct asi_direct_session *s = opaque;
+    uint64_t l = 0, h = 0;
+
+    if (s->ops.mailbox_read_pair != NULL)
+        s->ops.mailbox_read_pair(s->opaque, offset, &l, &h);
+    if (offset == 0u && (uint32_t)h == NTASI_RTKIT_EP_SYSLOG)
+        asi_direct_session_note_syslog(s, l);
+    if (lo != NULL)
+        *lo = l;
+    if (hi != NULL)
+        *hi = h;
+}
+
+static void asc_mailbox_write_pair(void *opaque, uint32_t offset, uint64_t lo,
+                                   uint64_t hi)
+{
+    struct asi_direct_session *s = opaque;
+    if (s->ops.mailbox_write_pair != NULL)
+        s->ops.mailbox_write_pair(s->opaque, offset, lo, hi);
+}
+
 static void asc_read_barrier(void *opaque)
 {
     struct asi_direct_session *s = opaque;
@@ -171,6 +195,8 @@ static const struct ntasi_asc_ops asc_ops = {
     .dma_read_barrier = asc_read_barrier,
     .dma_write_barrier = asc_write_barrier,
     .service = asc_service,
+    .mailbox_read_pair = asc_mailbox_read_pair,
+    .mailbox_write_pair = asc_mailbox_write_pair,
 };
 
 /* ---- DART streams ---- */
@@ -1113,6 +1139,9 @@ int asi_direct_session_init(struct asi_direct_session *session,
     board = config->board != NULL ? config->board : &asi_dcp_board_j813;
     if (board->require_range_inv && ops->invalidate_range == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (board->asc_v8_postoffice &&
+        (ops->mailbox_read_pair == NULL || ops->mailbox_write_pair == NULL))
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (config->roots[i] == NULL)
             return ASI_DIRECT_SESSION_ERR_ARGUMENT;
@@ -1186,8 +1215,10 @@ int asi_direct_session_start(struct asi_direct_session *session)
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
         const struct ntasi_dart_params *dart_params =
-            s->board->dart_t8020 ? &ntasi_dart_params_t8020
-                                 : &ntasi_dart_params_t8110;
+            s->board->dart_t8020
+                ? &ntasi_dart_params_t8020
+                : (s->board->dart_gen3 ? &ntasi_dart_params_gen3
+                                       : &ntasi_dart_params_t8110);
 
         status = ntasi_dart_handoff_init_with_params(
             &s->dart[i], roots, s->board->arena_base, s->board->arena_length,
@@ -1202,8 +1233,10 @@ int asi_direct_session_start(struct asi_direct_session *session)
      * then HELLO, placed buffers recorded without a reply, OSLog silent,
      * system endpoints started in ascending order. */
     enter(s, ASI_DIRECT_STEP_RTKIT);
-    status = ntasi_asc_init_variant(&s->asc, &asc_ops, &ntasi_asc_hw_v4, s,
-                                    s->config.poll_limit);
+    status = ntasi_asc_init_variant(
+        &s->asc, &asc_ops,
+        s->board->asc_v8_postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4, s,
+        s->config.poll_limit);
     if (status == NTASI_ASC_OK)
         status = asi_dcp_rtkit_transport_init(
             &s->rtkit, &s->dart[ASI_DIRECT_STREAM_DCP], &s->asc, &rtkit_ops, s,
@@ -2282,8 +2315,9 @@ int asi_direct_gate_check_probe_ex(const struct asi_dcp_board_config *board,
     if (probe == NULL || root_physical == NULL || !probe->armed ||
         probe->status != ASI_DIRECT_OK || !probe->registers_read ||
         (probe->asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN) == 0 ||
-        (probe->mbox_a2i_control & (empty | full)) != empty ||
-        (probe->mbox_i2a_control & (empty | full)) != empty)
+        (!board->asc_v8_postoffice &&
+         ((probe->mbox_a2i_control & (empty | full)) != empty ||
+          (probe->mbox_i2a_control & (empty | full)) != empty)))
         return ASI_DIRECT_GATE_ERR_PROBE;
     for (unsigned i = 0; i < ASI_DIRECT_PROBE_STREAMS; i++) {
         const struct asi_direct_probe_stream *ps = &probe->streams[i];

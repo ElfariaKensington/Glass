@@ -809,6 +809,7 @@ static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
 static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 {
     HANDLE key = NULL;
+    WCHAR profileNameBuf[48];
     PCWSTR adapterString = L"Apple Silicon AGX GPU";
     PCWSTR chipType = L"Apple Silicon AGX";
     ULONGLONG reportedBytes = 0u;
@@ -823,52 +824,37 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     profileId = (Adapter->HardwareProfile != NULL)
         ? Adapter->HardwareProfile->id
         : AGXW_PROFILE_G14;
-    switch (profileId) {
-    case AGXW_PROFILE_J313:
-        adapterString = L"Apple M1 G13G";
-        chipType = L"Apple M1 G13G";
-        break;
-    case AGXW_PROFILE_J514S:
+    if (profileId != AGXW_PROFILE_G14 && Adapter->HardwareProfile != NULL) {
+        const char *ascii = agxw_profile_name(Adapter->HardwareProfile);
+        ULONG n = 0u;
+        while (n + 1u < RTL_NUMBER_OF(profileNameBuf) && ascii[n] != '\0') {
+            profileNameBuf[n] = (WCHAR)(unsigned char)ascii[n];
+            n++;
+        }
+        profileNameBuf[n] = L'\0';
+        adapterString = profileNameBuf;
+        chipType = profileNameBuf;
+    } else if (Adapter->Identity.chip_id == 0x6030u) {
         adapterString = L"Apple M3 Pro G15S";
         chipType = L"Apple M3 Pro G15S";
-        break;
-    case AGXW_PROFILE_J516C:
+    } else if (Adapter->Identity.chip_id == 0x6031u ||
+               Adapter->Identity.gpu_generation == 15u) {
         adapterString = L"Apple M3 Max G15C";
         chipType = L"Apple M3 Max G15C";
-        break;
-    case AGXW_PROFILE_J813:
+    } else if (Adapter->Identity.chip_id == 0x8142u ||
+               Adapter->Identity.gpu_generation == 17u) {
         adapterString = L"Apple M5 G17G";
         chipType = L"Apple M5 G17G";
-        break;
-    case AGXW_PROFILE_T6000_G13:
+    } else if (Adapter->Identity.chip_id == 0x8103u) {
+        adapterString = L"Apple M1 G13G";
+        chipType = L"Apple M1 G13G";
+    } else if (Adapter->Identity.chip_id == 0x6000u ||
+               Adapter->Identity.gpu_generation == 13u) {
         adapterString = L"Apple M1 Pro G13S";
         chipType = L"Apple M1 Pro G13S";
-        break;
-    case AGXW_PROFILE_G14:
-    default:
-        if (Adapter->Identity.chip_id == 0x6030u) {
-            adapterString = L"Apple M3 Pro G15S";
-            chipType = L"Apple M3 Pro G15S";
-        } else if (Adapter->Identity.chip_id == 0x6031u ||
-                   Adapter->Identity.gpu_generation == 15u) {
-            adapterString = L"Apple M3 Max G15C";
-            chipType = L"Apple M3 Max G15C";
-        } else if (Adapter->Identity.chip_id == 0x8142u ||
-                   Adapter->Identity.gpu_generation == 17u) {
-            adapterString = L"Apple M5 G17G";
-            chipType = L"Apple M5 G17G";
-        } else if (Adapter->Identity.chip_id == 0x8103u) {
-            adapterString = L"Apple M1 G13G";
-            chipType = L"Apple M1 G13G";
-        } else if (Adapter->Identity.chip_id == 0x6000u ||
-                   Adapter->Identity.gpu_generation == 13u) {
-            adapterString = L"Apple M1 Pro G13S";
-            chipType = L"Apple M1 Pro G13S";
-        } else {
-            adapterString = L"Apple M2 Pro G14S";
-            chipType = L"Apple M2 Pro G14S";
-        }
-        break;
+    } else {
+        adapterString = L"Apple M2 Pro G14S";
+        chipType = L"Apple M2 Pro G14S";
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -1766,14 +1752,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
             const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ313UnifiedOwner(adapter)
-                    ? &asi_dcp_board_j313
-                    : ((adapter->HardwareProfile != NULL &&
-                        adapter->HardwareProfile->id == AGXW_PROFILE_J514S)
-                           ? &asi_dcp_board_j514s
-                           : (AgxwIsJ516cUnifiedOwner(adapter)
-                                  ? &asi_dcp_board_j516c
-                                  : &asi_dcp_board_j813));
+                AgxwIsJ804UnifiedOwner(adapter)
+                    ? &asi_dcp_board_j804
+                    : (AgxwIsJ313UnifiedOwner(adapter)
+                           ? &asi_dcp_board_j313
+                           : (AgxwIsJ514sUnifiedOwner(adapter)
+                                  ? &asi_dcp_board_j514s
+                                  : (AgxwIsJ516cUnifiedOwner(adapter)
+                                         ? &asi_dcp_board_j516c
+                                         : &asi_dcp_board_j813)));
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {

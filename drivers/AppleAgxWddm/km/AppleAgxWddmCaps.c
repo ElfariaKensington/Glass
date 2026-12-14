@@ -671,8 +671,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
 static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     struct agxw_unified_runtime_capabilities *Output)
 {
-    BOOLEAN isJ516c;
-    BOOLEAN isJ313;
+    const struct agxw_hardware_profile *profile;
     BOOLEAN completionOk;
     uint32_t expectedChipId;
     uint32_t expectedGen;
@@ -681,26 +680,31 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     RtlZeroMemory(Output, sizeof(*Output));
     if (!AgxwIsUnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
-    isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
-    isJ313 = AgxwIsJ313UnifiedOwner(Adapter);
-    completionOk = (isJ516c || isJ313)
-        ? (Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
-           Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_V27_D594_IRQ)
-        : (Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
-           Adapter->DisplayScanoutCaps.completion_source ==
-               APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
-    expectedChipId = isJ313
-        ? 0x8103u
-        : (isJ516c
-               ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? 0x6030u : 0x6031u)
-               : 0x8142u);
-    expectedGen = isJ313 ? 13u : (isJ516c ? 15u : 17u);
-    expectedVariant = isJ516c
-        ? ((Adapter->HardwareProfile->id == AGXW_PROFILE_J514S) ? (uint32_t)'S' : (uint32_t)'C')
-        : (uint32_t)'G';
+    profile = AgxwHardwareProfile(Adapter);
+    if (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J704) {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
+    } else if (profile->id == AGXW_PROFILE_J516C || profile->id == AGXW_PROFILE_J514S ||
+               profile->id == AGXW_PROFILE_J313 || profile->id == AGXW_PROFILE_J804) {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_IRQ);
+    } else {
+        completionOk = (Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_V27_D594_IRQ ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                        Adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
+    }
+    expectedChipId = agxw_profile_chip_id(profile);
+    expectedGen = agxw_profile_gpu_generation(profile);
+    expectedVariant = agxw_profile_chip_variant(profile);
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
