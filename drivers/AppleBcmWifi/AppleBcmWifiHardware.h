@@ -160,6 +160,22 @@
 #define APPLE_BCM_WIFI_D11_IOCTL_PHYRESET 0x0008u
 
 /*
+ * [4378] ARM CR4 (0x83e) integrated TCM sizing registers, matching Linux
+ * brcmfmac chip.c:brcmf_chip_tcm_ramsize().
+ */
+#define APPLE_BCM_WIFI_ARMCR4_CAP 0x04u
+#define APPLE_BCM_WIFI_ARMCR4_BANKIDX 0x40u
+#define APPLE_BCM_WIFI_ARMCR4_BANKINFO 0x44u
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_MASK 0x0fu
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_SHIFT 0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_MASK 0xf0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_SHIFT 4u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MASK 0x7fu
+#define APPLE_BCM_WIFI_ARMCR4_BLK_1K_MASK 0x200u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT 8192u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT_1K 1024u
+
+/*
  * [ARCH] Config-space register 0x80 windows a 4 KiB backplane page across
  * BAR0's first 4 KiB: BRCMF_PCIE_BAR0_WINDOW == 0x80 (pcie.c:122), applied by
  * brcmf_pcie_buscore_prep_addr() as `window = addr & ~0xfff; offset = addr &
@@ -237,8 +253,7 @@
  * firmware if the window does not fit -- the constant is a starting point,
  * the checks are what make it safe.
  */
-#define APPLE_BCM_WIFI_4388_RAM_BASE 0x200000u
-#define APPLE_BCM_WIFI_4388_RAM_SIZE 0x2e0000u
+/* APPLE_BCM_WIFI_4388_RAM_BASE / _SIZE are defined in AppleBcmWifiCore.h. */
 
 /* ==========================================================================
  * PCIe2 core registers
@@ -1880,6 +1895,13 @@ VOID AppleBcmWifiHwRingDoorbell(
  * ring targeting the associated AP BSSID. PASSIVE_LEVEL. */
 VOID AppleBcmWifiHwConfigureConnectedLink(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR Bssid[6]);
+
+VOID AppleBcmWifiHwConfigureDonglePreUp(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwConfigureDongle(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwSetConnectedProfile(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Connected);
 
 /* Immediately stop routing TX frames to the unicast flow ring (callable at
  * <= DISPATCH_LEVEL, e.g. from unsolicited disconnect/roam events). */

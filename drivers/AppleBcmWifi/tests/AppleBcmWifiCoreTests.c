@@ -144,6 +144,9 @@ TestFirmwareRamWindowFitsBar2(void)
      * which is why the measurement mattered. */
     CHECK(0x200000u < ramBase + ramSize,
           "a 2 MiB BAR2 would not have held the RAM window");
+    CHECK(0x740000u + 0x1f9000u == 0x939000u &&
+              APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE >= 0x939000u,
+          "the 4387 RAM window ends at 0x939000 inside the 16 MiB BAR2");
 }
 
 /*
@@ -181,6 +184,24 @@ TestChipIdDecode(void)
     CHECK(AppleBcmWifiWifiRevisionLetter(0x10034388u, &letter) == 1 &&
               letter == 'B',
           "revision 3 decodes as BCM4388 B0");
+
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10044387u, &letter) == 1 &&
+              letter == 'C',
+          "BCM4387 revision 4 decodes as C0");
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10034387u, &letter) == 1 &&
+              letter == 'B',
+          "BCM4387 revision 3 decodes as B0");
+
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044387u) == 0x740000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044387u) == 0x1f9000u,
+          "BCM4387 RAM geometry prior is 0x740000/0x1f9000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044388u) == 0x200000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044388u) == 0x2e0000u,
+          "BCM4388 RAM geometry prior is 0x200000/0x2e0000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044300u) == 0u,
+          "an unsupported chip has no RAM geometry");
 }
 
 static void
