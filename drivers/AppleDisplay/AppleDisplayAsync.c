@@ -1464,6 +1464,25 @@ static VOID AppleDisplayRecoverRuntimeEpoch(
             : APPLE_DISPLAY_DCP_CLIENT_IBOOT;
         BootStatus = AppleDisplayRtkitPlatformBoot(
             &Device->DcpPlatform.Rtkit, Device->ActiveFixed120Enabled);
+        if (NT_SUCCESS(BootStatus)) {
+            uint32_t ResolvedRefreshHz = 0;
+            uint32_t SelectedFps =
+                Device->DcpPlatform.Rtkit.SelectedTimingFps16_16;
+            BOOLEAN IomfbOpen = Device->DcpPlatform.Rtkit.IomfbClientOpen;
+
+            /* Boot can fall back to synchronous iBoot even at the same Hz.
+             * WDDM still expects the completion source and timing from Start. */
+            if (Device->D589CompletionProven && !IomfbOpen) {
+                BootStatus = STATUS_DEVICE_NOT_READY;
+            } else if (asi_disp_j414s_select_fixed_refresh(
+                           TRUE, IomfbOpen != FALSE,
+                           Device->ActiveFixed120Enabled != FALSE,
+                           SelectedFps, &ResolvedRefreshHz) != ASI_DISP_OK ||
+                       ResolvedRefreshHz != Device->ActiveRefreshHz ||
+                       SelectedFps != Device->ActiveDcpTimingFps16_16) {
+                BootStatus = STATUS_GRAPHICS_INVALID_FREQUENCY;
+            }
+        }
         if (NT_SUCCESS(BootStatus) &&
             Device->DcpPlatform.Rtkit.IomfbClientOpen) {
             /* Clear ScanoutQuiescing under DcpRuntimeLock only for the probe
