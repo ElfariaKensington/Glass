@@ -186,26 +186,7 @@
  */
 #define NTASI_TAS2764_DVC_CHIP_MAX  0xC9u /* 201, tas2764.h TAS2764_DVC_MAX */
 #define NTASI_TAS2764_DVC_LOCKED    0xC8u /* 200, ~-100 dB: the resting value */
-/*
- * Default safe attenuation floor is 40 (-20 dB) when no digital crossover /
- * excursion filter is compiled in.  When the 2-way Linkwitz-Riley 1600 Hz +
- * 150 Hz woofer subsonic HPF crossover (NTASI_MCA_CROSSOVER_ENABLED=1) is
- * active, a build may lower the floor down to NTASI_TAS2764_DVC_CROSSOVER_MIN
- * (14 == -7.0 dB, matching Asahi's -7 dBFS peak ceiling while keeping the
- * live 48 kHz I/V-sense voice-coil thermal supervisor fully armed).
- */
-#define NTASI_TAS2764_DVC_CROSSOVER_MIN 14u /* 0x0E, -7.0 dB hard limit */
-#ifndef NTASI_TAS2764_DVC_FLOOR
-#define NTASI_TAS2764_DVC_FLOOR     40u   /* 0x28, -20 dB default safe floor */
-#endif
-#if NTASI_TAS2764_DVC_FLOOR < 40u
-#if !defined(NTASI_MCA_CROSSOVER_ENABLED) || !NTASI_MCA_CROSSOVER_ENABLED
-#error "NTASI_TAS2764_DVC_FLOOR < 40 (-20 dB) requires NTASI_MCA_CROSSOVER_ENABLED=1"
-#endif
-#if NTASI_TAS2764_DVC_FLOOR < NTASI_TAS2764_DVC_CROSSOVER_MIN
-#error "NTASI_TAS2764_DVC_FLOOR must be >= 14 (-7.0 dB) even with crossover enabled"
-#endif
-#endif
+#define NTASI_TAS2764_DVC_FLOOR     40u   /* 0x28, -20 dB: never go below this */
 
 /* CHNL_0 analog gain field ceiling for J314/J416/J414: macaudio_j314_cfg
  * .amp_gain == 15 (macaudio.c:1507-1509), i.e. +18.5 dBV. */

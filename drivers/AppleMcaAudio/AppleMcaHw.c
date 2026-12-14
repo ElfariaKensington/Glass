@@ -150,6 +150,13 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
         NTASI_MCA_PS_I2C1,
         NTASI_MCA_PS_I2C3,
     };
+    static const ULONG t6030_chain[] = {
+        NTASI_MCA_T6030_PS_SIO,
+        NTASI_MCA_T6030_PS_AUDIO_P,
+        NTASI_MCA_T6030_PS_SIO_ADMA,
+        NTASI_MCA_T6030_PS_I2C1,
+        NTASI_MCA_T6030_PS_I2C3,
+    };
     static const ULONG t8103_chain[] = {
         NTASI_MCA_T8103_PS_SIO_BUSIF,
         NTASI_MCA_T8103_PS_SIO,
@@ -158,9 +165,11 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
         NTASI_MCA_T8103_PS_I2C1,
         NTASI_MCA_T8103_PS_I2C3,
     };
-    const ULONG *chain = Adapter->IsT8103 ? t8103_chain : j414s_chain;
+    const ULONG *chain = Adapter->IsT8103 ? t8103_chain
+                                          : (Adapter->IsT6030 ? t6030_chain : j414s_chain);
     const ULONG count = Adapter->IsT8103 ? RTL_NUMBER_OF(t8103_chain)
-                                         : RTL_NUMBER_OF(j414s_chain);
+                                         : (Adapter->IsT6030 ? RTL_NUMBER_OF(t6030_chain)
+                                                             : RTL_NUMBER_OF(j414s_chain));
     ULONG i;
 
     for (i = 0; i < count; i++) {
@@ -207,6 +216,12 @@ VOID AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter)
         (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C3);
         (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C1);
         (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_SIO_ADMA);
+        return;
+    }
+    if (Adapter->IsT6030) {
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_I2C3);
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_I2C1);
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T6030_PS_SIO_ADMA);
         return;
     }
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C3);

@@ -7695,10 +7695,13 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
 
         status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes, &primaryWrites);
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
             status = AgxwFlushShadowCopyInQueueLocked(Adapter);
-        else
+            if (!NT_SUCCESS(status))
+                AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
+        } else {
             AgxwDiscardShadowCopyInQueueLocked(Adapter);
+        }
         if (preEpoch != 0u)
             (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, preEpoch);
         {
@@ -8425,15 +8428,21 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         }
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    (VOID)InterlockedExchange(&st->PowerSuspended, 1);
-    if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
-        st->Boot->current_effort != 0u)
-        (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    return STATUS_SUCCESS;
+    {
+        BOOLEAN idle;
+
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
+                InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
+        (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+        if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
+            st->Boot->current_effort != 0u)
+            (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        return idle ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+    }
 }
 
 _Use_decl_annotations_

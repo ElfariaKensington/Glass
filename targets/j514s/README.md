@@ -14,7 +14,7 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 | CPU and interrupts | ✅ `AicHal` with AIC3 and the T6030 MSI bank |
 | CPU frequency | ✅ `AppleCpuFreqPep`, with the P-state ladder from the ADT |
 | Display | ✅ internal display |
-| GPU acceleration | ❌ not yet (`AppleAgxWddm` G15S is in bring-up) |
+| GPU acceleration | ✅ `AppleAgxWddm` (G15S; D3D11, D3D12, Vulkan/Borealis, OpenGL via Zink) |
 | Keyboard and trackpad | ✅ `AppleMtpHid` |
 | Audio | ✅ `AppleMcaAudio` (speakers and microphone) |
 | USB-C | ✅ `AppleTypeC` (T6030 profile) with the inbox xHCI driver |

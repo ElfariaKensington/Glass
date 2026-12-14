@@ -282,7 +282,9 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
 
     /* i2c2 has its own power domain, and it is not in the parent chain the
      * speaker path raises. */
-    status = AppleMcaPmgrRaise(Adapter, NTASI_MCA_PS_I2C2);
+    status = AppleMcaPmgrRaise(
+        Adapter,
+        Adapter->IsT6030 ? NTASI_MCA_T6030_PS_I2C2 : NTASI_MCA_PS_I2C2);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;
         return status;
@@ -299,18 +301,23 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
      * it at 0 to keep the part in reset; the Linux driver drives it to 1 and
      * then waits CS42L84_BOOT_TIME_US before the first transfer.
      */
-    status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                     NTASI_MCA_GPIO_NUB_JACK_RESET, FALSE);
-    if (!NT_SUCCESS(status)) {
-        Adapter->Telemetry.JackStatus = status;
-        return status;
-    }
-    KeStallExecutionProcessor(1000);
-    status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                     NTASI_MCA_GPIO_NUB_JACK_RESET, TRUE);
-    if (!NT_SUCCESS(status)) {
-        Adapter->Telemetry.JackStatus = status;
-        return status;
+    {
+        ULONG jack_reset_pin = Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_NUB_JACK_RESET
+                                                : NTASI_MCA_GPIO_NUB_JACK_RESET;
+
+        status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
+                                         jack_reset_pin, FALSE);
+        if (!NT_SUCCESS(status)) {
+            Adapter->Telemetry.JackStatus = status;
+            return status;
+        }
+        KeStallExecutionProcessor(1000);
+        status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
+                                         jack_reset_pin, TRUE);
+        if (!NT_SUCCESS(status)) {
+            Adapter->Telemetry.JackStatus = status;
+            return status;
+        }
     }
     KeStallExecutionProcessor(NTASI_CS42L84_BOOT_TIME_US);
 
@@ -384,8 +391,11 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
     }
 
     /* Hold the codec in reset again. */
-    (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
-                                  NTASI_MCA_GPIO_NUB_JACK_RESET, FALSE);
+    (VOID)AppleMcaGpioSetOutputOn(
+        Adapter, NTASI_MCA_RES_GPIO_NUB,
+        Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_NUB_JACK_RESET
+                         : NTASI_MCA_GPIO_NUB_JACK_RESET,
+        FALSE);
 
     Adapter->JackReady = FALSE;
     Adapter->JackHeadsetType = NTASI_CS42L84_HS_NONE;

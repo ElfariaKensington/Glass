@@ -863,14 +863,17 @@ static VOID AgxwReleasePageTableShadowLocked(
         (!Shadow->LevelRecorded || Shadow->TableLevel == 0u)) {
         const volatile LONG64 *entries =
             (const volatile LONG64 *)Shadow->HardwareCpuAddress;
+        PVOID deferred_shadows = NULL;
         ULONG e;
 
         for (e = 0u; e < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); e++) {
             uint64_t val = (uint64_t)entries[e];
 
             if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                AgxwShadowUatLeafRefDecAndReleaseLocked(Adapter, val, FALSE);
+                AgxwShadowUatLeafRefDecDeferredLocked(Adapter, val, &deferred_shadows);
         }
+        if (deferred_shadows != NULL)
+            AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, FALSE, TRUE);
     }
     AgxwPageTableTwinOwnerNoteLocked(Adapter, Shadow->OwnerProcess, FALSE);
     AgxwPageTableShadowDiscardBacking(Adapter, Shadow);
@@ -1833,21 +1836,37 @@ ULONG AgxwTwinZeroForNewUseLocked(
         (Adapter->AllocationShadowLookupCount != 0u &&
          (!Twin->LevelRecorded || Twin->TableLevel == 0u)) ? TRUE : FALSE;
     entries = (volatile LONG64 *)Twin->HardwareCpuAddress;
-    for (index = 0u; index < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
-        uint64_t entry = (uint64_t)entries[index];
+    {
+        PVOID deferred_shadows = NULL;
 
-        if ((entry & NTASI_AGX_UAT_PTE_VALID) != 0u) {
-            valid++;
-            entries[index] = 0;
-            if (track_leaf_shadows)
-                AgxwShadowUatLeafRefDecAndReleaseLocked(Adapter, entry, FALSE);
-        } else if (entry != 0u) {
-            entries[index] = 0;
+        for (index = 0u; index < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+            uint64_t entry = (uint64_t)entries[index];
+
+            if ((entry & NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                valid++;
+                entries[index] = 0;
+                if (track_leaf_shadows)
+                    AgxwShadowUatLeafRefDecDeferredLocked(
+                        Adapter, entry, &deferred_shadows);
+            } else if (entry != 0u) {
+                entries[index] = 0;
+            }
+        }
+        if (AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+        KeMemoryBarrier();
+        if (deferred_shadows != NULL) {
+            if (AgxwUsesAgx3Backend(Adapter)) {
+                if (!AgxwPagingGpuDeadLocked(Adapter))
+                    AgxwG17RenderNoteFlushTlb(Adapter);
+            } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+                for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                    Adapter->UserUat.ops.tlbi_asid(
+                        Adapter->UserUat.ops.context, asid + 1u);
+            }
+            AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, FALSE, TRUE);
         }
     }
-    if (AgxwNeedsUatTableClean(Adapter))
-        AgxwCleanDcachePoc(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
-    KeMemoryBarrier();
     Twin->LeafFrameBloom = 0u;
     Twin->LeafSummaryValid = TRUE;
     Twin->TableLevel = Level >= 0 ? (UCHAR)Level : 0u;
@@ -2016,29 +2035,45 @@ static ULONG AgxwTwinFramesUnnameLocked(
              (shadow->LeafFrameBloom & Bloom) == 0u))
             continue;
         entries = (volatile LONG64 *)shadow->HardwareCpuAddress;
-        for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
-            uint64_t value = (uint64_t)entries[entry];
-            uint64_t frame;
+        {
+            PVOID deferred_shadows = NULL;
 
-            if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+                uint64_t value = (uint64_t)entries[entry];
+                uint64_t frame;
+
+                if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u)
+                    continue;
+                frame = AgxwUatEntryFrame(value);
+                if (frame < low || frame > high || AgxwTwinBuildFrameIndex(Frames, Count, frame) < 0)
+                    continue;
+                entries[entry] = 0;
+                if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
+                    Adapter->AllocationShadowLookupCount != 0u)
+                    AgxwShadowUatLeafRefDecDeferredLocked(
+                        Adapter, value, &deferred_shadows);
+                if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
+                    AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                                         1u, 'T', (UCHAR)Event, NULL, 0u, 0u);
+                named++;
+            }
+            if (named == 0u)
                 continue;
-            frame = AgxwUatEntryFrame(value);
-            if (frame < low || frame > high || AgxwTwinBuildFrameIndex(Frames, Count, frame) < 0)
-                continue;
-            entries[entry] = 0;
-            if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
-                Adapter->AllocationShadowLookupCount != 0u)
-                AgxwShadowUatLeafRefDecAndReleaseLocked(Adapter, value, FALSE);
-            if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
-                AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
-                                     1u, 'T', (UCHAR)Event, NULL, 0u, 0u);
-            named++;
+            if (AgxwNeedsUatTableClean(Adapter))
+                AgxwCleanDcachePoc(shadow->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+            KeMemoryBarrier();
+            if (deferred_shadows != NULL) {
+                if (AgxwUsesAgx3Backend(Adapter)) {
+                    if (!AgxwPagingGpuDeadLocked(Adapter))
+                        AgxwG17RenderNoteFlushTlb(Adapter);
+                } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+                    for (ULONG asid = 0u; asid < AGXW_VM_MAX_USER_CONTEXTS; asid++)
+                        Adapter->UserUat.ops.tlbi_asid(
+                            Adapter->UserUat.ops.context, asid + 1u);
+                }
+                AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, FALSE, TRUE);
+            }
         }
-        if (named == 0u)
-            continue;
-        if (AgxwNeedsUatTableClean(Adapter))
-            AgxwCleanDcachePoc(shadow->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
-        KeMemoryBarrier();
         total += named;
         if (Event == AGXW_UNNAME_RECLAIM)
             (VOID)InterlockedExchangeAdd(&Adapter->PagingReclaimNamesInvalidated, (LONG)named);
@@ -3979,9 +4014,9 @@ BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter)
  * Frames[0, FrameCount) is zeroed, and the process of each twin that lost
  * one is marked (detail 27) and the event journalled under Operation. The
  * caller flushes. Returns the entries revoked. DeviceLock held. */
-static ULONG AgxwRevokeFramesLocked(
+static ULONG AgxwRevokeFramesDeferredLocked(
     PAGXW_ADAPTER Adapter, const uint64_t *Frames, ULONG FrameCount,
-    UINT Operation, uint64_t JournalVa)
+    UINT Operation, uint64_t JournalVa, PVOID *DeferredShadows)
 {
     HANDLE marked[16];
     ULONG marked_count = 0u;
@@ -4016,7 +4051,8 @@ static ULONG AgxwRevokeFramesLocked(
             entries[entry] = 0;
             if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                 Adapter->AllocationShadowLookupCount != 0u)
-                AgxwShadowUatLeafRefDecAndReleaseLocked(Adapter, value, FALSE);
+                AgxwShadowUatLeafRefDecDeferredLocked(
+                    Adapter, value, DeferredShadows);
             if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
                 AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                                      1u, 'A', (UCHAR)Operation, NULL, 0u, 0u);
@@ -4069,6 +4105,7 @@ static ULONG AgxwRevokeApertureRangeLocked(
     PAGXW_ADAPTER Adapter, SIZE_T First, SIZE_T Count)
 {
     uint64_t *frames = Adapter->ApertureRevokeFrames;
+    PVOID deferred_shadows = NULL;
     ULONG frame_count = 0u;
     ULONG revoked;
     SIZE_T page;
@@ -4087,9 +4124,10 @@ static ULONG AgxwRevokeApertureRangeLocked(
     if (frame_count == 0u)
         return 0u;
     frame_count = AgxwFramesSortUnique(frames, frame_count);
-    revoked = AgxwRevokeFramesLocked(
+    revoked = AgxwRevokeFramesDeferredLocked(
         Adapter, frames, frame_count,
-        (UINT)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, (uint64_t)First * PAGE_SIZE);
+        (UINT)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, (uint64_t)First * PAGE_SIZE,
+        &deferred_shadows);
     /* Boot 2 (M3; the independent review's M3): the flush is not skipped when
      * nothing was revoked. VidMm may have invalidated the leaves itself (an
      * UPDATE) with its FLUSH_TLB not yet sent; every unmap of mapped pages
@@ -4105,6 +4143,8 @@ static ULONG AgxwRevokeApertureRangeLocked(
             Adapter->UserUat.ops.tlbi_asid(
                 Adapter->UserUat.ops.context, index + 1u);
     }
+    if (deferred_shadows != NULL)
+        AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, FALSE, TRUE);
     (VOID)InterlockedExchangeAdd(&Adapter->PagingRevokedLeaves, (LONG)revoked);
     (VOID)InterlockedOr(
         &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
@@ -4228,6 +4268,7 @@ static BOOLEAN AgxwRangeWalkedInflightLocked(PAGXW_ADAPTER Adapter, SIZE_T First
     pfn_count = AgxwFramesSortUnique(frames, pfn_count);
     if (Adapter->AllocationShadowLookupCount != 0u) {
         BOOLEAN shadow_write_inflight = FALSE;
+        BOOLEAN shadow_overflow = FALSE;
         ULONG spare = (pfn_count < Adapter->AperturePageCount)
                           ? (ULONG)(Adapter->AperturePageCount - pfn_count)
                           : 0u;
@@ -4235,8 +4276,8 @@ static BOOLEAN AgxwRangeWalkedInflightLocked(PAGXW_ADAPTER Adapter, SIZE_T First
         extra_shadow_frames = AgxwCollectShadowBackingFramesForAperturePfnsLocked(
             Adapter, frames, pfn_count,
             spare != 0u ? (frames + pfn_count) : NULL, spare,
-            &shadow_write_inflight);
-        if (shadow_write_inflight)
+            &shadow_write_inflight, &shadow_overflow);
+        if (shadow_write_inflight || shadow_overflow)
             return TRUE;
     }
     for (index = 0u; index < pfn_count; index++)
@@ -4483,40 +4524,42 @@ static NTSTATUS AgxwUnmapApertureSegment(
                 pfns[pfn_count++] = (uint64_t)pfn;
         }
         if (pfn_count != 0u) {
-            BOOLEAN any_shadow_revoked = FALSE;
             BOOLEAN shadow_overflow = FALSE;
             ULONG cursor_bucket = 0u;
 
             pfn_count = AgxwFramesSortUnique(pfns, pfn_count);
             do {
                 uint64_t shadow_revoke[AGXW_SHADOW_REVOKE_BATCH_CAP];
+                PVOID deferred_shadows = NULL;
                 ULONG shadow_revoke_count =
                     AgxwRetireShadowsForUnmappedApertureLocked(
                         Adapter, pfns, pfn_count, shadow_revoke,
-                        RTL_NUMBER_OF(shadow_revoke), &cursor_bucket,
-                        &shadow_overflow);
+                        RTL_NUMBER_OF(shadow_revoke), &deferred_shadows,
+                        &cursor_bucket, &shadow_overflow);
 
                 if (shadow_revoke_count != 0u) {
                     shadow_revoke_count = AgxwFramesSortUnique(
                         shadow_revoke, shadow_revoke_count);
-                    (VOID)AgxwRevokeFramesLocked(
+                    (VOID)AgxwRevokeFramesDeferredLocked(
                         Adapter, shadow_revoke, shadow_revoke_count,
                         (UINT)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT,
-                        (uint64_t)offset * PAGE_SIZE);
-                    any_shadow_revoked = TRUE;
+                        (uint64_t)offset * PAGE_SIZE, &deferred_shadows);
+                    KeMemoryBarrier();
+                    if (AgxwUsesAgx3Backend(Adapter)) {
+                        if (!AgxwPagingGpuDeadLocked(Adapter))
+                            AgxwG17RenderNoteFlushTlb(Adapter);
+                    } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+                        for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++)
+                            Adapter->UserUat.ops.tlbi_asid(
+                                Adapter->UserUat.ops.context, index + 1u);
+                    }
                 }
+                /* Backing pages are freed only AFTER UAT PTE revocation,
+                 * PoC cache clean, and GPU TLB invalidation for this batch. */
+                if (deferred_shadows != NULL)
+                    AgxwShadowReleaseDeferredListLocked(
+                        Adapter, deferred_shadows, TRUE, FALSE);
             } while (shadow_overflow);
-            if (any_shadow_revoked) {
-                KeMemoryBarrier();
-                if (AgxwUsesAgx3Backend(Adapter)) {
-                    if (!AgxwPagingGpuDeadLocked(Adapter))
-                        AgxwG17RenderNoteFlushTlb(Adapter);
-                } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
-                    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++)
-                        Adapter->UserUat.ops.tlbi_asid(
-                            Adapter->UserUat.ops.context, index + 1u);
-                }
-            }
         }
     }
     AgxwApertureSnapshotUnmapLocked(Adapter, offset, pages);

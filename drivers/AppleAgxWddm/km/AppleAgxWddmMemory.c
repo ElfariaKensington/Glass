@@ -2882,8 +2882,10 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     LONG64 cand_before;
     LONG64 skip_before;
 
-    if (Adapter == NULL || Adapter->CpuAuthShadowPageCount == 0u ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    if (Adapter->CpuAuthShadowPageCount == 0u &&
+        (!SyncExplicit || Adapter->NonPrimaryCpuVisibleShadowCount == 0u))
         return STATUS_SUCCESS;
     cand_before = Adapter->AllocationShadowCopyInCandidatePages;
     skip_before = Adapter->AllocationShadowCopyInSameSyncSkips;
@@ -2945,6 +2947,44 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
             if (!NT_SUCCESS(status))
                 return status;
             idx = run_end;
+        }
+    }
+    if (SyncExplicit && Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
+        Adapter->AllocationShadowLookupBuckets != NULL &&
+        Adapter->AllocationShadowLookupCapacity != 0u) {
+        ULONG bucket;
+
+        for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
+             bucket++) {
+            PAGXW_SHADOW_LOOKUP_ENTRY entry;
+
+            for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+                 entry != NULL; entry = entry->Next) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD r =
+                    (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+                PAGXW_ALLOCATION a = entry->Allocation;
+                NTSTATUS status;
+
+                if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
+                    InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
+                    r->State != 2u || r->Page.bound == 0u ||
+                    r->Page.cpu_authoritative != 0u ||
+                    !AgxwCpuAuthShadowEligible(a))
+                    continue;
+                if (VmId != 0u && a->Plan.shareable == 0u) {
+                    if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
+                        a->OwnerVmId != VmId)
+                        continue;
+                    if (submit_kmd_process != NULL &&
+                        a->OwnerKmdProcess != NULL &&
+                        a->OwnerKmdProcess != submit_kmd_process)
+                        continue;
+                }
+                status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, a, r->PageIndex, 1u);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
         }
     }
     {
@@ -3046,9 +3086,19 @@ VOID AgxwShadowUatLeafRefIncLocked(
     }
 }
 
+static VOID AgxwShadowDeferReleaseRecordLocked(
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record, PVOID *DeferredHead)
+{
+    if (Record == NULL || DeferredHead == NULL || Record->DeferredReleasePending)
+        return;
+    Record->DeferredReleasePending = TRUE;
+    Record->DeferredReleaseNext = (PAGXW_ALLOCATION_FALLBACK_RECORD)*DeferredHead;
+    *DeferredHead = Record;
+}
+
 _Use_decl_annotations_
-VOID AgxwShadowUatLeafRefDecAndReleaseLocked(
-    PAGXW_ADAPTER Adapter, uint64_t Pte, BOOLEAN AllowCopyBack)
+VOID AgxwShadowUatLeafRefDecDeferredLocked(
+    PAGXW_ADAPTER Adapter, uint64_t Pte, PVOID *DeferredHead)
 {
     uint64_t pa;
     ULONG bucket;
@@ -3074,12 +3124,34 @@ VOID AgxwShadowUatLeafRefDecAndReleaseLocked(
                 if (rec->UatLeafRefCount == 0u &&
                     entry->Allocation != NULL &&
                     !AgxwAllocationOwnsCanonicalBacking(entry->Allocation)) {
-                    AgxwReleaseOneShadowRecordLocked(
-                        Adapter, rec, AllowCopyBack);
+                    AgxwShadowDeferReleaseRecordLocked(rec, DeferredHead);
                 }
             }
         }
         entry = next;
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwShadowReleaseDeferredListLocked(
+    PAGXW_ADAPTER Adapter, PVOID DeferredHead, BOOLEAN AllowCopyBack,
+    BOOLEAN RequireZeroLeafRef)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+        (PAGXW_ALLOCATION_FALLBACK_RECORD)DeferredHead;
+
+    while (rec != NULL) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD next = rec->DeferredReleaseNext;
+
+        rec->DeferredReleaseNext = NULL;
+        rec->DeferredReleasePending = FALSE;
+        if (Adapter != NULL && rec->State == 2u &&
+            (!RequireZeroLeafRef || rec->UatLeafRefCount == 0u) &&
+            rec->Allocation != NULL &&
+            !AgxwAllocationOwnsCanonicalBacking(rec->Allocation)) {
+            AgxwReleaseOneShadowRecordLocked(Adapter, rec, AllowCopyBack);
+        }
+        rec = next;
     }
 }
 
@@ -3090,7 +3162,8 @@ ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
     ULONG PfnCount,
     uint64_t *OutFrames,
     ULONG OutCapacity,
-    PBOOLEAN AnyWriteInflightOut)
+    PBOOLEAN AnyWriteInflightOut,
+    PBOOLEAN OverflowOut)
 {
     ULONG bucket;
     ULONG visited = 0u;
@@ -3101,6 +3174,8 @@ ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
 
     if (AnyWriteInflightOut != NULL)
         *AnyWriteInflightOut = FALSE;
+    if (OverflowOut != NULL)
+        *OverflowOut = FALSE;
     if (Adapter == NULL || SortedPfns == NULL || PfnCount == 0u ||
         Adapter->AllocationShadowLookupCount == 0u ||
         Adapter->AllocationShadowLookupBuckets == NULL ||
@@ -3146,8 +3221,12 @@ ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
                     *AnyWriteInflightOut = TRUE;
                 return count;
             }
-            if (rec->UatLeafRefCount != 0u && OutFrames != NULL &&
-                count < OutCapacity) {
+            if (rec->UatLeafRefCount != 0u) {
+                if (OutFrames == NULL || count >= OutCapacity) {
+                    if (OverflowOut != NULL)
+                        *OverflowOut = TRUE;
+                    return count;
+                }
                 OutFrames[count++] =
                     entry->PhysicalAddress >> NTASI_AGX_UAT_PAGE_BITS;
             }
@@ -3163,6 +3242,7 @@ ULONG AgxwRetireShadowsForUnmappedApertureLocked(
     ULONG PfnCount,
     uint64_t *RevokeFramesOut,
     ULONG RevokeFramesCapacity,
+    PVOID *DeferredReleaseHead,
     PULONG CursorBucket,
     PBOOLEAN RevokeOverflowOut)
 {
@@ -3253,8 +3333,12 @@ ULONG AgxwRetireShadowsForUnmappedApertureLocked(
                     (revoke_count == 0u ||
                      RevokeFramesOut[revoke_count - 1u] != backing_frame))
                     RevokeFramesOut[revoke_count++] = backing_frame;
+                /* Defer backing release until caller has cleared UAT PTEs,
+                 * cleaned them to PoC, and invalidated GPU TLBs. */
+                AgxwShadowDeferReleaseRecordLocked(rec, DeferredReleaseHead);
+            } else {
+                AgxwReleaseOneShadowRecordLocked(Adapter, rec, TRUE);
             }
-            AgxwReleaseOneShadowRecordLocked(Adapter, rec, TRUE);
             entry = next;
         }
     }

@@ -601,23 +601,10 @@ uint8_t ntasi_spksafe_gain_to_dvc(ntasi_fx_t gain_db, uint8_t base_dvc)
  */
 #define NTASI_SPKSAFE_DVC_LOCKED 0xC8u
 #define NTASI_SPKSAFE_DVC_CHIP_MAX 0xC9u
-/* NTASI_TAS2764_DVC_FLOOR: default -20 dB (40), or down to -7.0 dB (14) ONLY
- * when NTASI_MCA_CROSSOVER_ENABLED=1 compiles in the 2-way LR4 crossover and
- * woofer subsonic HPF.  Cross-checked against AppleTas2764Core.h by a host
- * test. */
-#ifdef NTASI_TAS2764_DVC_FLOOR
-#if NTASI_TAS2764_DVC_FLOOR < 40u
-#if !defined(NTASI_MCA_CROSSOVER_ENABLED) || !NTASI_MCA_CROSSOVER_ENABLED
-#error "NTASI_TAS2764_DVC_FLOOR < 40 (-20 dB) requires NTASI_MCA_CROSSOVER_ENABLED=1"
-#endif
-#if NTASI_TAS2764_DVC_FLOOR < 14u
-#error "NTASI_TAS2764_DVC_FLOOR must be >= 14 (-7.0 dB) even with crossover enabled"
-#endif
-#endif
-#define NTASI_SPKSAFE_DVC_FLOOR NTASI_TAS2764_DVC_FLOOR
-#else
+/* NTASI_TAS2764_DVC_FLOOR: -20 dB, the loudest this hardware may ever rest at.
+ * Repeated here for the same reason as the two above, and cross-checked by a
+ * host test. */
 #define NTASI_SPKSAFE_DVC_FLOOR 40u
-#endif
 
 /* INT_LTCH0 bits that are genuine faults.  Bit 3 is "limiter active", which is
  * the part doing its job, not a failure. */

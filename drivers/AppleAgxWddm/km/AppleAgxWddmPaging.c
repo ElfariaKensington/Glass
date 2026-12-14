@@ -2418,6 +2418,7 @@ static NTSTATUS AgxwUpdatePageTable(
                 canonical_page[index] = 0;
         }
     }
+    PVOID deferred_shadows = NULL;
     {
         const BOOLEAN track_leaf_shadows =
             (Update->PageTableLevel == 0u &&
@@ -2455,8 +2456,8 @@ static NTSTATUS AgxwUpdatePageTable(
                     if (new_valid_entry)
                         AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
                     if (old_valid)
-                        AgxwShadowUatLeafRefDecAndReleaseLocked(
-                            Adapter, old_hw, TRUE);
+                        AgxwShadowUatLeafRefDecDeferredLocked(
+                            Adapter, old_hw, &deferred_shadows);
                 }
             }
             /* Part 6 (C71): VidMm's page and the twin agree here again. */
@@ -2562,6 +2563,8 @@ static NTSTATUS AgxwUpdatePageTable(
                 AgxwG17RenderNoteFlushTlb(Adapter);
         }
     }
+    if (deferred_shadows != NULL)
+        AgxwShadowReleaseDeferredListLocked(Adapter, deferred_shadows, TRUE, TRUE);
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -2785,6 +2788,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
         const BOOLEAN track_leaf_shadows =
             (level == 0u && Adapter->AllocationShadowLookupCount != 0u)
                 ? TRUE : FALSE;
+        PVOID drop_deferred_shadows = NULL;
 
         for (index = 0; index < count; index++) {
             uint64_t old_hw;
@@ -2798,25 +2802,28 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
             if ((old_hw & NTASI_AGX_UAT_PTE_VALID) != 0u) {
                 changed_valid++;
                 if (track_leaf_shadows)
-                    AgxwShadowUatLeafRefDecAndReleaseLocked(
-                        Adapter, old_hw, TRUE);
+                    AgxwShadowUatLeafRefDecDeferredLocked(
+                        Adapter, old_hw, &drop_deferred_shadows);
             }
         }
+        if (count != 0u && AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc((const VOID *)hardware,
+                               (SIZE_T)count * sizeof(uint64_t));
+        KeMemoryBarrier();
+        if (base_known)
+            AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va + destination * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                                 count, 'D', (UCHAR)flags, NULL, skip_first, skip_count);
+        /* Boot 2 (M3): the drop's change ends with the invalidate. */
+        AgxwBumpUatMutationGenerationLocked(Adapter);
+        if (changed_valid != 0u || mirror_rebuild)
+            AgxwPagingChangeEndLocked(
+                Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
+                changed_valid != 0u ? changed_valid : 1u,
+                (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, level, va);
+        if (drop_deferred_shadows != NULL)
+            AgxwShadowReleaseDeferredListLocked(
+                Adapter, drop_deferred_shadows, TRUE, TRUE);
     }
-    if (count != 0u && AgxwNeedsUatTableClean(Adapter))
-        AgxwCleanDcachePoc((const VOID *)hardware,
-                           (SIZE_T)count * sizeof(uint64_t));
-    KeMemoryBarrier();
-    if (base_known)
-        AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va + destination * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
-                             count, 'D', (UCHAR)flags, NULL, skip_first, skip_count);
-    /* Boot 2 (M3): the drop's change ends with the invalidate. */
-    AgxwBumpUatMutationGenerationLocked(Adapter);
-    if (changed_valid != 0u || mirror_rebuild)
-        AgxwPagingChangeEndLocked(
-            Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
-            changed_valid != 0u ? changed_valid : 1u,
-            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, level, va);
     if (level != 0u) {
         /* A directory entry's subtree is not a provable span; the driver's
          * own leaves under it are re-asserted (security fix 1c). */
@@ -4022,6 +4029,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             const BOOLEAN track_leaf_shadows =
                 (source->TableLevel == 0u &&
                  Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
+            PVOID copy_deferred_shadows = NULL;
 
             for (index = 0u; index < (ULONG)count; index++) {
                 uint64_t old_hw;
@@ -4054,8 +4062,8 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                         if (new_valid_entry)
                             AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
                         if (old_valid)
-                            AgxwShadowUatLeafRefDecAndReleaseLocked(
-                                Adapter, old_hw, TRUE);
+                            AgxwShadowUatLeafRefDecDeferredLocked(
+                                Adapter, old_hw, &copy_deferred_shadows);
                     }
                 }
                 AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
@@ -4065,33 +4073,36 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 if (new_valid_entry)
                     destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(new_hw));
             }
-        }
-        destination->LeafInitialUnit = 0u;
-        if (count != 0u && AgxwNeedsUatTableClean(Adapter))
-            AgxwCleanDcachePoc((const VOID *)to,
-                               (SIZE_T)count * sizeof(uint64_t));
-        KeMemoryBarrier();
-        if (source->TableLevel == 0u)
-            AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,
-                                 'C', 0u, staged, skip_first, skip_count);
-        /* Boot 2 (M3): the COPY's change ends with the invalidate. */
-        AgxwBumpUatMutationGenerationLocked(Adapter);
-        AgxwPagingChangeEndLocked(
-            Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,
-            (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel,
-            (uint64_t)r->DstPageTableAddress);
-        if (changed_valid == 0u && new_valid != 0u && AgxwUsesAgx3Backend(Adapter)) {
-            uint32_t active_context = 0u;
-            BOOLEAN needs_flush =
-                (destination->OwnerProcess == NULL) ||
-                AgxwG17RenderProcessPublishedLocked(Adapter, destination->OwnerProcess, &active_context);
-            if (needs_flush && !AgxwPagingGpuDeadLocked(Adapter)) {
-                KeMemoryBarrier();
-                if (destination->OwnerProcess != NULL && active_context != 0u)
-                    AgxwG17RenderFlushAsidLocked(Adapter, active_context);
-                else
-                    AgxwG17RenderNoteFlushTlb(Adapter);
+            destination->LeafInitialUnit = 0u;
+            if (count != 0u && AgxwNeedsUatTableClean(Adapter))
+                AgxwCleanDcachePoc((const VOID *)to,
+                                   (SIZE_T)count * sizeof(uint64_t));
+            KeMemoryBarrier();
+            if (source->TableLevel == 0u)
+                AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,
+                                     'C', 0u, staged, skip_first, skip_count);
+            /* Boot 2 (M3): the COPY's change ends with the invalidate. */
+            AgxwBumpUatMutationGenerationLocked(Adapter);
+            AgxwPagingChangeEndLocked(
+                Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,
+                (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel,
+                (uint64_t)r->DstPageTableAddress);
+            if (changed_valid == 0u && new_valid != 0u && AgxwUsesAgx3Backend(Adapter)) {
+                uint32_t active_context = 0u;
+                BOOLEAN needs_flush =
+                    (destination->OwnerProcess == NULL) ||
+                    AgxwG17RenderProcessPublishedLocked(Adapter, destination->OwnerProcess, &active_context);
+                if (needs_flush && !AgxwPagingGpuDeadLocked(Adapter)) {
+                    KeMemoryBarrier();
+                    if (destination->OwnerProcess != NULL && active_context != 0u)
+                        AgxwG17RenderFlushAsidLocked(Adapter, active_context);
+                    else
+                        AgxwG17RenderNoteFlushTlb(Adapter);
+                }
             }
+            if (copy_deferred_shadows != NULL)
+                AgxwShadowReleaseDeferredListLocked(
+                    Adapter, copy_deferred_shadows, TRUE, TRUE);
         }
         if (skip_count != 0u)
             AgxwG17RenderNoteLeafSkip(Adapter, owner, skip_count, skip_valid, first_va);
@@ -4924,6 +4935,9 @@ NTSTATUS AgxwBuildPagingBuffer(
                     AgxwDisplayApertureRemovalState(adapter) == 3) {
                     break;
                 }
+                /* Re-kick removal on each pass in case a concurrent DIRQL flip
+                 * retired a surface slot after the previous scan completed. */
+                AgxwDisplayRequestApertureRemoval(adapter);
                 AgxwPagingUnlock(adapter);
                 paging_lock_held = FALSE;
                 AgxwDisplayWaitApertureRemoval(adapter, -10000ll);

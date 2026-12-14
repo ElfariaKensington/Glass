@@ -310,7 +310,8 @@ static VOID AppleMcaReadAcpiRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     Adapter->AcpiRenderOptIn = FALSE;
     Adapter->AcpiSharedSpeakerResources = FALSE;
     Adapter->PmgrWindowBaseOffset = NTASI_MCA_PMGR_WINDOW_OFFSET;
-    Adapter->NcoRefHz = NTASI_MCA_NCO_REF_HZ;
+    Adapter->PmgrWindowBaseFromAcpi = FALSE;
+    Adapter->NcoRefHz = 0u;
 
     if (Adapter->Device == NULL)
         return;
@@ -351,21 +352,14 @@ static VOID AppleMcaReadAcpiRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
                                       "ntasp,pmgr-window-offset",
                                       &dsd_u32) == NTASI_AGX_DSD_OK) {
         Adapter->PmgrWindowBaseOffset = dsd_u32;
+        Adapter->PmgrWindowBaseFromAcpi = TRUE;
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
                                       "ntasp,nco-ref-hz",
                                       &dsd_u32) == NTASI_AGX_DSD_OK &&
         dsd_u32 != 0u) {
-#if defined(NTASI_TARGET_J514S) && NTASI_TARGET_J514S
-        /* Guard against older J514s Mu SSDTs that still carried J414s's
-         * 1068 MHz constant; T6030 NCO reference clock is 900 MHz. */
-        if (dsd_u32 != NTASI_NCO_J414S_REF_HZ) {
-            Adapter->NcoRefHz = dsd_u32;
-        }
-#else
         Adapter->NcoRefHz = dsd_u32;
-#endif
     }
 
     if (ntasi_agx_dsd_parse_named_u32(output->Argument, arg_bytes, output->Count,
@@ -755,6 +749,22 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
     Adapter->IsT8103 = (Adapter->AcpiSocId == 0x8103u ||
                          Adapter->AdtChipId == 0x8103u || Adapter->ClusterCount == 6u)
                            ? TRUE : FALSE;
+    Adapter->IsT6030 = (!Adapter->IsT8103 &&
+                         (Adapter->AcpiSocId == 0x6030u ||
+                          Adapter->AdtChipId == 0x6030u))
+                           ? TRUE : FALSE;
+    if (Adapter->IsT6030) {
+        if (!Adapter->PmgrWindowBaseFromAcpi)
+            Adapter->PmgrWindowBaseOffset = NTASI_MCA_T6030_PMGR_WINDOW_OFFSET;
+        /* Guard against older J514s SSDTs carrying the J414s 1068 MHz value;
+         * T6030 NCO reference clock is 900 MHz. */
+        if (Adapter->NcoRefHz == 0u ||
+            Adapter->NcoRefHz == NTASI_NCO_J414S_REF_HZ) {
+            Adapter->NcoRefHz = NTASI_MCA_T6030_NCO_REF_HZ;
+        }
+    } else if (!Adapter->IsT8103 && Adapter->NcoRefHz == 0u) {
+        Adapter->NcoRefHz = NTASI_MCA_NCO_REF_HZ;
+    }
     /* The old J313 SSDT supplied adjacent placeholder pages. Require the
      * corrected table and the corresponding shared, translated apertures. */
     if (Adapter->IsT8103) {

@@ -35,7 +35,6 @@
 #include "AppleCs42l84Core.h"
 #include "AppleMcaCaptureCore.h"
 #include "AppleMcaCore.h"
-#include "AppleMcaCrossoverCore.h"
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
@@ -82,41 +81,36 @@
 #define NTASI_MCA_RES_MAX          12u
 
 /* pmgr_east power-state register offsets (docs section 2). */
-#if defined(NTASI_TARGET_J514S) && NTASI_TARGET_J514S
-/* T6030 (J514s) PMGR PS offsets from 0x350700000 (verified from live ADT). */
-#define NTASI_MCA_PS_SIO       0x1B8u
-#define NTASI_MCA_PS_I2C1      0x1F8u
-#define NTASI_MCA_PS_I2C2      0x200u
-#define NTASI_MCA_PS_I2C3      0x208u
-#define NTASI_MCA_PS_AUDIO_P   0x248u
-#define NTASI_MCA_PS_SIO_ADMA  0x2D8u
-#define NTASI_MCA_PS_MCA0      0x308u
-#define NTASI_MCA_PS_MCA1      0x388u
-#define NTASI_MCA_PS_MCA2      0x390u
-#define NTASI_MCA_PS_MCA3_UNUSED 0x398u
-#define NTASI_MCA_PMGR_WINDOW_OFFSET 0x1F8u
-/* T6030 (J514s) NCO reference clock is 900 MHz (measured 40,450 Hz sense rate
- * under the J414s 1,068 MHz assumption: 48000 * 900 / 1068 = 40449.4 Hz). */
-#define NTASI_MCA_NCO_REF_HZ         900000000u
-#else
-#define NTASI_MCA_PS_SIO       0x1C0u
-#define NTASI_MCA_PS_I2C1      0x208u
-#define NTASI_MCA_PS_I2C2      0x210u
-#define NTASI_MCA_PS_I2C3      0x218u
-#define NTASI_MCA_PS_AUDIO_P   0x270u
-#define NTASI_MCA_PS_SIO_ADMA  0x278u
-#define NTASI_MCA_PS_MCA0      0x398u
-#define NTASI_MCA_PS_MCA1      0x3A0u
-#define NTASI_MCA_PS_MCA2      0x3A8u
+#define NTASI_MCA_PS_SIO             0x1C0u
+#define NTASI_MCA_PS_I2C1            0x208u
+#define NTASI_MCA_PS_I2C2            0x210u
+#define NTASI_MCA_PS_I2C3            0x218u
+#define NTASI_MCA_PS_AUDIO_P         0x270u
+#define NTASI_MCA_PS_SIO_ADMA        0x278u
+#define NTASI_MCA_PS_MCA0            0x398u
+#define NTASI_MCA_PS_MCA1            0x3A0u
+#define NTASI_MCA_PS_MCA2            0x3A8u
 /*
  * ps_mca3 exists in the PMGR register map but the live ADT instantiates only
  * mca0/mca1/mca2 on this machine: there is no fourth cluster to power.  The
  * offset is recorded so nobody re-derives it, and is deliberately never used.
  */
-#define NTASI_MCA_PS_MCA3_UNUSED 0x3B0u
+#define NTASI_MCA_PS_MCA3_UNUSED     0x3B0u
 #define NTASI_MCA_PMGR_WINDOW_OFFSET 0u
 #define NTASI_MCA_NCO_REF_HZ         NTASI_NCO_J414S_REF_HZ
-#endif
+
+/* T6030 (J514s) PMGR offsets from 0x350700000 and 900 MHz NCO ref clock. */
+#define NTASI_MCA_T6030_PS_SIO             0x1B8u
+#define NTASI_MCA_T6030_PS_I2C1            0x1F8u
+#define NTASI_MCA_T6030_PS_I2C2            0x200u
+#define NTASI_MCA_T6030_PS_I2C3            0x208u
+#define NTASI_MCA_T6030_PS_AUDIO_P         0x248u
+#define NTASI_MCA_T6030_PS_SIO_ADMA        0x2D8u
+#define NTASI_MCA_T6030_PS_MCA0            0x308u
+#define NTASI_MCA_T6030_PS_MCA1            0x388u
+#define NTASI_MCA_T6030_PS_MCA2            0x390u
+#define NTASI_MCA_T6030_PMGR_WINDOW_OFFSET 0x1F8u
+#define NTASI_MCA_T6030_NCO_REF_HZ         900000000u
 
 /* T8103 (J313) PMGR offsets from pmgr reg[0] = 0x23b700000 (live IODeviceTree). */
 #define NTASI_MCA_T8103_PS_SIO_BUSIF 0x01C0u
@@ -150,17 +144,10 @@
 /* m1n1 pmgr.c polls for the state change with a generous timeout. */
 #define NTASI_MCA_PMGR_TIMEOUT_US      10000u
 
-#if defined(NTASI_TARGET_J514S) && NTASI_TARGET_J514S
-/* J514s (T6030) GPIO pins verified from live ADT (i2c1/i2c2 function-reset/interrupts). */
-#define NTASI_MCA_GPIO_SPEAKER_SDZ    171u
-#define NTASI_MCA_GPIO_SPEAKER_IRQ    195u
-#define NTASI_MCA_GPIO_JACK_IRQ       196u
-#define NTASI_MCA_GPIO_NUB_JACK_RESET 21u
-#else
 /* J414s GPIO pins on pinctrl_ap (t602x-j414-j416.dtsi:58-90). */
-#define NTASI_MCA_GPIO_SPEAKER_SDZ 57u
-#define NTASI_MCA_GPIO_SPEAKER_IRQ 58u
-#define NTASI_MCA_GPIO_JACK_IRQ    59u
+#define NTASI_MCA_GPIO_SPEAKER_SDZ       57u
+#define NTASI_MCA_GPIO_SPEAKER_IRQ       58u
+#define NTASI_MCA_GPIO_JACK_IRQ          59u
 /*
  * The CS42L84's reset line is on the OTHER pin controller.  J414s overrides
  * the J314 value: `reset-gpios = <&pinctrl_nub 8>` (t602x-j414-j416.dtsi:87-90;
@@ -168,8 +155,13 @@
  * function-reset on the codec node to nub GPIO 8.  Driving pin 8 of
  * pinctrl_ap instead would reset something else entirely.
  */
-#define NTASI_MCA_GPIO_NUB_JACK_RESET 8u
-#endif
+#define NTASI_MCA_GPIO_NUB_JACK_RESET    8u
+
+/* J514s (T6030) GPIO pins from live ADT (i2c1/i2c2 function-reset/interrupts). */
+#define NTASI_MCA_T6030_GPIO_SPEAKER_SDZ    171u
+#define NTASI_MCA_T6030_GPIO_SPEAKER_IRQ    195u
+#define NTASI_MCA_T6030_GPIO_JACK_IRQ       196u
+#define NTASI_MCA_T6030_GPIO_NUB_JACK_RESET 21u
 /* DT startup-delay-us on the SDZ regulator, plus tas2764.c's own 1-2 ms. */
 #define NTASI_MCA_SDZ_SETTLE_US  5000u
 #define NTASI_MCA_RESET_SETTLE_US 2000u
@@ -391,9 +383,6 @@ typedef struct _NTASI_MCA_RENDER {
     /* How many periods have been handed to the controller.  Used to decide
      * how far ahead of the hardware the refill is allowed to get. */
     ULONG64 PeriodsQueued;
-
-    /* Per-stream 2-way LR4 crossover + woofer subsonic HPF state. */
-    struct ntasi_mca_crossover_state Crossover;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
 
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
@@ -406,8 +395,10 @@ typedef struct _NTASI_MCA_ADAPTER {
 
     ULONG               ClusterCount;
     ULONG               PmgrWindowBaseOffset;
+    BOOLEAN             PmgrWindowBaseFromAcpi;
     ULONG64             NcoRefHz;
     BOOLEAN             IsT8103;
+    BOOLEAN             IsT6030;
     ULONG               AcpiSocId;
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];

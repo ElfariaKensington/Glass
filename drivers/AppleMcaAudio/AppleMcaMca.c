@@ -123,6 +123,14 @@ static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
         default: return 0;
         }
     }
+    if (Adapter->IsT6030) {
+        switch (Cluster) {
+        case 0: return NTASI_MCA_T6030_PS_MCA0;
+        case 1: return NTASI_MCA_T6030_PS_MCA1;
+        case 2: return NTASI_MCA_T6030_PS_MCA2;
+        default: return 0;
+        }
+    }
     switch (Cluster) {
     case 0: return NTASI_MCA_PS_MCA0;
     case 1: return NTASI_MCA_PS_MCA1;
@@ -341,17 +349,18 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
          * device start, and clocks alone carry no audio.
          */
         /*
-         * Port routing (mca_be_startup): on MacBook Pro 14" (J314/J414/J514),
-         * frontend cluster 0 (mca0 TXA0/RXA0) drives BOTH backend ports --
-         * port 0 (left 3 amps on i2c1) and port 1 (right 3 amps on i2c3) --
-         * using frontend 0's TXA data and bit/frame clocks.  Routing port 1
-         * to cluster 1's own idle TXA(1) leaves the right speakers silent.
+         * Port routing (mca_be_startup): on T8103 (J313), use cluster `cl`
+         * directly (`NTASI_MCA_T8103_SPEAKER_CLUSTER`). On MacBook Pro 14"
+         * (J314/J414/J514), frontend cluster 0 (mca0 TXA0/RXA0) drives BOTH
+         * backend ports (port 0 left 3 amps, port 1 right 3 amps).
          */
-        if (ntasi_mca_port_data_sel_txa(NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
-                                        &data_sel) != NTASI_MCA_OK ||
-            ntasi_mca_port_clock_sel(NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
-                                     &clock_sel) != NTASI_MCA_OK)
-            return STATUS_INVALID_PARAMETER;
+        {
+            ULONG fe_cl = Adapter->IsT8103 ? cl : NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT;
+
+            if (ntasi_mca_port_data_sel_txa(fe_cl, &data_sel) != NTASI_MCA_OK ||
+                ntasi_mca_port_clock_sel(fe_cl, &clock_sel) != NTASI_MCA_OK)
+                return STATUS_INVALID_PARAMETER;
+        }
 
         {
             ntasi_mca_render_write disconnect;

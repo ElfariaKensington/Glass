@@ -6281,20 +6281,22 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                            "stage=d0-reentry resumed live BCM4388 BT transport "
                            "(rti=%lu)\n",
                            rtiStatus);
+                    return STATUS_SUCCESS;
                 } else {
                     InterlockedExchange(&context->BarGateClosed, 1);
                     BT_LOG(DPFLTR_WARNING_LEVEL,
                            "stage=d0-reentry controller RTI not live after D3 "
                            "(rti=0x%lx); keeping BAR gate closed\n",
                            rtiStatus);
+                    return STATUS_DEVICE_NOT_READY;
                 }
             } else {
                 BT_LOG(DPFLTR_WARNING_LEVEL,
                        "stage=d0-reentry function/decode unavailable after D3 "
                        "(0x%x); keeping BAR gate closed\n",
                        presentStatus);
+                return presentStatus;
             }
-            return STATUS_SUCCESS;
         }
         /*
          * A D0 exit/entry cycle with no intervening ReleaseHardware. The

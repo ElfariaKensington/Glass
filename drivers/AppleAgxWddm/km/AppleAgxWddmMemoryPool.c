@@ -2195,6 +2195,7 @@ static VOID AgxwShadowCopyWorkerProc(_In_ PVOID Context)
         if (InterlockedDecrement(&w->Remaining) == 0)
             (VOID)KeSetEvent(&w->DoneEvent, IO_NO_INCREMENT, FALSE);
     }
+    (VOID)KeSetEvent(&w->ExitedEvents[idx], IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -2229,6 +2230,7 @@ static VOID AgxwShadowCopyWorkersStart(PAGXW_ADAPTER Adapter)
         NTSTATUS st;
 
         KeInitializeEvent(&w->WakeEvents[i], SynchronizationEvent, FALSE);
+        KeInitializeEvent(&w->ExitedEvents[i], NotificationEvent, FALSE);
         w->Ctx[i].Workers = w;
         w->Ctx[i].Index = i;
         InitializeObjectAttributes(&attrs, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -2240,9 +2242,24 @@ static VOID AgxwShadowCopyWorkersStart(PAGXW_ADAPTER Adapter)
                                        KernelMode, (PVOID *)&thread, NULL);
         (VOID)ZwClose(handle);
         if (!NT_SUCCESS(st)) {
+            /* Signal Stop and drain thread i (via its ExitedEvents[i]) plus
+             * every earlier helper before freeing w so no worker can touch
+             * freed memory and w is never published with Stop == 1. */
             (VOID)InterlockedExchange(&w->Stop, 1);
-            (VOID)KeSetEvent(&w->WakeEvents[i], IO_NO_INCREMENT, FALSE);
-            break;
+            for (ULONG j = 0u; j <= i; j++)
+                (VOID)KeSetEvent(&w->WakeEvents[j], IO_NO_INCREMENT, FALSE);
+            (VOID)KeWaitForSingleObject(&w->ExitedEvents[i], Executive,
+                                        KernelMode, FALSE, NULL);
+            for (ULONG j = 0u; j < created; j++) {
+                if (w->Threads[j] != NULL) {
+                    (VOID)KeWaitForSingleObject(w->Threads[j], Executive,
+                                                KernelMode, FALSE, NULL);
+                    ObDereferenceObject(w->Threads[j]);
+                    w->Threads[j] = NULL;
+                }
+            }
+            ExFreePoolWithTag(w, AGXW_ALLOCATION_SHADOW_META_TAG);
+            return;
         }
         w->Threads[i] = thread;
         created++;

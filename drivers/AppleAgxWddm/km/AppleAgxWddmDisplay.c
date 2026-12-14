@@ -4753,7 +4753,7 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
                             surface->Handle, &retired);
                         if (retired == 0u)
                             lost = TRUE;
-                    } else {
+                    } else if (handoff_swap_id != 0u) {
                         Adapter->DisplayPendingPresent.SwapId = handoff_swap_id;
                         Adapter->DisplayPendingPresent.Surface = NULL;
                         Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart = 0;
@@ -4767,9 +4767,18 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
                             &Adapter->DisplayPresentSubmitting, 0);
                         deferred = TRUE;
                         continue;
+                    } else {
+                        (VOID)InterlockedExchange(&Adapter->DisplayPresentSubmitting, 0);
+                        lost = TRUE;
                     }
                 } else {
                     (VOID)InterlockedExchange(&Adapter->DisplayPresentSubmitting, 0);
+                    if (handoff_status == STATUS_GRAPHICS_PRESENT_OCCLUDED) {
+                        /* Panel is powered off or source is occluded: defer
+                         * without permanently poisoning DisplayPathLost = 1. */
+                        deferred = TRUE;
+                        continue;
+                    }
                     lost = TRUE;
                 }
             } else {

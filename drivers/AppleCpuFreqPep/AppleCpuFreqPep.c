@@ -34,12 +34,6 @@ static const GUID kAppleSmcInterfaceGuid = {
     { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
 };
 
-/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
-static const GUID kConsoleDisplayStateGuid = {
-    0x6fe69556u, 0x704au, 0x47a0u,
-    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
-};
-
 #define APPLE_PEP_DPM_LOW_POWER_EPOCH 0x18u
 typedef struct _APPLE_PEP_LOW_POWER_EPOCH {
     BOOLEAN LowPowerEpoch;
@@ -90,9 +84,7 @@ static volatile LONG gSmcPolls = 0;
 static volatile LONG gSmcConnected = 0;
 static volatile LONG gThermalThrottleEvents = 0;
 static volatile LONG gLowPowerEpoch = 0;
-static volatile LONG gDisplayOff = 0;
 static KEVENT gThermalWakeEvent;
-static PVOID gDisplayPowerCallback = NULL;
 
 static HANDLE gEntryTrace = NULL;
 
@@ -765,9 +757,11 @@ ThermalMonitorThread(PVOID Context)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     for (;;) {
-        if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
-            InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0) {
-            /* Zero 1 Hz SMC wakeups during Modern Standby / display sleep. */
+        if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
+            /* Zero 1 Hz SMC wakeups only while Modern Standby (LowPowerEpoch)
+             * is active and P-states are clamped to MinState; keep thermal
+             * monitoring running whenever gLowPowerEpoch == 0 even if the
+             * display is off under active CPU load. */
             (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive,
                                         KernelMode, FALSE, NULL);
             continue;
@@ -888,29 +882,6 @@ ThermalMonitorThread(PVOID Context)
         (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive, KernelMode,
                                     FALSE, &delay);
     }
-}
-
-static NTSTATUS
-PepDisplayPowerCallback(
-    _In_ LPCGUID SettingGuid,
-    _In_reads_bytes_(ValueLength) PVOID Value,
-    _In_ ULONG ValueLength,
-    _Inout_opt_ PVOID Context)
-{
-    ULONG displayState;
-    LONG off;
-
-    UNREFERENCED_PARAMETER(Context);
-    if (SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
-        !IsEqualGUID(SettingGuid, &kConsoleDisplayStateGuid))
-        return STATUS_SUCCESS;
-
-    displayState = *(const ULONG *)Value;
-    off = (displayState == 0u) ? 1 : 0;
-    InterlockedExchange(&gDisplayOff, off);
-    if (!off)
-        (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
-    return STATUS_SUCCESS;
 }
 
 /* -- Control device for status queries (\\.\AuroraCpuFreq) ----------------- */
@@ -1144,9 +1115,6 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 
     /* Best-effort passive SMC thermal monitor thread. */
-    (VOID)PoRegisterPowerSettingCallback(
-        devObj, &kConsoleDisplayStateGuid, PepDisplayPowerCallback, NULL,
-        &gDisplayPowerCallback);
     if (gProfile->Thermal.DieSmcKeyCount > 0u ||
         gProfile->Thermal.SkinSmcKeyCount > 0u) {
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);

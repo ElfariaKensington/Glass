@@ -4355,9 +4355,11 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
 }
 
 static NTSTATUS AgxwQuery64BitOnlyCaps(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     DXGK_64_BIT_ONLY_CAPS *caps;
+    ULONG enableWow64 = 0u;
 
     if (Query->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) {
         return STATUS_BUFFER_TOO_SMALL;
@@ -4366,10 +4368,17 @@ static NTSTATUS AgxwQuery64BitOnlyCaps(
     caps = (DXGK_64_BIT_ONLY_CAPS *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* The package ships a 32-bit x86 WoW64 D3D11 UMD via UserModeDriverNameWow
-     * alongside the native ARM64/ARM64EC UMDs, and all private-driver-data
-     * wire structs are fixed-width across 32-bit and 64-bit callers. */
-    caps->SupportsOnly64Bit = 0;
+    /* Default to native 64-bit-only for upstream multi-Mac kits that do not
+     * stage a 32-bit x86 WoW64 UMD; enable 32-bit WoW64 only when the driver
+     * package explicitly opts in via AgxwEnableWow64=1. */
+    if (Adapter != NULL && Adapter->PhysicalDeviceObject != NULL &&
+        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                               L"AgxwEnableWow64", &enableWow64) &&
+        enableWow64 != 0u) {
+        caps->SupportsOnly64Bit = 0;
+    } else {
+        caps->SupportsOnly64Bit = 1;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4571,7 +4580,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     case DXGKQAITYPE_64BITONLYCAPS:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_64BITONLYCAPS);
-        status = AgxwQuery64BitOnlyCaps(Query);
+        status = AgxwQuery64BitOnlyCaps(Adapter, Query);
         break;
     case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         agxw_probe_note_query(

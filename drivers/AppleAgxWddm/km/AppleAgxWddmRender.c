@@ -489,9 +489,8 @@ cdd_fail:
                                      AGXW_FLIP_REJECT_FLAGS, NULL);
     }
     /* WDDM 2.0 RedirectedFlip passes a 0-based pAllocationInfo[0..NumSrcAllocations-1]
-     * array (verified against dxgkrnl.sys PresentRedirected), whereas legacy Flip/Blt
-     * uses 1-based DXGK_PRESENT_SOURCE_INDEX (1). Reading index 1 on a 1-element
-     * RedirectedFlip array walks off dxgkrnl's stack and bugchecks 0x3B. */
+     * array, whereas legacy Flip/Blt uses 1-based DXGK_PRESENT_SOURCE_INDEX (1).
+     * Reading index 1 on a 1-element RedirectedFlip array walks past the buffer. */
     if (pPresent->Flags.RedirectedFlip) {
         if (pPresent->NumSrcAllocations == 0u) {
             AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NO_SOURCE);

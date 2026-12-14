@@ -669,7 +669,7 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
      * with complementary sdout_zero_mask masks so mca0 RXA ORs both ports' I/V
      * sense streams onto a single 12-slot TDM bus (mca_fe_get_portmask).
      */
-    if (Cap == &Adapter->Sense &&
+    if (!Adapter->IsT8103 && Cap == &Adapter->Sense &&
         NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
         ULONG port_mask =
             (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) |
@@ -1388,7 +1388,8 @@ NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
     AppleMcaModify32(clusters,
                      ntasi_mca_cluster_offset(ren->Desc->cluster) + connect.offset,
                      connect.mask, connect.value);
-    if (NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+    if (!Adapter->IsT8103 &&
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
         AppleMcaModify32(
             clusters,
             ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +

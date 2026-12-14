@@ -213,8 +213,10 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
     ULONG remaining;
     ULONG real_frames = 0;
 
-    if (ctx == NULL || !ctx->Running ||
-        ctx->PacketSize == 0u || ctx->PacketCount == 0u) {
+    if (ctx == NULL || !ctx->Running || ctx->PacketSize == 0u ||
+        ctx->PacketCount == 0u ||
+        ctx->PacketCount > NTASI_MCA_MAX_RT_PACKETS ||
+        ctx->PacketBuffers[0] == NULL) {
         return 0;
     }
 

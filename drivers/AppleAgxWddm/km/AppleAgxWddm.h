@@ -4432,6 +4432,7 @@ typedef struct _AGXW_SHADOW_COPY_WORKERS {
     volatile LONG Remaining;
     KEVENT DoneEvent;
     KEVENT WakeEvents[AGXW_SHADOW_COPY_HELPER_THREADS];
+    KEVENT ExitedEvents[AGXW_SHADOW_COPY_HELPER_THREADS];
     PKTHREAD Threads[AGXW_SHADOW_COPY_HELPER_THREADS];
     ULONG SliceStart[AGXW_SHADOW_COPY_HELPER_THREADS];
     ULONG SliceEnd[AGXW_SHADOW_COPY_HELPER_THREADS];
@@ -6010,23 +6011,30 @@ ULONG AgxwFramesSortUnique(
 VOID AgxwShadowUatLeafRefIncLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t Pte);
-VOID AgxwShadowUatLeafRefDecAndReleaseLocked(
+VOID AgxwShadowUatLeafRefDecDeferredLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t Pte,
-    _In_ BOOLEAN AllowCopyBack);
+    _Inout_ PVOID *DeferredHead);
+VOID AgxwShadowReleaseDeferredListLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ PVOID DeferredHead,
+    _In_ BOOLEAN AllowCopyBack,
+    _In_ BOOLEAN RequireZeroLeafRef);
 ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_reads_(PfnCount) const uint64_t *SortedPfns,
     _In_ ULONG PfnCount,
     _Out_writes_to_(OutCapacity, return) uint64_t *OutFrames,
     _In_ ULONG OutCapacity,
-    _Out_ PBOOLEAN AnyWriteInflightOut);
+    _Out_ PBOOLEAN AnyWriteInflightOut,
+    _Out_opt_ PBOOLEAN OverflowOut);
 ULONG AgxwRetireShadowsForUnmappedApertureLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_reads_(PfnCount) const uint64_t *SortedPfns,
     _In_ ULONG PfnCount,
     _Out_writes_to_(RevokeFramesCapacity, return) uint64_t *RevokeFramesOut,
     _In_ ULONG RevokeFramesCapacity,
+    _Inout_ PVOID *DeferredReleaseHead,
     _Inout_ PULONG CursorBucket,
     _Out_opt_ PBOOLEAN RevokeOverflowOut);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native

@@ -422,25 +422,58 @@ HRESULT APIENTRY tritonRetrieveSubObject(
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
     (void)hDevice;
-    (void)paramSize;
-    (void)params;
-    (void)outputParamSize;
-    (void)outputParams;
 
-    TR_LOG("VIDEO_SUBOBJECT id=%u -> E_NOINTERFACE (no VideoProcessorBlt)",
-           (unsigned)subDeviceId);
+    TR_LOG("VIDEO_SUBOBJECT id=%u param_size=%zu output_size=%zu",
+           (unsigned)subDeviceId, paramSize, outputParamSize);
 
-    /*
-     * Return E_NOINTERFACE rather than exposing a zero-cap ID3D11VideoDevice1.
-     * Chromium/Edge/WebView2 treat QueryInterface(ID3D11VideoDevice1) == S_OK
-     * as authorization to enable DirectComposition NV12 software video overlays
-     * (ui/gl/direct_composition_support.cc) and then call CreateVideoProcessor(),
-     * tripping DCompPresenter.SWAP_FAILED (E_INVALIDARG), GPU process crash
-     * loops, window flicker, and fallback to CPU software compositing.
-     */
-    (void)tritonFillVideo11_1;
+    if (!params || !outputParams)
+        return E_INVALIDARG;
+
+    switch (subDeviceId) {
+    case D3D11_1DDI_VIDEO_FUNCTIONS: {
+        D3D11_1DDI_VIDEO_INPUT *input;
+        if (paramSize < sizeof(*input) ||
+            outputParamSize < sizeof(D3D11_1DDI_VIDEO_OUTPUT))
+            return E_INVALIDARG;
+        input = (D3D11_1DDI_VIDEO_INPUT *)params;
+        if (!input->p11VideoDeviceFuncs)
+            return E_INVALIDARG;
+        tritonFillVideo11_1(input->p11VideoDeviceFuncs);
+        memset(outputParams, 0, sizeof(D3D11_1DDI_VIDEO_OUTPUT));
+        return S_OK;
+    }
 #if D3D11DDI_MINOR_HEADER_VERSION >= 5
-    (void)tritonFillVideoWddm2_0;
+    case D3DWDDM2_0DDI_VIDEO_FUNCTIONS: {
+        D3DWDDM2_0DDI_VIDEO_INPUT *input;
+        if (paramSize < sizeof(*input) ||
+            outputParamSize < sizeof(D3DWDDM2_0DDI_VIDEO_OUTPUT))
+            return E_INVALIDARG;
+        input = (D3DWDDM2_0DDI_VIDEO_INPUT *)params;
+        if (!input->pWDDM2_0VideoDeviceFuncs)
+            return E_INVALIDARG;
+        tritonFillVideoWddm2_0(input->pWDDM2_0VideoDeviceFuncs);
+        memset(outputParams, 0, sizeof(D3DWDDM2_0DDI_VIDEO_OUTPUT));
+        return S_OK;
+    }
 #endif
-    return E_NOINTERFACE;
+#if D3D11DDI_MINOR_HEADER_VERSION >= 10
+    case D3DWDDM2_1DDI_VIDEO_FUNCTIONS: {
+        D3DWDDM2_1DDI_VIDEO_INPUT *input;
+        if (paramSize < sizeof(*input) ||
+            outputParamSize < sizeof(D3DWDDM2_1DDI_VIDEO_OUTPUT))
+            return E_INVALIDARG;
+        input = (D3DWDDM2_1DDI_VIDEO_INPUT *)params;
+        if (!input->pWDDM2_1VideoDeviceFuncs)
+            return E_INVALIDARG;
+        memset(input->pWDDM2_1VideoDeviceFuncs, 0,
+               sizeof(*input->pWDDM2_1VideoDeviceFuncs));
+        tritonFillVideoWddm2_0(
+            (D3DWDDM2_0DDI_VIDEODEVICEFUNCS *)input->pWDDM2_1VideoDeviceFuncs);
+        memset(outputParams, 0, sizeof(D3DWDDM2_1DDI_VIDEO_OUTPUT));
+        return S_OK;
+    }
+#endif
+    default:
+        return E_NOINTERFACE;
+    }
 }

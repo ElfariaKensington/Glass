@@ -2212,7 +2212,7 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
         rt->scs.tail,
         rt->scs.stack,
         rt->scs.window,
-        UINT64_C(0x6000400020),  /* T6031/T6030 UMA PTC (verified gfx-text.elf:0xede0) */
+        UINT64_C(0x6000400020),  /* T6031/T6030 UMA PTC */
         UINT64_C(0x200000001),   /* 26B123 DUPM control (lo=1, hi=2; matches TA 0xd419 / FS 0xd429 / g16) */
         1u,                      /* 0x1a540 */
         1u,                      /* 0x14a9 */

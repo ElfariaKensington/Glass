@@ -4880,14 +4880,26 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              ActionType == PowerActionShutdownReset ||
              ActionType == PowerActionShutdownOff);
         if (DevicePowerState != PowerDeviceD0) {
-            if (AgxwUsesAgx3Backend(adapter)) {
-                (VOID)AgxwG17RenderSuspend(adapter);
-                if (isShutdown) {
+            if (AgxwUsesAgx3Backend(adapter) && !isShutdown) {
+                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter);
+                if (!NT_SUCCESS(suspendStatus)) {
+                    AgxwG17RenderStopThermal(adapter);
+                    if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                        KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                     (ULONG_PTR)DevicePowerState,
+                                     (ULONG_PTR)suspendStatus, 0u);
+                    }
+                    return suspendStatus;
+                }
+            } else {
+                if (AgxwUsesAgx3Backend(adapter)) {
+                    (VOID)AgxwG17RenderSuspend(adapter);
                     AgxwG17RenderStopThermal(adapter);
                 }
-            } else if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
-                KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
-                             (ULONG_PTR)DevicePowerState, 0u, 0u);
+                if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                    KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                 (ULONG_PTR)DevicePowerState, 0u, 0u);
+                }
             }
         } else if (AgxwUsesAgx3Backend(adapter)) {
             (VOID)AgxwG17RenderResume(adapter);

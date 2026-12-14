@@ -214,6 +214,8 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     volatile LONG DisplayReferenceCount;
     ULONG NonPrimaryWriteRefs;
     ULONG UatLeafRefCount;
+    struct _AGXW_ALLOCATION_FALLBACK_RECORD *DeferredReleaseNext;
+    BOOLEAN DeferredReleasePending;
     BOOLEAN TransactionReserve;
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;

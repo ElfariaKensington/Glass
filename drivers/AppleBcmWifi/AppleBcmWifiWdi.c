@@ -3134,51 +3134,6 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     RtlZeroMemory(bssid, sizeof(bssid));
     WdiMakeTlvContext(Context, &tlv);
 
-    /*
-     * v67 connect-mechanism telemetry: capture the PortId/TransactionId WiFiCx
-     * handed us for THIS connect task, and reset the per-connect step mask. The
-     * PortId here is what WiFiCx's CONNECT_COMPLETE demux (and the port state
-     * machine) key on -- every indication we emit for this connect must carry
-     * this exact PortId or the indication is dropped before the port handler.
-     */
-    Context->StartTelemetry.connect_task_portid = PortId;
-    Context->StartTelemetry.connect_task_txid = TransactionId;
-    Context->StartTelemetry.connect_step_mask = 0;
-    /* 0.139.0.0: stamp this connect with the MAC generation in force, so a
-     * connect that ran before its DOT11_RESET MAC took effect is distinguishable
-     * from one that ran after. */
-    Context->StartTelemetry.connect_mac_generation =
-        Context->StartTelemetry.mac_generation;
-
-    /*
-     * 0.141.0.0: reset the per-connect association-request-frame state and its
-     * v70 receipt for THIS attempt. The delivery state machine starts at None
-     * and the send count at 0, so the "send_count<=1 per connect" invariant is
-     * enforced per attempt rather than across the device session.
-     */
-    wdi->AssocResultState = (uint8_t)AppleBcmAssocResultStateNone;
-    wdi->AssocResultSendCount = 0;
-    Context->StartTelemetry.assoc_req_frame_mode =
-        APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
-    Context->StartTelemetry.assoc_req_frame_source = APPLE_BCM_WIFI_ASSOC_SRC_NONE;
-    Context->StartTelemetry.assoc_req_fixed_length = 0;
-    Context->StartTelemetry.assoc_req_ie_length = 0;
-    Context->StartTelemetry.assoc_req_total_length = 0;
-    Context->StartTelemetry.assoc_req_capability = 0;
-    Context->StartTelemetry.assoc_req_listen_interval = 0;
-    Context->StartTelemetry.assoc_req_has_ssid = 0;
-    Context->StartTelemetry.assoc_req_has_rates = 0;
-    Context->StartTelemetry.assoc_req_has_ext_rates = 0;
-    Context->StartTelemetry.assoc_req_has_rsne = 0;
-    Context->StartTelemetry.assoc_req_has_wmm = 0;
-    Context->StartTelemetry.assoc_result_sent_before_fw_assoc = 0;
-    Context->StartTelemetry.assoc_req_frame_crc32 = 0;
-    Context->StartTelemetry.assoc_result_generate_status = 0;
-    Context->StartTelemetry.assoc_result_send_status = 0;
-    Context->StartTelemetry.assoc_result_send_count = 0;
-    RtlZeroMemory(Context->StartTelemetry.assoc_req_frame_first_32_bytes,
-                  sizeof(Context->StartTelemetry.assoc_req_frame_first_32_bytes));
-
     ndisStatus = ParseWdiTaskConnect(
         (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
         (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
@@ -3209,28 +3164,22 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
 
     /* Take the first preferred BSS entry as the join target, if the host gave
      * one. brcmfmac does the same: a BSSID narrows the join, its absence means
-     * "any BSS with this SSID". */
+     * "any BSS with this SSID". Stage all per-connect fields in locals until
+     * parameter validation AND WdiTaskClaim() succeed so a rejected or
+     * concurrent connect never corrupts active session state. */
+    uint32_t connectChannelNumber = 0;
+    uint32_t connectBandId = 0;
     if (parsed.PreferredBSSEntryList.ElementCount > 0 &&
         parsed.PreferredBSSEntryList.pElements != NULL) {
         RtlCopyMemory(bssid,
                       parsed.PreferredBSSEntryList.pElements[0].BSSID.Address,
                       sizeof(bssid));
         haveBssid = 1;
-        /*
-         * Capture the associated channel/band from the chosen BSS entry so the
-         * post-association LINK_STATE_CHANGE reports the true radio. Without
-         * this the indication carried placeholder 2.4 GHz/channel 6 for a
-         * connection that is really on (e.g.) 5 GHz channel 36 -- an
-         * inconsistency the OS's connection state can reject.
-         */
-        wdi->ConnectChannelNumber =
+        connectChannelNumber =
             parsed.PreferredBSSEntryList.pElements[0].ChannelInfo.ChannelNumber;
-        wdi->ConnectBandId =
+        connectBandId =
             (uint32_t)parsed.PreferredBSSEntryList.pElements[0]
                 .ChannelInfo.BandId;
-    } else {
-        wdi->ConnectChannelNumber = 0;
-        wdi->ConnectBandId = 0;
     }
 
     /*
@@ -3259,13 +3208,13 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         size_t ieLength = 0;
         const UINT8 *reqIeBlob = NULL;
         uint32_t reqIeBlobLen = 0;
+        uint8_t localHasPmkid = 0u;
+        uint8_t localPmkid[16];
+        uint8_t localBssMfpCapable = 0u;
 
         RtlZeroMemory(&apRsn, sizeof(apRsn));
         RtlZeroMemory(&osRsn, sizeof(osRsn));
-        wdi->ConnectHasPmkid = 0u;
-        RtlZeroMemory(wdi->ConnectPmkid, sizeof(wdi->ConnectPmkid));
-        wdi->ConnectBssMfpCapable = 0u;
-        wdi->ConnectPairwiseKeyInstalled = 0u;
+        RtlZeroMemory(localPmkid, sizeof(localPmkid));
 
         for (i = 0;
              i < parsed.ConnectParameters.AuthenticationAlgorithms.ElementCount;
@@ -3367,15 +3316,15 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                     hasApRsn = TRUE;
                     if (apRsn.has_rsn_caps != 0u &&
                         (apRsn.rsn_caps & 0x0080u) != 0u) {
-                        wdi->ConnectBssMfpCapable = 1u;
+                        localBssMfpCapable = 1u;
                     }
                 }
             }
             if (bss->Optional.PMKID_IsPresent &&
                 bss->PMKID.pElements != NULL &&
                 bss->PMKID.ElementCount == 16u) {
-                RtlCopyMemory(wdi->ConnectPmkid, bss->PMKID.pElements, 16u);
-                wdi->ConnectHasPmkid = 1u;
+                RtlCopyMemory(localPmkid, bss->PMKID.pElements, 16u);
+                localHasPmkid = 1u;
             }
         }
 
@@ -3425,7 +3374,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             }
 
             if (wantWpa3Ent &&
-                (!hasApRsn || wdi->ConnectBssMfpCapable != 0u || !wantRsna)) {
+                (!hasApRsn || localBssMfpCapable != 0u || !wantRsna)) {
                 connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_WPA3_ENT;
             } else {
                 connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_RSNA;
@@ -3479,30 +3428,27 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             return;
         }
 
-        wdi->ConnectSsidLength = (uint8_t)ssid->ElementCount;
-        RtlCopyMemory(wdi->ConnectSsid, ssid->pElements,
-                      wdi->ConnectSsidLength);
-        RtlCopyMemory(wdi->ConnectBssid, bssid, sizeof(wdi->ConnectBssid));
-        wdi->ConnectSecurity = (uint8_t)security;
-        wdi->ConnectAuthAlgo = connectAuthAlgo;
-
         {
             struct apple_bcm_wifi_connect_options options;
             struct apple_bcm_wifi_iovar_op fallbackOp;
             int haveFallback;
             int mfp;
+            uint8_t localMfpFromRsne;
+            uint8_t localMfp;
+            uint8_t localSsid[32];
+            uint8_t localSsidLen = (uint8_t)ssid->ElementCount;
+            uint8_t localReqIes[sizeof(wdi->ConnectReqIes)];
+            uint16_t localReqIesLen = 0;
             uint32_t joinVersion = Context->Hardware.JoinVersion;
 
-            wdi->ConnectReqIesLength = 0;
-            wdi->AssocReqFrameLength = 0;
-            wdi->AssocRespFrameLength = 0;
+            RtlCopyMemory(localSsid, ssid->pElements, localSsidLen);
             if (reqIeBlob != NULL && reqIeBlobLen != 0u) {
                 uint32_t n = reqIeBlobLen;
 
-                if (n > sizeof(wdi->ConnectReqIes))
-                    n = sizeof(wdi->ConnectReqIes);
-                RtlCopyMemory(wdi->ConnectReqIes, reqIeBlob, n);
-                wdi->ConnectReqIesLength = (uint16_t)n;
+                if (n > sizeof(localReqIes))
+                    n = sizeof(localReqIes);
+                RtlCopyMemory(localReqIes, reqIeBlob, n);
+                localReqIesLen = (uint16_t)n;
             }
 
             RtlZeroMemory(&options, sizeof(options));
@@ -3536,22 +3482,22 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             }
 
             mfp = AppleBcmWifiDeriveMfpFromIe(ie, ieLength);
-            wdi->ConnectMfpFromRsne = (mfp > 0)
-                                          ? (uint8_t)mfp
-                                          : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+            localMfpFromRsne = (mfp > 0)
+                                   ? (uint8_t)mfp
+                                   : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
             if (options.mfp_hint != 0u && mfp < (int)options.mfp_hint)
                 mfp = (int)options.mfp_hint;
-            wdi->ConnectMfp =
+            localMfp =
                 (mfp > 0) ? (uint8_t)mfp : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
 
             opCount = AppleBcmWifiBuildConnectSequenceEx(
-                wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
+                localSsid, localSsidLen, bssid, haveBssid,
                 security, NULL, 0, &options, ops,
                 APPLE_BCM_WIFI_CONNECT_MAX_OPS);
 
             RtlZeroMemory(&fallbackOp, sizeof(fallbackOp));
             haveFallback = AppleBcmWifiBuildJoinFallbackOp(
-                wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
+                localSsid, localSsidLen, bssid, haveBssid,
                 options.join_version, &fallbackOp);
 
             CleanupParsedWdiTaskConnect(&parsed);
@@ -3577,11 +3523,65 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                 return;
             }
 
+            /* All validation and task claim succeeded; commit per-connect
+             * telemetry and session fields under WdiLock. */
+            Context->StartTelemetry.connect_task_portid = PortId;
+            Context->StartTelemetry.connect_task_txid = TransactionId;
+            Context->StartTelemetry.connect_step_mask = 0;
+            Context->StartTelemetry.connect_mac_generation =
+                Context->StartTelemetry.mac_generation;
+            Context->StartTelemetry.assoc_req_frame_mode =
+                APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
+            Context->StartTelemetry.assoc_req_frame_source =
+                APPLE_BCM_WIFI_ASSOC_SRC_NONE;
+            Context->StartTelemetry.assoc_req_fixed_length = 0;
+            Context->StartTelemetry.assoc_req_ie_length = 0;
+            Context->StartTelemetry.assoc_req_total_length = 0;
+            Context->StartTelemetry.assoc_req_capability = 0;
+            Context->StartTelemetry.assoc_req_listen_interval = 0;
+            Context->StartTelemetry.assoc_req_has_ssid = 0;
+            Context->StartTelemetry.assoc_req_has_rates = 0;
+            Context->StartTelemetry.assoc_req_has_ext_rates = 0;
+            Context->StartTelemetry.assoc_req_has_rsne = 0;
+            Context->StartTelemetry.assoc_req_has_wmm = 0;
+            Context->StartTelemetry.assoc_result_sent_before_fw_assoc = 0;
+            Context->StartTelemetry.assoc_req_frame_crc32 = 0;
+            Context->StartTelemetry.assoc_result_generate_status = 0;
+            Context->StartTelemetry.assoc_result_send_status = 0;
+            Context->StartTelemetry.assoc_result_send_count = 0;
+            RtlZeroMemory(
+                Context->StartTelemetry.assoc_req_frame_first_32_bytes,
+                sizeof(Context->StartTelemetry.assoc_req_frame_first_32_bytes));
+
             {
                 KIRQL irql;
 
                 KeAcquireSpinLock(&Context->WdiLock, &irql);
                 wdi->StationAssociated = 0u;
+                wdi->ConnectPairwiseKeyInstalled = 0u;
+                wdi->AssocResultState = (uint8_t)AppleBcmAssocResultStateNone;
+                wdi->AssocResultSendCount = 0;
+                wdi->ConnectChannelNumber = connectChannelNumber;
+                wdi->ConnectBandId = connectBandId;
+                wdi->ConnectHasPmkid = localHasPmkid;
+                RtlCopyMemory(wdi->ConnectPmkid, localPmkid,
+                              sizeof(wdi->ConnectPmkid));
+                wdi->ConnectBssMfpCapable = localBssMfpCapable;
+                wdi->ConnectSsidLength = localSsidLen;
+                RtlCopyMemory(wdi->ConnectSsid, localSsid, localSsidLen);
+                RtlCopyMemory(wdi->ConnectBssid, bssid,
+                              sizeof(wdi->ConnectBssid));
+                wdi->ConnectSecurity = (uint8_t)security;
+                wdi->ConnectAuthAlgo = connectAuthAlgo;
+                wdi->ConnectReqIesLength = localReqIesLen;
+                if (localReqIesLen > 0) {
+                    RtlCopyMemory(wdi->ConnectReqIes, localReqIes,
+                                  localReqIesLen);
+                }
+                wdi->AssocReqFrameLength = 0;
+                wdi->AssocRespFrameLength = 0;
+                wdi->ConnectMfpFromRsne = localMfpFromRsne;
+                wdi->ConnectMfp = localMfp;
                 wdi->ConnectGeneration++;
                 KeReleaseSpinLock(&Context->WdiLock, irql);
             }

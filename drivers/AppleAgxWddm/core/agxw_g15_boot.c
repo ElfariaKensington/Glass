@@ -1288,7 +1288,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x9d0u, 4400u);
         put32u(g, 0x9dcu, 4400u);
         /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
-        /* Unaligned soft-fault word: G15C 26B123 at +0x1235, G15S 26B123 verified at +0x0e2d (PC 0x314c). */
+        /* Unaligned soft-fault word: G15C at +0x1235, G15S at +0x0e2d. */
         put32u(g, is_g15s ? 0x0e2du : 0x1235u, 3u);
     }
 
@@ -1441,9 +1441,9 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(p, 0x0bb0u, 0x5dc00u);
         put32u(p, 0x0bb8u, 0x5dc00u);
         put32u(p, 0x0bd0u, top100);      /* initial demand output (0x15cb0) */
-        /* Additional anti-NaN clamps and G15C/G15S 26B123 ceiling limiters.
+        /* Additional anti-NaN clamps and G15C/G15S ceiling limiters.
          * G15S (2-cluster) shifts Limiter B by -0x8 and Limiters D/C/2/E + 29-sample filter by -0x408,
-         * and places TEMPERATURE VA at 0x3138 + 0xa60 = 0x3b98 (verified in live G15S 26B123 __TEXT). */
+         * and places TEMPERATURE VA at 0x3138 + 0xa60 = 0x3b98. */
         const size_t lb_shift = is_g15s ? 0x0008u : 0u;
         const size_t pp_shift = is_g15s ? 0x0408u : 0u;
         put32u(p, 0x2200u, 0x3f800000u);            /* 1.0f divisor */
