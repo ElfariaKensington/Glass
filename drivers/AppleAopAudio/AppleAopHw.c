@@ -775,6 +775,8 @@ static NTSTATUS AppleAopEpicWriteEntry(PNTASI_AOP_ADAPTER Adapter,
 
     if (ntasi_aop_afk_tx_plan(ring, rptr, wptr, PayloadLength, &plan) != NTASI_AOP_OK)
         return STATUS_DEVICE_BUSY;
+    if (plan.rewound && wptr + NTASI_AOP_QE_SIZE > ring->buf_size)
+        return STATUS_INTERNAL_ERROR;
     if (ntasi_aop_afk_qe_pack(Channel, Type, PayloadLength, header, sizeof(header)) !=
         NTASI_AOP_OK)
         return STATUS_INTERNAL_ERROR;
@@ -782,6 +784,8 @@ static NTSTATUS AppleAopEpicWriteEntry(PNTASI_AOP_ADAPTER Adapter,
     data = AppleAopRingBase(State, ring) +
            (ntasi_aop_afk_ring_data_offset(ring) - ring->offset);
 
+    if (plan.rewound)
+        RtlCopyMemory(data + wptr, header, sizeof(header));
     RtlCopyMemory(data + plan.entry_offset, header, sizeof(header));
     RtlCopyMemory(data + plan.payload_offset, Payload, PayloadLength);
     KeMemoryBarrier();

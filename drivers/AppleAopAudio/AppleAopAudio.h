@@ -158,6 +158,8 @@ typedef struct _NTASI_AOP_ADAPTER {
     WDFDEVICE Device;
     BOOLEAN   IsT8152;
     PNTASI_AOP_T8152_STATE T8152;
+    EX_RUNDOWN_REF T8152Rundown;
+    BOOLEAN   T8152RundownActive;
 
     PVOID  Mapped[NTASI_AOP_RES_MAX];
     ULONG  MappedLength[NTASI_AOP_RES_MAX];
