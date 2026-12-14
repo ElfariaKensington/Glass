@@ -1255,6 +1255,50 @@ TestKeyboardFnTranslation(void)
     memset(&r[3], 0x01U, 6U);
     assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+
+    /* Modifier remapping: Command=Alt, Option=Win, Control=Control, Fn=Fn. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
+    AppleKeyboardFnSetModifierPolicy(&state, 1U, 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x08U; /* LGUI (Command) -> LALT (Alt) */
+    r[3] = 0x3DU; /* F4 -> Command+F4 becomes raw Alt+F4 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x04U && out.KeyboardReport[3] == 0x3DU &&
+           out.EmitConsumer == 0);
+
+    /* Option (0x04) -> Win (0x08), Control (0x01) stays Control (0x01). */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x05U; /* LCtrl + LAlt(Opt) */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x09U); /* LCtrl + LGUI(Win) */
+
+    /* Synthetic F3 (Mission Control -> Win+Tab) keeps real Win (0x08). */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[3] = 0x3CU; /* F3 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x08U && out.KeyboardReport[3] == 0x2BU);
+
+    /* Optional SwapFnCtrl=1 swaps physical Fn <-> Left Control live. */
+    AppleKeyboardFnSetModifierPolicy(&state, 1U, 1U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[9] = APPLE_KBD_FN_BYTE_MASK; /* Physical Fn -> LCtrl */
+    r[3] = 0x04U; /* 'a' */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x01U &&
+           (out.KeyboardReport[9] & APPLE_KBD_FN_BYTE_MASK) == 0U &&
+           out.KeyboardReport[3] == 0x04U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x01U; /* Physical LCtrl -> Fn + F1 -> raw F1 */
+    r[3] = 0x3AU; /* F1 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x00U &&
+           (out.KeyboardReport[9] & APPLE_KBD_FN_BYTE_MASK) != 0U &&
+           out.KeyboardReport[3] == 0x3AU && out.EmitConsumer == 0);
 }
 
 static void

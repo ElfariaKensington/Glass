@@ -92,6 +92,31 @@ AppleKeyboardFnReset(
         FnMode : APPLE_KBD_FN_MODE_MEDIA_FIRST;
 }
 
+void
+AppleKeyboardFnSetModifierPolicy(
+    APPLE_KBD_FN_STATE *State,
+    uint8_t SwapOptCmd,
+    uint8_t SwapFnCtrl
+    )
+{
+    if (State == NULL)
+        return;
+    State->SwapOptCmd = SwapOptCmd ? 1U : 0U;
+    State->SwapFnCtrl = SwapFnCtrl ? 1U : 0U;
+}
+
+void
+AppleKeyboardFnSetMode(
+    APPLE_KBD_FN_STATE *State,
+    uint8_t FnMode
+    )
+{
+    if (State == NULL)
+        return;
+    State->FnMode = FnMode <= APPLE_KBD_FN_MODE_FKEYS_FIRST ?
+        FnMode : APPLE_KBD_FN_MODE_MEDIA_FIRST;
+}
+
 int
 AppleKeyboardFnAugmentDescriptor(
     uint8_t *Descriptor,
@@ -150,6 +175,7 @@ AppleKeyboardFnTranslateReport(
     uint8_t outKeys[6];
     unsigned int outKeyCount = 0U;
     uint8_t modifiers;
+    uint8_t outByte9;
     uint8_t fnHeld;
     uint8_t cmdModHeld;
     uint16_t consumerMask = 0U;
@@ -178,7 +204,34 @@ AppleKeyboardFnTranslateReport(
     }
 
     modifiers = WireReport[1];
-    fnHeld = (WireReport[9] & APPLE_KBD_FN_BYTE_MASK) != 0U ? 1U : 0U;
+    outByte9 = WireReport[9];
+    fnHeld = (outByte9 & APPLE_KBD_FN_BYTE_MASK) != 0U ? 1U : 0U;
+
+    /* Apply physical modifier remapping before F-key/media translation so
+     * synthetic shortcuts (F3=Win+Tab, F4=Win+S) always keep real LGUI and
+     * Command+F4 under SwapOptCmd=1 cleanly passes through as Alt+F4. */
+    if (State->SwapOptCmd != 0U) {
+        uint8_t remapped = (uint8_t)(modifiers &
+            ~(HID_MOD_LALT | HID_MOD_LGUI | HID_MOD_RALT | HID_MOD_RGUI));
+        if ((modifiers & HID_MOD_LALT) != 0U)
+            remapped |= HID_MOD_LGUI;
+        if ((modifiers & HID_MOD_LGUI) != 0U)
+            remapped |= HID_MOD_LALT;
+        if ((modifiers & HID_MOD_RALT) != 0U)
+            remapped |= HID_MOD_RGUI;
+        if ((modifiers & HID_MOD_RGUI) != 0U)
+            remapped |= HID_MOD_RALT;
+        modifiers = remapped;
+    }
+    if (State->SwapFnCtrl != 0U) {
+        uint8_t physCtrl = (modifiers & HID_MOD_LCTRL) != 0U ? 1U : 0U;
+        uint8_t physFn = fnHeld;
+        modifiers = (uint8_t)((modifiers & ~HID_MOD_LCTRL) |
+                              (physFn ? HID_MOD_LCTRL : 0U));
+        outByte9 = (uint8_t)((outByte9 & ~APPLE_KBD_FN_BYTE_MASK) |
+                             (physCtrl ? APPLE_KBD_FN_BYTE_MASK : 0U));
+        fnHeld = physCtrl;
+    }
     cmdModHeld = (modifiers & HID_MOD_COMMAND_ANY) != 0U ? 1U : 0U;
 
     for (i = 0U; i < 6U; i++) {
@@ -298,7 +351,7 @@ AppleKeyboardFnTranslateReport(
     Output->KeyboardReport[1] = modifiers;
     Output->KeyboardReport[2] = WireReport[2];
     memcpy(&Output->KeyboardReport[3], outKeys, 6U);
-    Output->KeyboardReport[9] = WireReport[9];
+    Output->KeyboardReport[9] = outByte9;
     Output->KeyboardReportLength = APPLE_KBD_FN_KEYBOARD_REPORT_LEN;
 
     if (consumerMask != State->LastConsumerMask) {
