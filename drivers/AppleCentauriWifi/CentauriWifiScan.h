@@ -19,7 +19,7 @@ typedef enum _CEN_SCAN_PHASE {
 } CEN_SCAN_PHASE;
 typedef struct _CEN_SCAN_STATE {
     CEN_SCAN_PHASE Phase;
-    ULONG Chunk, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
+    ULONG Chunk, ChunkCount, ChunkChannels, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
     ULONGLONG CommandDeadline, ChunkDeadline, OverallDeadline;
     USHORT Sequence, PortId, AckStatus, TerminalStatus;
     ULONG TransactionId;

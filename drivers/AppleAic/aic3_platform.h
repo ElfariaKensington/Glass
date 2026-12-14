@@ -68,4 +68,38 @@ static inline int ntasi_aic3_is_t6031_msi_profile(
            nr_irq == NTASI_AIC3_T6031_NR_IRQ;
 }
 
+/*
+ * T6030 / J514s (MacBook Pro 14" M3 Pro, 12-core die / 11-core bin).
+ * Provenance from live Aura boot on Mac15,6 / Board-ID 0x04
+ * ("AIC3 with 1/8 dies, 1920/4096 IRQs, reg_size:40004, config:10000,
+ *  extintrcfg_stride:00000, intmaskset_stride:00000, intmaskclear_stride:00000")
+ * and live macOS 27.3 J514s ADT.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6030_fixture(void);
+
+#define NTASI_AIC3_T6030_ALIAS_COUNT 6u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count);
+
+/*
+ * T6030 / J514s /arm-io/apcie MSI bank from live macOS 27.3 ADT:
+ *   msi-vector-offset = 1342 (0x53e), port0 #msi-vectors = 32 -> AIC3 lines [1342, 1374)
+ *   msi-address = 0xfffff000, msi-data base = 0
+ *   AIC3 total lines nr_irq = 1920.
+ */
+#define NTASI_AIC3_T6030_MSI_FIRST   UINT32_C(1342)
+#define NTASI_AIC3_T6030_MSI_LAST    UINT32_C(1374)
+#define NTASI_AIC3_T6030_MSI_COUNT                                       \
+    (NTASI_AIC3_T6030_MSI_LAST - NTASI_AIC3_T6030_MSI_FIRST)
+#define NTASI_AIC3_T6030_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC3_T6030_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC3_T6030_NR_IRQ      UINT32_C(1920)
+
+static inline int ntasi_aic3_is_t6030_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x6030) &&
+           nr_irq == NTASI_AIC3_T6030_NR_IRQ;
+}
+
 #endif

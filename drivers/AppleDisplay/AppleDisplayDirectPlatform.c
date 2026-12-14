@@ -306,6 +306,47 @@ static const struct asi_dcp_board_config *J813MatchResources(
                : NULL;
 }
 
+/* J813 and J815 have identical display resources. Before POST ownership
+ * the shared DART mapping can span more than one frame, and the panel
+ * dimensions are unavailable. Mu's SmbiosInfoDxe publishes the first ADT
+ * root compatible string as the SMBIOS Type 2 product. Only an exact match
+ * can override the length heuristic on this path. */
+static BOOLEAN DirectFirmwareReportsJ813(VOID)
+{
+    static const WCHAR Compatible[] = L"J813AP";
+    UNICODE_STRING Path;
+    UNICODE_STRING Name;
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(Compatible)];
+    } Value;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Key;
+    ULONG Bytes;
+    NTSTATUS Status;
+
+    RtlInitUnicodeString(&Path,
+                         L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
+    RtlInitUnicodeString(&Name, L"BaseBoardProduct");
+    InitializeObjectAttributes(&Attributes, &Path,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+
+    Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation,
+                             &Value, sizeof(Value), &Bytes);
+    ZwClose(Key);
+    return NT_SUCCESS(Status) && Bytes <= sizeof(Value) &&
+           Bytes >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
+                        sizeof(Compatible) &&
+           Value.Info.Type == REG_SZ &&
+           Value.Info.DataLength == sizeof(Compatible) &&
+           RtlCompareMemory(Value.Info.Data, Compatible, sizeof(Compatible)) ==
+               sizeof(Compatible);
+}
+
 static NTSTATUS J813ProbeStartKnownInventory(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_dcp_board_config *Board, _Out_ PBOOLEAN Handled)
@@ -399,8 +440,14 @@ static NTSTATUS J813ProbeStartKnownInventory(
             Io.os_ram_overlaps = J813OsRamOverlaps;
             (VOID)asi_direct_probe_collect_ex(Board, &Io, Result);
             if (Result->fb_status == ASI_DIRECT_OK) {
-                Board = asi_dcp_board_refine_from_fb_length(
-                    Board, Result->fb_length);
+                const struct asi_dcp_board_config *Candidate =
+                    asi_dcp_board_refine_from_fb_length(Board, Result->fb_length);
+
+                if (Board != &asi_dcp_board_j813 ||
+                    Candidate != &asi_dcp_board_j815 ||
+                    !DirectFirmwareReportsJ813()) {
+                    Board = Candidate;
+                }
             }
         }
         J813UnmapWindows(&Probe);

@@ -38,9 +38,19 @@ VOID AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value)
  * will never settle.  AppleMcaPowerUpChain() therefore does NOT raise them --
  * AppleMcaClusterEnableClocks() does, after the clock is up.
  */
+static PVOID AppleMcaPmgrBase(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
+{
+    ULONG length = Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST];
+
+    if (!Adapter->HardwareResourcesReady ||
+        Offset > length || length - Offset < sizeof(ULONG))
+        return NULL;
+    return Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+}
+
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
-    PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+    PVOID pmgr = AppleMcaPmgrBase(Adapter, Offset);
     ULONG waited = 0;
     ULONG value;
 
@@ -75,7 +85,7 @@ NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
-    PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+    PVOID pmgr = AppleMcaPmgrBase(Adapter, Offset);
 
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
@@ -92,23 +102,36 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
  */
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 {
-    static const ULONG chain[] = {
+    static const ULONG j414s_chain[] = {
         NTASI_MCA_PS_SIO,
         NTASI_MCA_PS_AUDIO_P,
         NTASI_MCA_PS_SIO_ADMA,
         NTASI_MCA_PS_I2C1,
         NTASI_MCA_PS_I2C3,
     };
-    PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
+    static const ULONG t8103_chain[] = {
+        NTASI_MCA_T8103_PS_SIO_BUSIF,
+        NTASI_MCA_T8103_PS_SIO,
+        NTASI_MCA_T8103_PS_AUDIO_P,
+        NTASI_MCA_T8103_PS_SIO_ADMA,
+        NTASI_MCA_T8103_PS_I2C1,
+        NTASI_MCA_T8103_PS_I2C3,
+    };
+    const ULONG *chain = Adapter->IsT8103 ? t8103_chain : j414s_chain;
+    const ULONG count = Adapter->IsT8103 ? RTL_NUMBER_OF(t8103_chain)
+                                         : RTL_NUMBER_OF(j414s_chain);
     ULONG i;
 
-    if (pmgr == NULL)
-        return STATUS_DEVICE_NOT_READY;
+    for (i = 0; i < count; i++) {
+        PVOID pmgr = AppleMcaPmgrBase(Adapter, chain[i]);
 
-    for (i = 0; i < RTL_NUMBER_OF(chain); i++)
+        if (pmgr == NULL)
+            return STATUS_DEVICE_NOT_READY;
         Adapter->Telemetry.PmgrBefore[i] = AppleMcaRead32(pmgr, chain[i]);
+    }
 
-    for (i = 0; i < RTL_NUMBER_OF(chain); i++) {
+    for (i = 0; i < count; i++) {
+        PVOID pmgr = Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
         NTSTATUS status = AppleMcaPmgrRaise(Adapter, chain[i]);
 
         Adapter->Telemetry.PmgrAfter[i] = AppleMcaRead32(pmgr, chain[i]);
@@ -122,6 +145,12 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 VOID AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter)
 {
     /* Reverse order of the raise, and only the leaves we own. */
+    if (Adapter->IsT8103) {
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C3);
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C1);
+        (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_SIO_ADMA);
+        return;
+    }
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C3);
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_I2C1);
     (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_PS_SIO_ADMA);
@@ -151,14 +180,18 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
 
     if (ResourceIndex >= NTASI_MCA_RES_MAX)
         return STATUS_INVALID_PARAMETER;
+    if (!Adapter->HardwareResourcesReady)
+        return STATUS_DEVICE_NOT_READY;
 
     gpio = Adapter->Mapped[ResourceIndex];
     if (gpio == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
-    if (offset + sizeof(ULONG) > Adapter->MappedLength[ResourceIndex])
+    if (Adapter->MappedLength[ResourceIndex] < sizeof(ULONG) ||
+        Pin > (Adapter->MappedLength[ResourceIndex] - sizeof(ULONG)) /
+                  NTASI_MCA_GPIO_REG_STRIDE)
         return STATUS_INVALID_PARAMETER;
+    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
 
     value = AppleMcaRead32(gpio, offset);
 
@@ -194,7 +227,7 @@ static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
             return STATUS_SUCCESS;
         }
 
-        if (waited >= 50000u)
+        if (waited >= 5000u)
             return STATUS_IO_TIMEOUT;
 
         KeStallExecutionProcessor(10);

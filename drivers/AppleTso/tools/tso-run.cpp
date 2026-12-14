@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,52 @@
 #include <string>
 
 #include "AppleTsoIoctl.h"
+
+/*
+ * Windows Prism's ARM64SINGLECORESPECIFIC compatibility layer disables
+ * software memory-ordering barriers, AND also pins process/thread affinity
+ * to CPU 0 (0x1) assuming no hardware TSO. Because AppleTso enables
+ * Apple Silicon hardware TSO (ACTLR_EL1[EnTSO]=1) across all cores, restore
+ * full multi-core affinity (sysMask) for the child process and any thread
+ * pinned to 0x1 while preserving deliberate non-CPU0 thread masks.
+ */
+static unsigned unpin_child_affinity(DWORD pid, HANDLE hProc, DWORD_PTR targetMask) {
+    if (targetMask == 0 || (targetMask & (targetMask - 1)) == 0) {
+        return 0;
+    }
+    DWORD_PTR procMask = 0, sysMask = 0;
+    if (GetProcessAffinityMask(hProc, &procMask, &sysMask) && procMask != targetMask) {
+        SetProcessAffinityMask(hProc, targetMask);
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    unsigned unpinned = 0;
+    THREADENTRY32 te = {};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
+                te.th32OwnerProcessID == pid) {
+                HANDLE hThread = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
+                                            FALSE, te.th32ThreadID);
+                if (hThread != NULL) {
+                    DWORD_PTR prev = SetThreadAffinityMask(hThread, targetMask);
+                    if (prev == (DWORD_PTR)1ULL) {
+                        unpinned++;
+                    } else if (prev != 0 && prev != targetMask) {
+                        SetThreadAffinityMask(hThread, prev);
+                    }
+                    CloseHandle(hThread);
+                }
+            }
+            te.dwSize = sizeof(te);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return unpinned;
+}
 
 static const wchar_t *kLayersSubkey =
     L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
@@ -163,7 +210,7 @@ static int do_register(const wchar_t *raw_path, bool enable, bool system_scope) 
 static void usage(void) {
     fprintf(stderr,
             "Usage:\n"
-            "  tso-run.exe [--quiet] <program.exe> [args...]\n"
+            "  tso-run.exe [--quiet] [--keep-single-core] <program.exe> [args...]\n"
             "  tso-run.exe --register   [--system] <program.exe>\n"
             "  tso-run.exe --unregister [--system] <program.exe>\n");
 }
@@ -176,6 +223,7 @@ int wmain(int argc, wchar_t **argv) {
 
     int idx = 1;
     bool quiet = false;
+    bool keep_single_core = false;
     if (wcscmp(argv[idx], L"--register") == 0 || wcscmp(argv[idx], L"--unregister") == 0) {
         bool reg = (wcscmp(argv[idx], L"--register") == 0);
         idx++;
@@ -190,9 +238,16 @@ int wmain(int argc, wchar_t **argv) {
         }
         return do_register(argv[idx], reg, sys);
     }
-    if (wcscmp(argv[idx], L"--quiet") == 0) {
-        quiet = true;
-        idx++;
+    while (idx < argc) {
+        if (wcscmp(argv[idx], L"--quiet") == 0) {
+            quiet = true;
+            idx++;
+        } else if (wcscmp(argv[idx], L"--keep-single-core") == 0) {
+            keep_single_core = true;
+            idx++;
+        } else {
+            break;
+        }
     }
     if (idx >= argc) {
         usage();
@@ -243,6 +298,10 @@ int wmain(int argc, wchar_t **argv) {
     }
     std::wstring mutable_cmd = cmdline;
 
+    DWORD_PTR selfProcMask = 0, sysMask = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &selfProcMask, &sysMask);
+    if (sysMask == 0) sysMask = selfProcMask;
+
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
@@ -254,7 +313,32 @@ int wmain(int argc, wchar_t **argv) {
         return 3;
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    if (keep_single_core || sysMask <= 1) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    } else {
+        ULONGLONG startMs = GetTickCount64();
+        unsigned totalUnpinned = 0;
+        bool logged = false;
+        for (;;) {
+            DWORD pollMs = (GetTickCount64() - startMs < 10000ULL) ? 50U : 250U;
+            DWORD wr = WaitForSingleObject(pi.hProcess, pollMs);
+            if (wr != WAIT_TIMEOUT) {
+                break;
+            }
+            unsigned n = unpin_child_affinity(pi.dwProcessId, pi.hProcess, sysMask);
+            if (n > 0) {
+                totalUnpinned += n;
+                if (!logged && !quiet) {
+                    fprintf(stderr, "[tso-run] unpinned ARM64SINGLECORESPECIFIC 0x1 affinity -> 0x%llx (initial=%u threads)\n",
+                            (unsigned long long)sysMask, totalUnpinned);
+                    logged = true;
+                }
+            }
+        }
+        if (!quiet && totalUnpinned > 0) {
+            fprintf(stderr, "[tso-run] total unpinned threads during run: %u\n", totalUnpinned);
+        }
+    }
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);

@@ -11,7 +11,7 @@ ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 ; - synthesize association IEs only when firmware does not provide them;
 ; - translate between Native Wi-Fi frames and firmware Ethernet frames;
 ; - use one TX queue and serialize PTK/GTK firmware writes.
-DriverVer = 08/20/2026,0.148.0.0
+DriverVer = 08/20/2026,0.149.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

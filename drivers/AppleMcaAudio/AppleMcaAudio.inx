@@ -37,7 +37,7 @@ Signature = "$WINDOWS NT$"
 Class = MEDIA
 ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/30/2026,0.3.0.0
+DriverVer = 12/11/2026,0.4.0.0
 CatalogFile = AppleMcaAudio.cat
 PnpLockdown = 1
 
@@ -95,8 +95,13 @@ ServiceBinary = %13%\AppleMcaAudio.sys
 ; section 7 and the "What arming does and does not prove" box in section 3.4.
 ; The amplifiers power on at maximum analog gain with zero digital attenuation,
 ; and sustained output can permanently destroy the voice coils.
+[AppleMcaAudio_Install.NT.HW]
+AddReg = AppleMcaAudio_Install.NT.AddReg
+
 [AppleMcaAudio_Install.NT.AddReg]
 HKR,, AllowSpeakerRender, %REG_DWORD%, 0
+HKR,, SpeakerAudible, %REG_DWORD%, 0
+HKR,, SpeakerguardRequired, %REG_DWORD%, 1
 
 [AppleMcaAudio_Install.NT.Wdf]
 KmdfService = AppleMcaAudio, AppleMcaAudio_Wdf

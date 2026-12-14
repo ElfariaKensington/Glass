@@ -38,9 +38,12 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSgv2Core.h"
+#include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
 #include "AppleSpeakerSafetyCore.h"
 #include "AppleTas2764Core.h"
+#include "AppleTas5770Core.h"
 #include "../AppleDart/AppleDartRuntimeCore.h"
 
 #define NTASI_MCA_POOL_TAG 'aCMA' /* "AMCa" */
@@ -93,6 +96,25 @@
  * offset is recorded so nobody re-derives it, and is deliberately never used.
  */
 #define NTASI_MCA_PS_MCA3_UNUSED 0x3B0u
+
+/* T8103 (J313) PMGR offsets from pmgr reg[0] = 0x23b700000 (live IODeviceTree). */
+#define NTASI_MCA_T8103_PS_SIO_BUSIF 0x01C0u
+#define NTASI_MCA_T8103_PS_SIO       0x01C8u
+#define NTASI_MCA_T8103_PS_I2C1      0x01F8u
+#define NTASI_MCA_T8103_PS_I2C2      0x0200u
+#define NTASI_MCA_T8103_PS_I2C3      0x0208u
+#define NTASI_MCA_T8103_PS_AUDIO_P   0x0228u
+#define NTASI_MCA_T8103_PS_SIO_ADMA  0x0230u
+#define NTASI_MCA_T8103_PS_MCA0      0x02B8u
+#define NTASI_MCA_T8103_PS_MCA1      0x02C0u
+#define NTASI_MCA_T8103_PS_MCA2      0x02C8u
+#define NTASI_MCA_T8103_PS_MCA3      0x02D0u
+
+/* J313 (T8103) speaker amp reset pin on pinctrl_ap (0x23c100000 + 0x2d4). */
+#define NTASI_MCA_T8103_GPIO_SPEAKER_RESET  181u
+#define NTASI_MCA_T8103_SPEAKER_CLUSTER     1u /* FE: mca1a (SERDES + ADMAC ch 4) */
+#define NTASI_MCA_T8103_SPEAKER_PORT_LEFT   0u /* BE: pin0 (mca0 port -> Left TAS5770L) */
+#define NTASI_MCA_T8103_SPEAKER_PORT_RIGHT  1u /* BE: pin1 (mca1 port -> Right TAS5770L) */
 
 /*
  * apple,pmgr-pwrstate register model, matching this repo's ApplePmgr driver and
@@ -346,9 +368,28 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               Mapped[NTASI_MCA_RES_MAX];
     ULONG               MappedLength[NTASI_MCA_RES_MAX];
     ULONG               ResourceCount;
+    BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
+    BOOLEAN             IsT8103;
+    ULONG               AcpiSocId;
+    ULONG               AdtChipId;
+    CHAR                Board[NTASI_SGV2_BOARD_MAX];
+    BOOLEAN             BoardValid;
+    UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
+    BOOLEAN             UnitIdValid;
+    ULONG               SpeakerId;
+    BOOLEAN             SpeakerIdValid;
+    BOOLEAN             AcpiSharedSpeakerResources;
+    BOOLEAN             PmgrResourceShared;
+    BOOLEAN             GpioResourceShared;
     struct ntasi_nco_tables NcoTables;
+    struct ntasi_atsp_state Atsp;
+    struct ntasi_sgv2_interlock Sgv2;
+    BOOLEAN             SpeakerAudibleOptIn;
+    BOOLEAN             SpeakerguardRequired;
+    BOOLEAN             AmpGroupOff;
+    ULONG64             LastAtspIdle100ns;
 
     /*
      * Safety gate, part one.  RenderPermitted is the AND of the ACPI _DSD
@@ -492,8 +533,13 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter);
  * that takes a render authorisation token. */
 NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
                                     struct ntasi_mca_render_auth Auth);
+NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter);
 /* ACTIVE -> MUTE.  Takes no token, deliberately. */
-VOID     AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
+/* Caller holds HwLock. A failed mute enters the hardware fault path. */
+NTSTATUS AppleMcaAmpMuteT8103Locked(PNTASI_MCA_ADAPTER Adapter);
+/* Caller holds HwLock and has validated the J313 audible grant. */
+NTSTATUS AppleMcaAmpApplyT8103CeilingLocked(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- AppleMcaMca.c: NCO + MCA cluster bring-up ------------------------- */
@@ -565,6 +611,8 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
  */
 NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
                                       struct ntasi_mca_render_auth Auth);
+NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Takes no token.  Silencing must never depend on being allowed to drive. */
 VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
 /* Give the IOVA window and the TX SRAM carveout back.  PASSIVE_LEVEL. */
@@ -577,6 +625,8 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+/* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */
 VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
 

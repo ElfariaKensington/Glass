@@ -429,7 +429,7 @@ NTSTATUS AppleIspDirectSurfaceCreateChunked(_Inout_ PNTASI_ISP_DEVICE Device,
     RtlZeroMemory(Surface, sizeof(*Surface));
     RtlZeroMemory(Chunks, sizeof(*Chunks));
 
-    if (!ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova))
+    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     NTSTATUS st = AppleIspDirectAllocChunkedAtIova(Device, iova, alignedSize, Chunks);
@@ -454,7 +454,7 @@ NTSTATUS AppleIspDirectSurfaceCreate(_Inout_ PNTASI_ISP_DEVICE Device,
     ULONGLONG iova = 0;
 
     RtlZeroMemory(Surface, sizeof(*Surface));
-    if (!ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova))
+    if (ntasi_isp_iova_alloc(&Device->Iova, alignedSize, &iova) != NTASI_ISP_IOVA_OK)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     low.QuadPart = 0;
@@ -1124,7 +1124,8 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
 
     ULONG slot = mut->cursor;
     struct ntasi_isp_message req, rsp;
-    ntasi_isp_stream_submit_request(&req, Device->CommandIova, written);
+    ntasi_isp_stream_submit_request(&req, Device->CommandIova,
+                                    ntasi_isp_buflist_request_length(written));
     AppleIspDirectWriteMsg(Device, mut, slot, &req);
     AppleIspDirectRingDoorbell(Device, mut);
 

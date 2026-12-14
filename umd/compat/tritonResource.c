@@ -1098,6 +1098,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
      * primaries (width % 32 == 0, matching J813 2560x1664 = 10240 B/row =
      * 80 * AIL_CACHELINE). Other widths fall back cleanly to standard primary. */
     scanout_candidate = primary &&
+        tritonBridgeRuntimeDeviceRequested() &&
         ((desc.Width & 31u) == 0u) &&
         tritonIsDirectScanoutCandidate(args, desc.Width, desc.Height, usage);
     /* primary_desc=1 on the back buffers proves DXGI accepted a flip-model
@@ -1723,6 +1724,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             if (SUCCEEDED(nt_hr) && resource->pResource != NULL)
                 hr = nt_hr;
         }
+    } else if (!tritonBridgeRuntimeDeviceRequested()) {
+        resource->pResource = NULL;
+        hr = DXGI_ERROR_UNSUPPORTED;
     } else {
         /* Unreachable: a non-adoptable primary already failed the create
          * before pfnAllocateCb.  Kept fail-closed (deallocate and refuse)

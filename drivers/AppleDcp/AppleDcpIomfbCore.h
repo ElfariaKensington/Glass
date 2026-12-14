@@ -415,6 +415,7 @@ struct asi_dcp_iomfb_client {
      * exactly as Asahi's dcp->panel.has_mini_led does
      * (iomfb_template.c:219-239). */
     uint8_t has_mini_led;
+    uint8_t panel_16;
 
     struct asi_dcp_iomfb_memdesc memdesc[ASI_DCP_IOMFB_MAX_MEMDESC];
     struct asi_dcp_iomfb_reg_mapping

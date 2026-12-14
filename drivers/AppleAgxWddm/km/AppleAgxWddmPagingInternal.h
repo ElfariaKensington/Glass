@@ -251,7 +251,19 @@ _Static_assert(PAGE_SIZE == AGXW_WDDM_PAGE_SIZE,
 #define AGXW_TWIN_BUILD_ALL_PARTS (UINT64_C(0xf) << 60)
 
 #define AGXW_PAGING_OWNER_WAIT_MS 11000u
+#define AGXW_PAGING_AGX3_RENDER_WAIT_MS 31000u
+#define AGXW_PAGING_LONG_COMPUTE_WAIT_MS 61000u
 #define AGXW_PAGING_OWNER_POLL_MS 10u
+
+static __inline ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER Adapter)
+{
+    if (AgxwUsesAgx3Backend(Adapter)) {
+        if (AgxwG17RenderHasLongComputeLocked(Adapter))
+            return (ULONGLONG)AGXW_PAGING_LONG_COMPUTE_WAIT_MS * 10000u;
+        return (ULONGLONG)AGXW_PAGING_AGX3_RENDER_WAIT_MS * 10000u;
+    }
+    return (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+}
 
 /* Internal cross-TU paging prototypes */
 VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);

@@ -236,6 +236,22 @@ static void test_fb_validate(void)
         check(asi_disp_timing_j815_fixed(120, &t) == ASI_DISP_ERR_RANGE,
               "j815 rejects 120 Hz");
     }
+
+    check(ASI_DISP_J313_WIDTH == 2560u && ASI_DISP_J313_HEIGHT == 1600u &&
+              ASI_DISP_J313_STRIDE == 10240u &&
+              ASI_DISP_J313_WIDTH_MM == 286u &&
+              ASI_DISP_J313_HEIGHT_MM == 179u,
+          "j313 geometry constants");
+    check(asi_disp_fb_is_j313_native(2560, 1600, 10240), "j313 native match");
+    check(!asi_disp_fb_is_j313_native(2560, 1664, 10240), "j813 not j313");
+    check(!asi_disp_fb_is_j313_native(2560, 1600, 10304), "j313 padded stride");
+    {
+        struct asi_disp_timing t;
+        check(asi_disp_timing_j313_fixed(60, &t) == ASI_DISP_OK, "j313 60 Hz");
+        check(t.hactive == 2560u && t.vactive == 1600u, "j313 active size");
+        check(asi_disp_timing_j313_fixed(120, &t) == ASI_DISP_ERR_RANGE,
+              "j313 rejects 120 Hz");
+    }
 }
 
 int main(void)

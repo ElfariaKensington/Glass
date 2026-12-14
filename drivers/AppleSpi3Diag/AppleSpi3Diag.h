@@ -27,8 +27,28 @@ typedef struct _APPLE_SPI3_VHF_CONTEXT {
     UCHAR Interface;
 } APPLE_SPI3_VHF_CONTEXT, *PAPPLE_SPI3_VHF_CONTEXT;
 
+typedef struct _APPLE_SPI3_BOARD_PROFILE {
+    ULONGLONG SpiPa;
+    ULONGLONG ApGpioPa;
+    ULONGLONG NubGpioPa;
+    ULONG ApGpioMinLength;
+    ULONG ClkRefHz;
+    ULONG EnablePin;
+    ULONG ReadyPin;
+    ULONG ReadyInterruptGroup;
+} APPLE_SPI3_BOARD_PROFILE, *PAPPLE_SPI3_BOARD_PROFILE;
+
+#include "../AppleMtpHid/AppleKeyboardFn.h"
+
+/* FN-KEYS-FAILURE-MODES.md: keyboard descriptor plus the collections the
+ * shared Fn core appends (Consumer Control, 47 bytes; Glass#67 adds a
+ * 27-byte Fn/Globe collection).  If the appended descriptor does not fit,
+ * the Fn layer stays off and keys pass through unchanged (K9). */
+#define APPLE_SPI3_KEYBOARD_DESCRIPTOR_MAX (APPLE_SPI_HID_DESCRIPTOR_MAX + 128U)
+
 typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     WDFDEVICE Device;
+    const APPLE_SPI3_BOARD_PROFILE *Board;
     WDFINTERRUPT InputInterrupt;
     WDFINTERRUPT SpiInterrupt;
     WDFWORKITEM VhfWorkItem;
@@ -58,6 +78,12 @@ typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     ULONG TrackpadReportErrors;
     ULONG SubmitErrors;
     APPLE_HID_INPUT_LAYOUT KeyboardInputLayout;
+    APPLE_KBD_FN_STATE KeyboardFn;
+    BOOLEAN KeyboardFnActive;
+    UCHAR KeyboardFnMode;
+    UCHAR KeyboardDescriptor[APPLE_SPI3_KEYBOARD_DESCRIPTOR_MAX];
+    USHORT KeyboardDescriptorLength;
+    ULONG KeyboardConsumerReports;
     APPLE_TRACKPAD_MOUSE_STATE TrackpadMouse;
     APPLE_TRACKPAD_PRECISION_STATE TrackpadPrecision;
     UCHAR TrackpadDescriptor[APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH];

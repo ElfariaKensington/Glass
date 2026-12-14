@@ -221,7 +221,8 @@ int agxw_read_retention_ranges_overlap_span(
     uint64_t mutation_length);
 
 void agxw_queue_plan_build(
-    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT]);
+    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT],
+    bool g13);
 void agxw_queue_event_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_EVENT_OBJECT_COUNT]);
 void agxw_queue_buffer_plan_build(
@@ -244,6 +245,7 @@ int agxw_queue_materialize(
     uint32_t queue_id,
     uint32_t priority,
     const struct agxw_queue_object_view views[AGXW_QUEUE_OBJECT_COUNT],
+    bool g13,
     struct agxw_queue_materialized *out);
 
 int agxw_queue_event_materialize(
@@ -256,6 +258,7 @@ int agxw_queue_buffer_materialize(
         global_views[AGXW_QUEUE_BUFFER_OBJECT_COUNT],
     const struct agxw_queue_vm_object_view
         vm_views[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT],
+    bool g13,
     struct agxw_queue_buffer_materialized *out);
 
 #if defined(__cplusplus)

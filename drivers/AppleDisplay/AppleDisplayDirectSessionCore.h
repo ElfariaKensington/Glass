@@ -200,6 +200,10 @@ struct asi_direct_session_ops {
      * ProMotion panels: with swap.timestamp == 0, DCP completes swaps only on
      * every second vblank (60 Hz). NULL preserves legacy zero-timestamp swaps. */
     uint64_t (*now_ticks_24mhz)(void *opaque);
+    /* Optional. Stream-aware whole-SID invalidation; required when sid_dcp ==
+     * sid_scanout (e.g. J313 where both dart-dcp and dart-disp0 use SID 0).
+     * When NULL, the session falls back to invalidate(opaque, sid). */
+    int (*invalidate_stream)(void *opaque, uint32_t stream, uint32_t sid);
 };
 
 struct asi_direct_session_config {
@@ -238,6 +242,7 @@ struct asi_direct_report_window {
 struct asi_direct_stream_context {
     struct asi_direct_session *session;
     uint32_t sid;
+    uint32_t stream; /* enum asi_direct_stream_index */
     /* Range build: the DVAs the next scanout-stream invalidate may cover
      * (set by map_scanout around each handoff call; never a whole stream). */
     uint64_t range_first, range_last;

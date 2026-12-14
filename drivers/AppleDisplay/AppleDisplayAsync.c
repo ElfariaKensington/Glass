@@ -603,16 +603,33 @@ static VOID AppleDisplayArmDcpepWatchdogLocked(
         AppleDisplayDcpepWatchdogTimer == NULL) {
         return;
     }
-    DeadlineUs = asi_dcp_dcpep_runtime_async_deadline_us(
-        &Device->DcpPlatform.Rtkit.Dcpep);
-    if (DeadlineUs == 0u) {
-        (VOID)ExCancelTimer(AppleDisplayDcpepWatchdogTimer, NULL);
-        return;
+    {
+        BOOLEAN Polling = Device->DcpPlatform.PollingOnly ||
+                          !Device->DcpPlatform.InterruptsReady;
+        BOOLEAN SwapPending =
+            Device->DcpPlatform.Rtkit.Swap.submitted_count >
+            Device->DcpPlatform.Rtkit.Swap.completed_count +
+                Device->DcpPlatform.Rtkit.Swap.abandoned_count;
+
+        DeadlineUs = asi_dcp_dcpep_runtime_async_deadline_us(
+            &Device->DcpPlatform.Rtkit.Dcpep);
+        if (DeadlineUs == 0u) {
+            if (Polling && SwapPending) {
+                Due.QuadPart = -(LONGLONG)(1000u * 10u);
+                (VOID)ExSetTimer(AppleDisplayDcpepWatchdogTimer, Due.QuadPart,
+                                 0, NULL);
+                return;
+            }
+            (VOID)ExCancelTimer(AppleDisplayDcpepWatchdogTimer, NULL);
+            return;
+        }
+        NowUs = (uint64_t)KeQueryInterruptTimePrecise(&Qpc) / 10u;
+        RemainingUs = DeadlineUs > NowUs ? DeadlineUs - NowUs : 1u;
+        if (Polling && RemainingUs > 500u)
+            RemainingUs = 500u;
+        Due.QuadPart = -(LONGLONG)(RemainingUs * 10u);
+        (VOID)ExSetTimer(AppleDisplayDcpepWatchdogTimer, Due.QuadPart, 0, NULL);
     }
-    NowUs = (uint64_t)KeQueryInterruptTimePrecise(&Qpc) / 10u;
-    RemainingUs = DeadlineUs > NowUs ? DeadlineUs - NowUs : 1u;
-    Due.QuadPart = -(LONGLONG)(RemainingUs * 10u);
-    (VOID)ExSetTimer(AppleDisplayDcpepWatchdogTimer, Due.QuadPart, 0, NULL);
 }
 
 static VOID AppleDisplayCancelDcpepWatchdog(VOID)
@@ -1242,6 +1259,11 @@ NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
          * (DIRECT-GATE-FAILURE-MODEL.md items 30-32). */
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
             BOOLEAN PowerOn = DevicePowerState == PowerDeviceD0 ? TRUE : FALSE;
+            if (PowerOn && Device->BlankedForTopologyRelease) {
+                /* Internal panel was released by topology (e.g. Second screen
+                 * only); keep it dark until CommitVidPn restores the path. */
+                goto Exit;
+            }
             (VOID)AppleDisplayDirectOwnerSetPanelPower(PowerOn);
             if (PowerOn && Device->BrightnessInterfaceEnabled &&
                 Device->BrightnessUpdatePending) {

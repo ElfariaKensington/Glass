@@ -16,7 +16,7 @@
 #define MAX_FREQUENCY_KHZ 1578000u /* J813 M5 P12 top operating point (1578 MHz) */
 #define USC_GENERATION 3u     /* AGX3 */
 #define GPU_HAL_GENERATION 300u /* DRM_ASAHI_GPU_HAL_300 */
-#define MAX_COMMANDS 16u      /* Multi-command submissions (up to 16 hardware commands per DMA packet) */
+#define MAX_COMMANDS 64u      /* Multi-command submissions (<= AGXW_G17R_MAX_COMMANDS) */
 /* file.rs constants. */
 #define MAX_ATTACHMENTS 16u   /* microseq::MAX_ATTACHMENTS */
 #define TIMESTAMP_HZ UINT64_C(1000000000) /* "User timestamps always in nanoseconds" */
@@ -74,7 +74,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (out == NULL)
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
-    if (identity == NULL || !agxw_profile_is_42bit(profile))
+    if (identity == NULL || !agxw_profile_is_unified(profile))
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
 
     /* regs.rs get_g17_id / T6031 G15C identity. */
@@ -93,6 +93,46 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (revision != 0x00u && revision != 0x01u && revision != 0x10u && revision != 0x11u &&
         revision != 0x20u && revision != 0x21u)
         return AGXW_G17_PARAMS_ERR_NODEV;
+
+    if (profile->id == AGXW_PROFILE_J313)
+    {
+        /* T8103 (Apple M1, G13G): family 0x04, variant 0x02 ('G'), 1 die,
+         * 1 cluster x 8 cores (7 or 8 active cores on MacBook Air J313). */
+        if (((identity->id_version >> 24) & 0xffu) != 0x04u ||
+            ((identity->id_version >> 16) & 0xffu) != 0x02u ||
+            dies != 1u || clusters != 1u || cores != 8u ||
+            (total != 7u && total != 8u))
+            return AGXW_G17_PARAMS_ERR_NODEV;
+        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
+            return AGXW_G17_PARAMS_ERR_IO;
+
+        out->gpu_generation = 13u;
+        out->gpu_variant = 0x47u; /* 'G' */
+        out->gpu_revision = revision;
+        out->chip_id = 0x8103u;
+        out->num_dies = dies;
+        out->num_clusters_total = clusters;
+        out->num_cores_per_cluster = cores;
+        for (uint32_t c = 0; c < count; c++)
+            out->core_masks[c] = masks[c];
+        out->max_frequency_khz = 1278000u;
+        out->usc_generation = 2u; /* AGX2 */
+        out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
+        out->max_commands_per_submission = MAX_COMMANDS;
+        out->max_attachments = MAX_ATTACHMENTS;
+        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
+        out->vm_start = profile->user_start;
+        out->vm_end = profile->user_end;
+        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
+        out->memory_limit = 0u;
+        out->client_memory_limit = 0u;
+        /* G13G 27.2 does NOT support SOFT_FAULTS; advertise fragment barriers
+         * and published hardware timestamps. */
+        out->features = AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
+        return 0;
+    }
 
     if (profile->id == AGXW_PROFILE_J516C)
     {
@@ -118,7 +158,7 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->max_frequency_khz = 1380000u;
         out->usc_generation = USC_GENERATION;
         out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
-        out->max_commands_per_submission = MAX_COMMANDS; /* multi-command submission parity across AGX3 */
+        out->max_commands_per_submission = 64u; /* multi-command submission (<= AGXW_G17R_MAX_COMMANDS) */
         out->max_attachments = MAX_ATTACHMENTS;
         out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
         out->vm_start = profile->user_start;
@@ -126,7 +166,24 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        /* Do NOT advertise AGXW_G17_FEATURE_SOFT_FAULTS on G15C: Linux g15/mod.rs:682
+         * & g15/params.rs:8 confirm G15 GLOBALS +0x1235=3 only drops unmapped shader
+         * writes, not unmapped reads (advertising SOFT_FAULTS makes Mesa speculate
+         * unguarded loads from NULL+offset -> UL1C level-0 unmapped read faults). */
+        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+                        AGXW_G17_FEATURE_FEW_PRIMITIVES |
+                        AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_RENDER_RAY_QUERY |
+                        AGXW_G17_FEATURE_BOUNDED_AS_BUILD |
+                        AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                        AGXW_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                        AGXW_G17_FEATURE_RENDER_MESH_OUTPUT |
+                        AGXW_G17_FEATURE_VDM_USC_INVALIDATE |
+                        AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                        AGXW_G17_FEATURE_ORDERED_PARTIAL_RENDERS |
+                        AGXW_G17_FEATURE_TILE_BUFFER_48K |
+                        AGXW_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |
+                        AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED;
         return 0;
     }
 
@@ -179,10 +236,12 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
      * strong completion flush on CDM streams). */
     out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                     AGXW_G17_FEATURE_RENDER_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
                     AGXW_G17_FEATURE_COMPUTE_RESOURCES |
-                    AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+                    AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+                    AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS;
     return 0;
 }
 

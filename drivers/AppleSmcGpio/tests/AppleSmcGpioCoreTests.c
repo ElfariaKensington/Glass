@@ -52,6 +52,60 @@ static void test_key_map(void)
           "huge pin refused");
 }
 
+/* The SMCG _DSD "ntasp,smc-gpio-key-format" selects the key family: "gP"
+ * (apple,smc-gpio, the default) or "gp" (apple,smc-low-gpio, J514s gp19). */
+static void test_key_format(void)
+{
+    uint32_t format = 0xFFu;
+    uint32_t key;
+
+    check(ntasi_smcgpio_key_format_parse("gP%02x", &format) ==
+              NTASI_SMCGPIO_OK && format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "gP%02x -> smc-gpio");
+    check(ntasi_smcgpio_key_format_parse("gp%02x", &format) ==
+              NTASI_SMCGPIO_OK && format == NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO,
+          "gp%02x -> smc-low-gpio");
+    /* Anything else is refused and falls back to the default family. */
+    format = 0xFFu;
+    check(ntasi_smcgpio_key_format_parse("gq%02x", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED &&
+              format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "unknown format refused, default kept");
+    check(ntasi_smcgpio_key_format_parse("gp%02X", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED,
+          "case of the hex conversion matters");
+    check(ntasi_smcgpio_key_format_parse("", &format) ==
+              NTASI_SMCGPIO_ERR_REFUSED,
+          "empty format refused");
+    check(ntasi_smcgpio_key_format_parse(NULL, &format) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT &&
+              format == NTASI_SMCGPIO_KEY_FORMAT_GPIO,
+          "NULL format refused");
+    check(ntasi_smcgpio_key_format_parse("gp%02x", NULL) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT,
+          "NULL out refused");
+
+    check(ntasi_smcgpio_key_for_pin_format(
+              25, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gp19"),
+          "low-gpio pin 25 -> gp19");
+    check(ntasi_smcgpio_key_for_pin_format(
+              26, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gp1a"),
+          "low-gpio pin 26 -> gp1a");
+    check(ntasi_smcgpio_key_for_pin_format(
+              25, NTASI_SMCGPIO_KEY_FORMAT_GPIO, &key) ==
+              NTASI_SMCGPIO_OK && key == key4("gP19"),
+          "smc-gpio pin 25 -> gP19");
+    check(ntasi_smcgpio_key_for_pin_format(25, 2u, &key) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT && key == 0,
+          "unknown format value refused");
+    check(ntasi_smcgpio_key_for_pin_format(
+              64, NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO, &key) ==
+              NTASI_SMCGPIO_ERR_ARGUMENT,
+          "low-gpio pin 64 outside the namespace");
+}
+
 /* CMD_OUTPUT | value (gpio-macsmc.c:30, :187-198). */
 static void test_output_command(void)
 {
@@ -329,6 +383,7 @@ static void test_charge_limit_mapping(void)
 int main(void)
 {
     test_key_map();
+    test_key_format();
     test_output_command();
     test_allow_list();
     test_mtp_reset_mask();

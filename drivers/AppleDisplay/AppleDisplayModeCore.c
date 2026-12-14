@@ -268,6 +268,22 @@ bool asi_disp_fb_is_j516c_native(uint32_t width, uint32_t height,
            stride == ASI_DISP_J516C_STRIDE;
 }
 
+int asi_disp_timing_j313_fixed(uint32_t refresh_hz,
+                                struct asi_disp_timing *out)
+{
+    if (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ)
+        return ASI_DISP_ERR_RANGE;
+    return asi_disp_timing_mu_rb(ASI_DISP_J313_WIDTH, ASI_DISP_J313_HEIGHT,
+                                  refresh_hz, out);
+}
+
+bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
+                                uint32_t stride)
+{
+    return width == ASI_DISP_J313_WIDTH && height == ASI_DISP_J313_HEIGHT &&
+           stride == ASI_DISP_J313_STRIDE;
+}
+
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
                                          bool iomfb_ready,
                                          bool fixed_120_enabled,

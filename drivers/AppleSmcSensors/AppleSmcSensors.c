@@ -54,10 +54,10 @@ typedef struct _SMCS_KEY_SPEC {
 } SMCS_KEY_SPEC;
 
 static const SMCS_KEY_SPEC g_TempSpecs[APPLE_SMC_TEMP_SENSOR_COUNT] = {
-    { {'T','V','D','0'}, { "Tf06", "Tf04", "Tp01", NULL }, "SoC Die",       "Apple Silicon SoC Die",     0 },
-    { {'T','p','0','0'}, { "Tf16", "Tf14", "Tp09", NULL }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
-    { {'T','g','0','4'}, { "Tf36", "Tf26", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
-    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf46", NULL }, "Chassis Skin",  "Apple Chassis Skin",        0 },
+    { {'T','V','D','0'}, { "Tf04", "Tp0b", "Tp01", NULL }, "SoC Die",       "Apple Silicon SoC Die",     0 },
+    { {'T','p','0','0'}, { "Tp0b", "Tp05", "Tf14", "Tp09" }, "CPU P-Cluster", "Apple Silicon CPU P-Core",  0 },
+    { {'T','g','0','4'}, { "Tf34", "Tf24", "Tg0f", NULL }, "GPU Die",       "Apple Silicon GPU",         0 },
+    { {'T','s','0','P'}, { "Ts0S", "Ts1S", "Tf44", NULL }, "Chassis Skin",  "Apple Chassis Skin",        0 },
     { {'T','H','0','T'}, { "TH0x", "TH0a", "TH0b", NULL }, "NVMe SSD",      "Apple NVMe SSD",            0 },
     { {'T','B','0','T'}, { "TB1T", "TB2T", NULL,   NULL }, "Battery Pack",  "Apple Battery Temp",        0 },
     { {'T','W','0','P'}, { "TW0p", NULL,   NULL,   NULL }, "Wi-Fi/BT",      "Apple Wi-Fi/BT Temp",       0 },
@@ -819,7 +819,7 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
                     RtlCopyMemory(firstKey, g_TempSpecs[i].Key, 4);
                     firstMilli = milliC;
                     /* Require > 1.0 C so stub 0.00 C keys (e.g. Tg04 on T6031)
-                     * fall through to the board's live sensor key (e.g. Tf36). */
+                     * fall through to the board's live sensor key (e.g. Tf34). */
                     if (milliC > 1000) {
                         RtlCopyMemory(Ctx->TempKeys[i], g_TempSpecs[i].Key, 4);
                         Ctx->TempKeyResolved[i] = TRUE;

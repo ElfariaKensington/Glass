@@ -12,6 +12,7 @@
 
 typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         Present;
+    BOOLEAN         ProxyUsb4Only; /* Aura owns USB2PHY/DWC3/PIPE; driver touches ACIOPHY core + HPM only */
     uint32_t        PortIndex;
     uint8_t         SpmiBus;      /* 0 = nub-spmi-a0, 1 = nub-spmi-a1 (J516c Port 2) */
     uint8_t         HpmUsid;
@@ -44,6 +45,14 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ReconfigCount;
     uint32_t        LastError;
 
+    /* T8142 DP Alt Mode state */
+    BOOLEAN         DpAuxOn;
+    BOOLEAN         DpXbarRouted;
+    BOOLEAN         DpXbarLinkUp;
+    uint8_t         DpActivePairs;
+    uint32_t        DpLinkRateMbps;
+    uint32_t        DpXbarState;
+
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
 
@@ -68,6 +77,8 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     ParkPipeUnlocked;
     BOOLEAN     WakeAndRcalAllModes;
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
+    uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
+    BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];
@@ -97,6 +108,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     uint32_t        ChipId;
     uint32_t        BoardId;
     uint32_t        GuestPortMask;
+    uint32_t        ProxyUsb4PortMask;
     uint32_t        HandoffSections;
 
     APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];

@@ -181,10 +181,18 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
         (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
         { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
-    for (i = 0; i < count; i++)
-        if (pages[i] == 0 || ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
-                pages[i], 0, &pte) != NTASI_DART_OK)
-            { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    {
+        const bool is_t8020 =
+            b->session->board != NULL && b->session->board->dart_t8020 != 0u;
+        const struct ntasi_dart_params *dart_params =
+            is_t8020 ? &ntasi_dart_params_t8020 : &ntasi_dart_params_t8110;
+        for (i = 0; i < count; i++)
+            if (pages[i] == 0 ||
+                (is_t8020 && (pages[i] >> 36u) != 0u) ||
+                ntasi_dart_pte_encode(dart_params, pages[i], 0, &pte) !=
+                    NTASI_DART_OK)
+                { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    }
     for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token == 0) { f = &b->surfaces[i]; break; }
     if (f == NULL)

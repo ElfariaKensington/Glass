@@ -4540,6 +4540,419 @@ static void run_external_brightness_and_sleep(void)
     memset(ext_expected, 0, sizeof(ext_expected));
 }
 
+struct t8020_mmio_mock {
+    uint32_t stream_select;
+    uint32_t stream_command;
+    uint32_t busy_after_write;
+    unsigned barriers;
+    unsigned select_writes;
+    unsigned cmd_writes;
+};
+
+static int t8020_mock_read32(void *ctx, uint32_t offset, uint32_t *val)
+{
+    struct t8020_mmio_mock *m = ctx;
+    if (offset == NTASI_DART_T8020_HANDOFF_STREAM_COMMAND_OFFSET) {
+        if (m->cmd_writes > 0u && m->busy_after_write > 0u) {
+            m->busy_after_write--;
+            *val = NTASI_DART_T8020_HANDOFF_TLB_BUSY;
+        } else {
+            *val = m->stream_command;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static int t8020_mock_write32(void *ctx, uint32_t offset, uint32_t val)
+{
+    struct t8020_mmio_mock *m = ctx;
+    if (offset == NTASI_DART_T8020_HANDOFF_STREAM_SELECT_OFFSET) {
+        m->stream_select = val;
+        m->select_writes++;
+        return 0;
+    }
+    if (offset == NTASI_DART_T8020_HANDOFF_STREAM_COMMAND_OFFSET) {
+        m->stream_command = val;
+        m->cmd_writes++;
+        return 0;
+    }
+    return -1;
+}
+
+static int t8020_mock_barrier(void *ctx)
+{
+    struct t8020_mmio_mock *m = ctx;
+    m->barriers++;
+    return 0;
+}
+
+struct j313_dart_mock {
+    uint64_t tables[4][2048];
+    uint64_t table_pa[4];
+    unsigned table_next;
+    unsigned barriers;
+    unsigned inv_stream_calls[ASI_DIRECT_STREAM_COUNT];
+    uint32_t inv_last_sid[ASI_DIRECT_STREAM_COUNT];
+    unsigned legacy_inv_calls;
+};
+
+static int j313_alloc_table(void *opaque, uint64_t **cpu, uint64_t *pa)
+{
+    struct j313_dart_mock *m = opaque;
+    if (m->table_next >= 4u)
+        return -1;
+    memset(m->tables[m->table_next], 0, sizeof(m->tables[0]));
+    *cpu = m->tables[m->table_next];
+    *pa = m->table_pa[m->table_next];
+    m->table_next++;
+    return 0;
+}
+
+static void j313_rel_table(void *opaque, uint64_t *cpu, uint64_t pa)
+{
+    (void)opaque;
+    (void)cpu;
+    (void)pa;
+}
+
+static void j313_barrier(void *opaque)
+{
+    struct j313_dart_mock *m = opaque;
+    m->barriers++;
+}
+
+static int j313_inv_handoff(void *opaque)
+{
+    struct j313_dart_mock *m = opaque;
+    m->legacy_inv_calls++;
+    return 0;
+}
+
+static uint32_t j313_dummy_r32(void *opaque, uint32_t off)
+{
+    (void)opaque;
+    (void)off;
+    return 0u;
+}
+static uint64_t j313_dummy_r64(void *opaque, uint32_t off)
+{
+    (void)opaque;
+    (void)off;
+    return 0u;
+}
+static void j313_dummy_w64(void *opaque, uint32_t off, uint64_t v)
+{
+    (void)opaque;
+    (void)off;
+    (void)v;
+}
+static int j313_dummy_alloc_pages(void *opaque, size_t sz,
+                                  struct asi_direct_pages *p)
+{
+    (void)opaque;
+    (void)sz;
+    (void)p;
+    return -1;
+}
+static void j313_dummy_rel_pages(void *opaque, struct asi_direct_pages *p)
+{
+    (void)opaque;
+    (void)p;
+}
+static int j313_dummy_inv(void *opaque, uint32_t sid)
+{
+    struct j313_dart_mock *m = opaque;
+    (void)sid;
+    m->legacy_inv_calls++;
+    return 0;
+}
+static int j313_inv_stream(void *opaque, uint32_t stream, uint32_t sid)
+{
+    struct j313_dart_mock *m = opaque;
+    if (stream >= ASI_DIRECT_STREAM_COUNT)
+        return -1;
+    m->inv_stream_calls[stream]++;
+    m->inv_last_sid[stream] = sid;
+    return 0;
+}
+static int j313_dummy_dart_errors(void *opaque,
+                                  struct asi_direct_dart_snapshot *snap)
+{
+    (void)opaque;
+    (void)snap;
+    return 0;
+}
+static int j313_dummy_pump(void *opaque)
+{
+    (void)opaque;
+    return 0;
+}
+static uint64_t j313_dummy_now(void *opaque)
+{
+    (void)opaque;
+    return 1000u;
+}
+static int j313_dummy_prop_alloc(void *opaque, size_t sz, void **buf)
+{
+    (void)opaque;
+    (void)sz;
+    (void)buf;
+    return -1;
+}
+static void j313_dummy_prop_free(void *opaque, void *buf)
+{
+    (void)opaque;
+    (void)buf;
+}
+
+static void run_j313_t8020_contract(void)
+{
+    /* 1. T8020 MMIO invalidation sequence and error gates. */
+    {
+        struct t8020_mmio_mock m;
+        struct ntasi_dart_t8110_handoff_mmio_io io = {
+            &m, t8020_mock_read32, t8020_mock_write32, t8020_mock_barrier};
+        uint32_t reads = 0u;
+
+        memset(&m, 0, sizeof(m));
+        CHECK(ntasi_dart_t8020_handoff_invalidate(&io, 4u, 16u, &reads) ==
+              NTASI_DART_T8110_HANDOFF_MMIO_OK);
+        CHECK(m.barriers == 1u && m.select_writes == 1u &&
+              m.stream_select == (1u << 4u) && m.cmd_writes == 1u &&
+              m.stream_command == NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE &&
+              reads == 1u);
+
+        /* Reject SID > 15 (T8103 max_sid_count == 16). */
+        CHECK(ntasi_dart_t8020_handoff_invalidate(&io, 16u, 16u, &reads) ==
+              NTASI_DART_T8110_HANDOFF_MMIO_ERR_ARGUMENT);
+
+        /* Pre-busy rejected without writing. */
+        memset(&m, 0, sizeof(m));
+        m.stream_command = NTASI_DART_T8020_HANDOFF_TLB_BUSY;
+        CHECK(ntasi_dart_t8020_handoff_invalidate(&io, 0u, 16u, &reads) ==
+              NTASI_DART_T8110_HANDOFF_MMIO_ERR_BUSY);
+        CHECK(m.select_writes == 0u && m.cmd_writes == 0u);
+
+        /* Stuck busy after issue returns ERR_TIMEOUT with exact poll count. */
+        memset(&m, 0, sizeof(m));
+        m.busy_after_write = 100u;
+        CHECK(ntasi_dart_t8020_handoff_invalidate(&io, 0u, 8u, &reads) ==
+              NTASI_DART_T8110_HANDOFF_MMIO_ERR_TIMEOUT);
+        CHECK(reads == 8u && m.select_writes == 1u && m.cmd_writes == 1u);
+        CHECK(ntasi_dart_t8020_handoff_invalidate(&io, 0u, 0u, &reads) ==
+              NTASI_DART_T8110_HANDOFF_MMIO_ERR_ARGUMENT);
+    }
+
+    /* 2. T8020 handoff page-table encoding (L1 & L2) at 0xc0000000..0xd0000000. */
+    {
+        static uint64_t root[2048];
+        uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {root};
+        struct ntasi_dart_handoff_runtime rt;
+        static struct j313_dart_mock mock;
+        const struct ntasi_dart_handoff_ops hops = {
+            j313_alloc_table, j313_rel_table, j313_barrier, j313_inv_handoff};
+        const uint64_t pages[2] = {UINT64_C(0x880000000),
+                                   UINT64_C(0x880004000)};
+        uint64_t iova = 0u;
+
+        memset(root, 0, sizeof(root));
+        memset(&mock, 0, sizeof(mock));
+        mock.table_pa[0] = UINT64_C(0x801234000);
+        /* 40-bit DVA must be rejected on T8020 (32-bit IAS). */
+        CHECK(ntasi_dart_handoff_init_with_params(
+                  &rt, roots, ASI_J813_ARENA_BASE, ASI_J813_ARENA_LENGTH, &hops,
+                  &mock, &ntasi_dart_params_t8020) ==
+              NTASI_DART_HANDOFF_ERR_RANGE);
+        CHECK(ntasi_dart_handoff_init_with_params(
+                  &rt, roots, ASI_J313_ARENA_BASE, ASI_J313_ARENA_LENGTH, &hops,
+                  &mock, &ntasi_dart_params_t8020) == NTASI_DART_HANDOFF_OK);
+        CHECK(ntasi_dart_handoff_map_pages(&rt, pages, 2u, &iova) ==
+              NTASI_DART_HANDOFF_OK);
+        CHECK(iova == ASI_J313_ARENA_BASE);
+        /* T8020 L1 entry at slot 96: PA in bits 39:14 | VALID (bit 0). */
+        CHECK(root[96] == (UINT64_C(0x801234000) | NTASI_DART_PTE_VALID));
+        /* T8020 L2 leaf PTEs: PA in bits 39:14 | SP_END=0xfff | DISABLE_SP | VALID. */
+        CHECK(mock.tables[0][0] == UINT64_C(0x000fff0880000003));
+        CHECK(mock.tables[0][1] == UINT64_C(0x000fff0880004003));
+        CHECK(ntasi_dart_handoff_unmap(&rt, iova, 2u * PAGE) ==
+              NTASI_DART_HANDOFF_OK);
+        CHECK(ntasi_dart_handoff_detach(&rt) == NTASI_DART_HANDOFF_OK);
+        CHECK(root[96] == 0u);
+    }
+
+    /* 3. Probe gate & crashlog lookup with sid_dcp == sid_scanout == 0. */
+    {
+        static struct asi_direct_probe_result p;
+        uint64_t roots[ASI_DIRECT_STREAM_COUNT];
+        struct asi_direct_crashlog_where where;
+
+        asi_direct_probe_init_ex(&asi_dcp_board_j313, &p);
+        p.armed = true;
+        p.registers_read = true;
+        p.status = ASI_DIRECT_OK;
+        p.asc_cpu_control = ASI_J813_ASC_CPU_CONTROL_RUN;
+        p.mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_EMPTY;
+        p.mbox_i2a_control = NTASI_ASC_MBOX_CONTROL_EMPTY;
+        for (unsigned i = 0; i < ASI_DIRECT_PROBE_STREAMS; i++) {
+            p.streams[i].attach_status = 0;
+            p.streams[i].walked = 1u;
+            p.streams[i].walk_status = ASI_DIRECT_OK;
+            p.streams[i].os_ram_pages = 0u;
+            p.streams[i].pa_width = 36u;
+        }
+        p.streams[0].root_physical = UINT64_C(0x8ff004000); /* disp0 sid 0 */
+        p.streams[1].root_physical = UINT64_C(0x8ff008000); /* disp0 sid 4 */
+        p.streams[2].root_physical = UINT64_C(0x8ff00c000); /* dcp sid 0 */
+        CHECK(asi_direct_gate_check_probe_ex(&asi_dcp_board_j313, &p, roots) ==
+              ASI_DIRECT_GATE_OK);
+        CHECK(roots[ASI_DIRECT_STREAM_SCANOUT] == UINT64_C(0x8ff004000));
+        CHECK(roots[ASI_DIRECT_STREAM_PIODMA] == UINT64_C(0x8ff008000));
+        CHECK(roots[ASI_DIRECT_STREAM_DCP] == UINT64_C(0x8ff00c000));
+
+        /* Crashlog must resolve against stream 2 (DCP sid 0), not stream 0 (scanout sid 0). */
+        p.run_count = 2u;
+        p.runs[0] = (struct asi_direct_probe_run){
+            UINT64_C(0x1000000), UINT64_C(0x811100000), 0x20000u, 0u, 0u};
+        p.runs[1] = (struct asi_direct_probe_run){
+            UINT64_C(0x1000000), UINT64_C(0x822200000), 0x20000u, 2u, 0u};
+        CHECK(asi_direct_crashlog_locate_ex(&asi_dcp_board_j313, &p,
+                                            UINT64_C(0x1000000), 0x10000u,
+                                            &where) == ASI_DIRECT_OK);
+        CHECK(where.physical == UINT64_C(0x822200000));
+
+        /* Wrong dart_role on DCP stream must be rejected even though sid == 0. */
+        p.streams[2].dart_role = ASI_DIRECT_DISP0_DART;
+        CHECK(asi_direct_gate_check_probe_ex(&asi_dcp_board_j313, &p, roots) ==
+              ASI_DIRECT_GATE_ERR_PROBE);
+    }
+
+    /* 4. Session stream-aware invalidation & T8020 scanout 36-bit PA gate. */
+    {
+        static uint64_t r_dcp[2048], r_pio[2048], r_scan[2048];
+        static struct asi_direct_session s;
+        static struct j313_dart_mock mock;
+        static struct asi_direct_external ext;
+        struct asi_direct_session_ops ops;
+        struct asi_direct_session_config cfg;
+        uint64_t iova = 0u;
+        const uint64_t good_page = UINT64_C(0x881000000);
+        const uint64_t bad_page = UINT64_C(0x1080000000); /* > 36 bits */
+        uint64_t token = 0u, dva = 0u;
+
+        memset(r_dcp, 0, sizeof(r_dcp));
+        memset(r_pio, 0, sizeof(r_pio));
+        memset(r_scan, 0, sizeof(r_scan));
+        memset(&mock, 0, sizeof(mock));
+        mock.table_pa[0] = UINT64_C(0x802000000);
+        mock.table_pa[1] = UINT64_C(0x802004000);
+        mock.table_pa[2] = UINT64_C(0x802008000);
+
+        memset(&ops, 0, sizeof(ops));
+        ops.cpu_read32 = j313_dummy_r32;
+        ops.mailbox_read32 = j313_dummy_r32;
+        ops.mailbox_read64 = j313_dummy_r64;
+        ops.mailbox_write64 = j313_dummy_w64;
+        ops.dma_read_barrier = j313_barrier;
+        ops.dma_write_barrier = j313_barrier;
+        ops.allocate_pages = j313_dummy_alloc_pages;
+        ops.release_pages = j313_dummy_rel_pages;
+        ops.allocate_table = j313_alloc_table;
+        ops.release_table = j313_rel_table;
+        ops.publish_barrier = j313_barrier;
+        ops.invalidate = j313_dummy_inv;
+        ops.invalidate_stream = j313_inv_stream;
+        ops.dart_errors = j313_dummy_dart_errors;
+        ops.pump = j313_dummy_pump;
+        ops.now_us = j313_dummy_now;
+        ops.wall_clock_ms = j313_dummy_now;
+        ops.prop_alloc = j313_dummy_prop_alloc;
+        ops.prop_free = j313_dummy_prop_free;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.board = &asi_dcp_board_j313;
+        cfg.roots[ASI_DIRECT_STREAM_DCP] = r_dcp;
+        cfg.roots[ASI_DIRECT_STREAM_PIODMA] = r_pio;
+        cfg.roots[ASI_DIRECT_STREAM_SCANOUT] = r_scan;
+        cfg.clock_hz = ASI_J313_CLOCK0_HZ;
+        cfg.poll_limit = 16u;
+
+        CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) ==
+              ASI_DIRECT_SESSION_OK);
+        CHECK(s.streams[ASI_DIRECT_STREAM_DCP].stream == ASI_DIRECT_STREAM_DCP &&
+              s.streams[ASI_DIRECT_STREAM_DCP].sid == 0u);
+        CHECK(s.streams[ASI_DIRECT_STREAM_SCANOUT].stream ==
+                  ASI_DIRECT_STREAM_SCANOUT &&
+              s.streams[ASI_DIRECT_STREAM_SCANOUT].sid == 0u);
+
+        /* Initialize DART handoff runtimes as start() does (via start helper). */
+        for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+            uint64_t *const roots_i[1] = {cfg.roots[i]};
+            CHECK(ntasi_dart_handoff_init_with_params(
+                      &s.dart[i], roots_i, s.board->arena_base,
+                      s.board->arena_length, s.dart[i].initialized
+                                                 ? &s.dart[i].ops
+                                                 : NULL,
+                      &s.streams[i], &ntasi_dart_params_t8020) ==
+                  NTASI_DART_HANDOFF_ERR_ARGUMENT);
+        }
+        /* Start up to arena+DART by calling start() — RTKit will time out on
+         * empty mailbox AFTER initializing all 3 DART handoff runtimes! */
+        (void)asi_direct_session_start(&s);
+        CHECK(s.step >= ASI_DIRECT_STEP_RTKIT);
+        CHECK(s.dart[ASI_DIRECT_STREAM_DCP].initialized == 1u &&
+              s.dart[ASI_DIRECT_STREAM_SCANOUT].initialized == 1u);
+
+        /* Mapping on DCP stream (sid 0) MUST route to DCP invalidate, NEVER scanout! */
+        CHECK(ntasi_dart_handoff_map_pages(&s.dart[ASI_DIRECT_STREAM_DCP],
+                                           &good_page, 1u, &iova) ==
+              NTASI_DART_HANDOFF_OK);
+        CHECK(iova == ASI_J313_ARENA_BASE);
+        CHECK(s.range_refused == 0u && s.whole_sid0 == 0u);
+        CHECK(mock.inv_stream_calls[ASI_DIRECT_STREAM_DCP] == 1u &&
+              mock.inv_last_sid[ASI_DIRECT_STREAM_DCP] == 0u);
+        CHECK(mock.inv_stream_calls[ASI_DIRECT_STREAM_SCANOUT] == 0u &&
+              mock.legacy_inv_calls == 0u);
+        CHECK(r_dcp[96] == (UINT64_C(0x802000000) | NTASI_DART_PTE_VALID));
+        CHECK(mock.tables[0][0] == (good_page | (UINT64_C(0xfff) << 40) |
+                                    NTASI_DART_PTE_DISABLE_SP |
+                                    NTASI_DART_PTE_VALID));
+
+        /* Mapping on SCANOUT stream (sid 0) MUST route to SCANOUT whole-SID invalidate! */
+        s.started = 1;
+        CHECK(asi_direct_session_map_scanout(&s, good_page, PAGE, &iova) ==
+              ASI_DIRECT_SESSION_OK);
+        CHECK(iova == ASI_J313_ARENA_BASE);
+        CHECK(s.whole_sid0 == 1u && s.range_invalidates == 0u);
+        CHECK(mock.inv_stream_calls[ASI_DIRECT_STREAM_SCANOUT] == 1u &&
+              mock.inv_last_sid[ASI_DIRECT_STREAM_SCANOUT] == 0u);
+        CHECK(r_scan[96] == (UINT64_C(0x802004000) | NTASI_DART_PTE_VALID));
+
+        /* External scanout map on J313 must reject >36-bit PA and map 36-bit PA
+         * with T8020 PTEs via stream-aware whole-SID invalidation! */
+        memset(&ext, 0, sizeof(ext));
+        ext.session = &s;
+        ext.active = 1u;
+        ext.next_token = 1u;
+        ext.inherited.width = 64u;
+        ext.inherited.height = 64u;
+        ext.inherited.stride = 256u;
+        CHECK(asi_direct_external_map(&ext, &bad_page, 1u, 64u, 64u, 256u,
+                                      APPLE_DISPLAY_FMT_BGRA8888, &token,
+                                      &dva) == ASI_DIRECT_SESSION_ERR_ARGUMENT);
+        ext.active = 1u;
+        CHECK(asi_direct_external_map(&ext, &good_page, 1u, 64u, 64u, 256u,
+                                      APPLE_DISPLAY_FMT_BGRA8888, &token,
+                                      &dva) == ASI_DIRECT_SESSION_OK);
+        CHECK(token == 1u && dva == ASI_J313_ARENA_BASE + UINT64_C(0x2000000));
+        CHECK(r_scan[97] == (UINT64_C(0x802008000) | NTASI_DART_PTE_VALID));
+        CHECK(mock.tables[2][0] == (good_page | (UINT64_C(0xfff) << 40) |
+                                    NTASI_DART_PTE_DISABLE_SP |
+                                    NTASI_DART_PTE_VALID));
+        CHECK(mock.inv_stream_calls[ASI_DIRECT_STREAM_SCANOUT] == 2u);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -4574,6 +4987,7 @@ int main(int argc, char **argv)
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
+    run_j313_t8020_contract();
     sim_reset(&linux_0x40);
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "

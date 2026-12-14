@@ -135,6 +135,7 @@ static void put_oem_table_id(uint8_t *table, uint32_t chip_id)
     const char *id;
 
     switch (chip_id) {
+    case UINT32_C(0x6030):
     case UINT32_C(0x6031):
     case UINT32_C(0x6034):
         id = "T603AIC3";

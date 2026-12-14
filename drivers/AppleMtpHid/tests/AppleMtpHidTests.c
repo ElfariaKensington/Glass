@@ -469,6 +469,34 @@ TestControlEventsAndInitBlocks(void)
     assert(command.Kind == AppleMtpControlCommandGpioAck &&
            command.EmbeddedGpioCommandLength == 5U);
 
+    {
+        /* J514s (M3 Pro) MTP emits 20-byte 0xa0 GPIO reset-pulse requests. */
+        static const uint8_t gpio20[20] = {
+            0xa0, 1, 0xa7, 0, 3, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        assert(AppleMtpBuildMessagePacket(
+                   0x12U, 6, 0, AppleMtpInputReport, AppleMtpSetReport, 0,
+                   gpio20, sizeof(gpio20), packet, sizeof(packet), &length) ==
+               AppleMtpSuccess);
+        ParsePacketAndMessage(packet, length, &packetView, &message);
+        assert(AppleMtpParseControlEvent(&message, &event) == AppleMtpSuccess);
+        assert(event.Kind == AppleMtpControlEventGpio &&
+               event.Gpio.Interface == 1U && event.Gpio.Gpio == 0xa7U &&
+               event.Gpio.Command == 3U && event.Gpio.WireLength == 20U);
+        assert(AppleMtpBuildGpioAckPacket(
+                   7, &event.Gpio, 0, packet, sizeof(packet), &length) ==
+               AppleMtpSuccess);
+        ParsePacketAndMessage(packet, length, &packetView, &message);
+        assert(AppleMtpParseControlCommand(&message, &command) ==
+               AppleMtpSuccess);
+        assert(command.Kind == AppleMtpControlCommandGpioAck &&
+               command.TargetInterface == 1U &&
+               command.GpioReturnCode == 0U &&
+               command.EmbeddedGpioCommandLength == 20U &&
+               memcmp(command.EmbeddedGpioCommand, gpio20, 20U) == 0);
+    }
+
     assert(AppleMtpBuildMessagePacket(
                0x11U, 5, 0, AppleMtpFeatureReport, AppleMtpSetReport, 0,
                unsupported, sizeof(unsupported), packet, sizeof(packet),

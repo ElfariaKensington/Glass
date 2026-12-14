@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayDirectSessionCore.h"
+#include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 #include <string.h>
 
@@ -248,6 +249,14 @@ static int dart_moved(const struct asi_dcp_board_config *board,
             (n->sid23_status != b->sid23_status ||
              n->sid23_lo != b->sid23_lo || n->sid23_hi != b->sid23_hi));
 }
+static int call_invalidate(struct asi_direct_session *s, uint32_t stream,
+                           uint32_t sid)
+{
+    if (s->ops.invalidate_stream != NULL)
+        return s->ops.invalidate_stream(s->opaque, stream, sid);
+    return s->ops.invalidate(s->opaque, sid);
+}
+
 static int scanout_invalidate(struct asi_direct_stream_context *c)
 {
     struct asi_direct_session *s = c->session;
@@ -272,12 +281,14 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
     }
     t0 = s->ops.now_us(s->opaque);
     if (!s->board->require_range_inv) {
-        /* Older DART (< v2.2, e.g. T6031) has flush-by-dva = 0: issue whole-SID
-         * FLUSH_SID for the scanout stream while keeping the same live-slot
-         * and fault-baseline guards. */
-        command = 0x100u | c->sid;
+        /* Older DART (< v2.2, e.g. T6031, or T8020 on T8103): issue whole-SID
+         * flush for the scanout stream while keeping the same live-slot and
+         * fault-baseline guards. */
+        command = s->board->dart_t8020
+                      ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
+                      : (0x100u | c->sid);
         s->whole_sid0++;
-        status = s->ops.invalidate(s->opaque, c->sid);
+        status = call_invalidate(s, c->stream, c->sid);
     } else {
         command = 0xe100u | c->sid; /* FLUSH_SID|V2|RANGE|STT */
         status = s->ops.invalidate_range(s->opaque, c->sid, first, last);
@@ -319,14 +330,17 @@ static int dart_invalidate(void *opaque)
     uint64_t t0;
     int status;
 
-    if (c->sid == s->board->sid_scanout)
+    if (c->stream == ASI_DIRECT_STREAM_SCANOUT)
         return scanout_invalidate(c);
     if (s->dart_stopped != 0)
         return -1;
     t0 = s->ops.now_us(s->opaque);
-    status = s->ops.invalidate(s->opaque, c->sid);
+    status = call_invalidate(s, c->stream, c->sid);
     if (status == ASI_DIRECT_INVALIDATE_TIMEOUT) {
-        dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, c->sid, 0x100u | c->sid,
+        uint32_t command = s->board->dart_t8020
+                               ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
+                               : (0x100u | c->sid);
+        dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, c->sid, command,
                   (uint32_t)(s->ops.now_us(s->opaque) - t0), 0);
         return -1;
     }
@@ -1079,6 +1093,7 @@ int asi_direct_session_init(struct asi_direct_session *session,
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         session->streams[i].session = session;
         session->streams[i].sid = board_stream_sid(board, i);
+        session->streams[i].stream = i;
     }
     return ASI_DIRECT_SESSION_OK;
 }
@@ -1138,11 +1153,13 @@ int asi_direct_session_start(struct asi_direct_session *session)
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
+        const struct ntasi_dart_params *dart_params =
+            s->board->dart_t8020 ? &ntasi_dart_params_t8020
+                                 : &ntasi_dart_params_t8110;
 
-        status = ntasi_dart_handoff_init(&s->dart[i], roots,
-                                         s->board->arena_base,
-                                         s->board->arena_length, &dart_ops,
-                                         &s->streams[i]);
+        status = ntasi_dart_handoff_init_with_params(
+            &s->dart[i], roots, s->board->arena_base, s->board->arena_length,
+            &dart_ops, &s->streams[i], dart_params);
         if (status != NTASI_DART_HANDOFF_OK) {
             fail(s, ASI_DIRECT_SESSION_ERR_DART, status);
             return s->status;
@@ -1659,7 +1676,9 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         fb->stride < fb->width * 4u || (fb->stride & 63u) != 0 ||
         bytes > fb->length || fb->iova < session->board->dva_base ||
         (fb->iova & (ASI_DIRECT_SESSION_PAGE_SIZE - 1u)) != 0 ||
-        fb->iova - session->board->dva_base >= (UINT64_C(1) << 36) ||
+        fb->iova - session->board->dva_base >=
+            (session->board->dart_t8020 ? ASI_J313_DVA_LIMIT
+                                        : (UINT64_C(1) << 36)) ||
         (fb->format != ASI_DIRECT_SCANOUT_L10R &&
          fb->format != ASI_DIRECT_SCANOUT_BGRA8) ||
         nits == 0 || nits > session->board->panel_max_nits) {
@@ -1683,6 +1702,12 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
             if (prev_ts == 0u || prev_ts > now_ts ||
                 now_ts - prev_ts > UINT64_C(24000000)) {
                 prev_ts = now_ts;
+            } else if (now_ts - prev_ts > UINT64_C(192000)) {
+                /* Clamp the reported submit interval to <= 8.0 ms (192,000
+                 * ticks at 24 MHz) so DCP v27.2 ProMotion does not downshift
+                 * to 80 Hz (12.5 ms) and trap DWM in an 80 Hz feedback loop
+                 * after a single >8.33 ms frame. */
+                prev_ts = now_ts - UINT64_C(192000);
             }
             swap.timestamp = now_ts;
             swap.previous_submit_timestamp = prev_ts;
@@ -2216,14 +2241,34 @@ int asi_direct_gate_check_probe_ex(const struct asi_dcp_board_config *board,
         const struct asi_direct_probe_stream *ps = &probe->streams[i];
         unsigned stream;
 
-        if (ps->sid == board->sid_dcp)
-            stream = ASI_DIRECT_STREAM_DCP;
-        else if (ps->sid == board->sid_piodma)
-            stream = ASI_DIRECT_STREAM_PIODMA;
-        else if (ps->sid == board->sid_scanout)
-            stream = ASI_DIRECT_STREAM_SCANOUT;
-        else
+        if (ps->dart_role == ASI_DIRECT_DCP_DART ||
+            ps->dart_role == ASI_DIRECT_DISP0_DART) {
+            if (ps->dart_role == ASI_DIRECT_DCP_DART &&
+                ps->sid == board->sid_dcp)
+                stream = ASI_DIRECT_STREAM_DCP;
+            else if (ps->dart_role == ASI_DIRECT_DISP0_DART &&
+                     ps->sid == board->sid_piodma)
+                stream = ASI_DIRECT_STREAM_PIODMA;
+            else if (ps->dart_role == ASI_DIRECT_DISP0_DART &&
+                     ps->sid == board->sid_scanout)
+                stream = ASI_DIRECT_STREAM_SCANOUT;
+            else
+                return ASI_DIRECT_GATE_ERR_PROBE;
+        } else if (ps->dart_role == 0u &&
+                   board->sid_dcp != board->sid_scanout &&
+                   board->sid_dcp != board->sid_piodma &&
+                   board->sid_piodma != board->sid_scanout) {
+            if (ps->sid == board->sid_dcp)
+                stream = ASI_DIRECT_STREAM_DCP;
+            else if (ps->sid == board->sid_piodma)
+                stream = ASI_DIRECT_STREAM_PIODMA;
+            else if (ps->sid == board->sid_scanout)
+                stream = ASI_DIRECT_STREAM_SCANOUT;
+            else
+                return ASI_DIRECT_GATE_ERR_PROBE;
+        } else {
             return ASI_DIRECT_GATE_ERR_PROBE;
+        }
         if ((seen >> stream) & 1u || ps->attach_status != 0 || !ps->walked ||
             ps->walk_status != ASI_DIRECT_OK || ps->os_ram_pages != 0 ||
             ps->root_physical == 0)
@@ -3273,12 +3318,15 @@ int asi_direct_owner_burst(struct asi_direct_owner *o, struct asi_direct_session
             int st;
 
             s->whole_sid0++;
-            st = s->ops.invalidate(s->opaque, s->board->sid_scanout);
+            st = call_invalidate(s, ASI_DIRECT_STREAM_SCANOUT,
+                                 s->board->sid_scanout);
             if (st == ASI_DIRECT_INVALIDATE_TIMEOUT) {
+                uint32_t cmd = s->board->dart_t8020
+                                   ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
+                                   : (0x100u | s->board->sid_scanout);
                 /* E: the burst ends here; a finding of its own. */
                 dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, s->board->sid_scanout,
-                          0x100u | s->board->sid_scanout,
-                          (uint32_t)(s->ops.now_us(s->opaque) - t0),
+                          cmd, (uint32_t)(s->ops.now_us(s->opaque) - t0),
                           number << 8 | (flushes + 1u));
                 flushes++;
                 result = o->burst_latched = ASI_DIRECT_BURST_ERR_TIMEOUT;

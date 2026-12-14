@@ -99,6 +99,9 @@ extern const char agxw_package_version_marker[];
 #define AGXW_AGREE_J516C_CHIP_ID 0x6031u
 #define AGXW_AGREE_J516C_GPU_GENERATION 15u
 #define AGXW_AGREE_J516C_GPU_VARIANT 'C'
+#define AGXW_AGREE_J313_CHIP_ID 0x8103u
+#define AGXW_AGREE_J313_GPU_GENERATION 13u
+#define AGXW_AGREE_J313_GPU_VARIANT 'G'
 
 _Static_assert(AGXW_AGREE_SUBMIT_VERSION == 6u, "agreement: J813 submits are v6");
 _Static_assert(AGXW_AGREE_V6_FLAGS == 0x12u, "agreement: v6 flags are 0x2|0x10");
@@ -131,6 +134,7 @@ _Static_assert(sizeof(struct agxw_context_private) == 24, "agreement: context pr
 #define AGXW_J813_USER_END ((UINT64_C(1) << 42) - UINT64_C(0x8000))
 #define AGXW_42BIT_USC_EXEC_BASE UINT64_C(0x0000010000000000)
 #define AGXW_J813_USC_EXEC_BASE AGXW_42BIT_USC_EXEC_BASE
+#define AGXW_J313_USC_EXEC_BASE UINT64_C(0x0000001100000000)
 #define AGXW_J813_USC_WINDOW_SIZE (UINT64_C(1) << 32)
 
 _Static_assert((AGXW_J813_USC_EXEC_BASE & (AGXW_J813_USC_WINDOW_SIZE - 1u)) == 0,

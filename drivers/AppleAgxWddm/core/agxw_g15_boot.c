@@ -722,15 +722,78 @@ static void capture_gmmu_fault_banks(struct agxw_g17_boot *b, struct agxw_g15_bo
 {
     if (b == NULL || s == NULL || b->powered_off)
         return;
+    s->first_fault_bank = 0u;
+    s->first_fault_status = 0u;
+    s->first_fault_addr = 0u;
+    memset(s->fault_status, 0, sizeof(s->fault_status));
+    memset(s->fault_addr, 0, sizeof(s->fault_addr));
+    s->has_fault_snapshot = 1u;
     s->hw_busy[0] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xc020u);
     s->hw_busy[1] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xc120u);
+    s->scs_regs[0] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x17e0u);
+    s->scs_regs[1] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x107a0u);
+    s->scs_regs[2] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x101d0u);
+    s->scs_regs[3] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a088u);
+    s->scs_regs[4] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a090u);
+    s->scs_regs[5] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xc0b0u);
+    s->cdm_regs[0] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1688u);
+    s->cdm_regs[1] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a420u);
+    s->cdm_regs[2] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a428u);
+    s->cdm_regs[3] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a430u);
+    s->cdm_regs[4] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a438u);
+    s->cdm_regs[5] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a440u);
+    s->cdm_regs[6] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a448u);
+    s->cdm_regs[7] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a450u);
+    s->cdm_regs[8] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a458u);
+    s->cdm_regs[9] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a510u);
+    s->cdm_regs[10] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x14028u);
+    s->cdm_regs[11] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a0e8u);
+    s->cdm_regs[12] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xd478u);
+    s->cdm_regs[13] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xd410u);
+    s->cdm_regs[14] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a0b8u);
+    s->cdm_regs[15] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0x1a0c0u);
+    {
+        uint32_t saved_svc = hw_r32(b, AGXW_G17_WINDOW_SGX, 0xa010u);
+        uint32_t saved_dbg = hw_r32(b, AGXW_G17_WINDOW_SGX, 0xa000u);
+        for (uint32_t core = 0u; core < 40u; core++)
+        {
+            hw_w32(b, AGXW_G17_WINDOW_SGX, 0xa010u, core);
+            hw_w32(b, AGXW_G17_WINDOW_SGX, 0xa000u, core);
+            barrier(b);
+            s->usc_cdm[core * 2u] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xa0a8u);
+            s->usc_cdm[core * 2u + 1u] = hw_r64(b, AGXW_G17_WINDOW_SGX, 0xa0b0u);
+        }
+        hw_w32(b, AGXW_G17_WINDOW_SGX, 0xa010u, saved_svc);
+        hw_w32(b, AGXW_G17_WINDOW_SGX, 0xa000u, saved_dbg);
+        barrier(b);
+    }
     uint64_t saved = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_BANK);
-    for (uint32_t bank = 0u; bank < 4u; bank++)
+    uint64_t cur_st = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_STATUS);
+    uint64_t cur_addr = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDR) << 6;
+    if ((cur_st & 1u) != 0u)
+    {
+        s->first_fault_bank = saved;
+        s->first_fault_status = cur_st;
+        s->first_fault_addr = cur_addr;
+    }
+    /* Scan all 16 GMMU banks on G15C (0..3 per-cluster, 8..15 global CDM/IPP/PM). */
+    for (uint32_t bank = 0u; bank < 16u; bank++)
     {
         hw_w64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_BANK, (uint64_t)bank);
         barrier(b);
-        s->fault_status[bank] = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_STATUS);
-        s->fault_addr[bank] = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDR) << 6;
+        uint64_t st = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_STATUS);
+        uint64_t addr = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDR) << 6;
+        if (bank < 4u)
+        {
+            s->fault_status[bank] = st;
+            s->fault_addr[bank] = addr;
+        }
+        if ((s->first_fault_status & 1u) == 0u && (st & 1u) != 0u)
+        {
+            s->first_fault_bank = (uint64_t)bank;
+            s->first_fault_status = st;
+            s->first_fault_addr = addr;
+        }
     }
     hw_w64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_BANK, saved);
     barrier(b);
@@ -785,10 +848,9 @@ static int drain_event_ring(struct agxw_g17_boot *b, struct agxw_g15_boot_state 
         }
         else if (words[0] == 4u || words[0] == 0u || words[0] == 8u)
         {
-            /* Timeout / fault / channel error. Capture hardware GMMU fault banks
-             * while SGX is still powered on. */
-            if (s->error_events == 0u)
-                capture_gmmu_fault_banks(b, s);
+            /* Timeout / fault / channel error. Capture fresh hardware GMMU fault banks
+             * while SGX is still powered on (supports multi-fault same-boot recovery). */
+            capture_gmmu_fault_banks(b, s);
             s->error_events++;
             s->recovery_events++;
             b->trace.recovery_events++;
@@ -1153,13 +1215,24 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(g, 0x7f0u, 1u);
         put32u(g, 0x99cu, 40u);
         put32u(g, 0x9a0u, 10u);
-        put32u(g, 0x9a4u, 250u);
-        put32u(g, 0x9bcu, 2u);
-        put32u(g, 0x9c0u, 40u);
+        /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
+         * to 1500 ms (3.0 s 2-tick kill) so heavy outdoor Gen1 RT indirect dispatches
+         * are not killed prematurely at 501 ms while genuine infinite loops still
+         * trigger Phase 1 in-place recovery well inside 16 s 0x9cc and 60 s TDR. */
+        put32u(g, 0x9a4u, 1500u);
+        /* Core / Fender idle-off timers (40 ms core-on, 2 ms fender; avoids 2 ms power-cycling
+         * between frames while preserving the same 42 ms total idle window). */
+        put32u(g, 0x9bcu, 40u);
+        put32u(g, 0x9c0u, 2u);
         put32u(g, 0x9c4u, 5u);
-        put32u(g, 0x9ccu, 40u);
-        put32u(g, 0x9d0u, 50u);
-        put32u(g, 0x9dcu, 50u);
+        /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds
+         * (~4 ms/tick, matching Linux 26B123 g16/fw/initdata.rs): 4000/4400 (~16.0s/~17.6s)
+         * so heavy 4.5s-9.2s first-3D-frame BVH/RT/FSR warmup passes complete without
+         * premature firmware kill while genuine hangs still trigger Phase 1 in-place
+         * recovery well inside COMPUTE_TIMEOUT_US (30s) and WDDM TdrDelay (60s). */
+        put32u(g, 0x9ccu, 4000u);
+        put32u(g, 0x9d0u, 4400u);
+        put32u(g, 0x9dcu, 4400u);
         /* +0xa05..+0x1215 left zeroed (G15C 4-cluster tables; NEVER write G16G +0xe0c!). */
         /* Unaligned soft-fault word at +0x1235 (G15C 26B123 verified at 0x3304). */
         put32u(g, 0x1235u, 3u);
@@ -1231,7 +1304,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
         }
 
-        /* Tail scalars (+0x2660..+0x26b8); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
+        /* Tail scalars (+0x2660..+0x2786); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
         put32u(m, 0x2660u, 4u);
         put32u(m, 0x2664u, 6u);
         put32u(m, 0x2668u, 3u);
@@ -1239,6 +1312,12 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(m, 0x2670u, 7u);
         put32u(m, 0x268cu, 1u);
         put32u(m, 0x26b8u, 1u);
+        /* 26B123 G15C/G15S policy flags (matching Linux g16/fw/initdata.rs G15S_26B123
+         * main_policy: +0x275c=1, +0x2786=1, +0x278a=1). +0x2786 enables hardware
+         * shader-progress sampling during DM2 stall checks; +0x275c copied at 0x32f40. */
+        put32u(m, 0x275cu, 1u);
+        put32u(m, 0x2786u, 1u);
+        put32u(m, 0x278au, 1u);
     }
 
     /* 6. POWER_PERFORMANCE (0x9c68 bytes; G15C 26B123 verified layout) */
@@ -1934,6 +2013,189 @@ int agxw_g15_boot_halted(struct agxw_g17_boot *b)
     return 0;
 }
 
+uint32_t agxw_g15_boot_phase(const struct agxw_g17_boot *b)
+{
+    const struct agxw_g15_boot_state *s =
+        (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (s == NULL || s->init[AGXW_G15_ID_FIRMWARE_DATA].buf.cpu == NULL)
+        return 0u;
+    return ld32((const uint8_t *)s->init[AGXW_G15_ID_FIRMWARE_DATA].buf.cpu, FWDATA_PHASE);
+}
+
+struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || !b->config.is_g15c)
+        return NULL;
+    if (s->recover_diag.magic != AGXW_G15_RECOVER_DIAG_MAGIC)
+    {
+        memset(&s->recover_diag, 0, sizeof(s->recover_diag));
+        s->recover_diag.magic = AGXW_G15_RECOVER_DIAG_MAGIC;
+        s->recover_diag.version = AGXW_G15_RECOVER_DIAG_VERSION;
+        s->recover_diag.size = (uint32_t)sizeof(s->recover_diag);
+    }
+    s->recover_diag.boot_recoveries_ok = s->recoveries_succeeded;
+    s->recover_diag.boot_recoveries_failed = s->recoveries_failed;
+    s->recover_diag.error_events = s->error_events;
+    s->recover_diag.last_error_word0 = s->last_error_words[0];
+    return &s->recover_diag;
+}
+
+int agxw_g15_boot_has_fault_snapshot(const struct agxw_g17_boot *b)
+{
+    const struct agxw_g15_boot_state *s =
+        (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
+    return (s != NULL && s->has_fault_snapshot != 0u) ? 1 : 0;
+}
+
+void agxw_g15_boot_clear_fault_capture(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (s == NULL)
+        return;
+    memset(s->diag_words, 0, sizeof(s->diag_words));
+    memset(s->scs_regs, 0, sizeof(s->scs_regs));
+}
+
+void agxw_g15_boot_capture_fault_snapshot(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || b->powered_off)
+        return;
+    capture_gmmu_fault_banks(b, s);
+}
+
+int agxw_g15_boot_drain_recovery_rings(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    int st;
+    if (b == NULL || s == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    st = pump_mailbox(b, s, 0);
+    if (st != 0)
+        return st;
+    (void)drain_event_ring(b, s);
+    drain_aux_rings(b, s);
+    return 0;
+}
+
+/*
+ * 26B123 G15C same-boot firmware recovery handshake (matching Linux g16/recovery.rs):
+ *   FirmwareData + 0x5190 (FWDATA_PHASE): 1 (FW halted) -> 2 (host ack) -> 3 (FW aborted) -> 0 (host resume).
+ *   FirmwareData + 0x5180 (FWDATA_GENERATION): u64 must remain unchanged from phase 1 through phase 3.
+ * Returns 0 on clean same-boot recovery (GPU remains live at running=1, faulted=0);
+ * returns negative AGXW_G17_BOOT_ERR_* if firmware crashed, timed out, or violated protocol.
+ */
+int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
+                          void (*on_phase1)(void *ctx), void *ctx)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || !b->running || b->faulted || b->powered_off ||
+        s->init[AGXW_G15_ID_FIRMWARE_DATA].buf.cpu == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+
+    uint8_t *fw = (uint8_t *)s->init[AGXW_G15_ID_FIRMWARE_DATA].buf.cpu;
+    uint64_t start = (b->ops.counter != NULL) ? b->ops.counter(b->ops.context) : 0u;
+    uint32_t polls = 0u;
+    int answered = 0;
+    uint64_t gen = 0u;
+
+    for (;;)
+    {
+        int mst = pump_mailbox(b, s, 0);
+        if (mst != 0)
+        {
+            s->recoveries_failed++;
+            return mst;
+        }
+        (void)drain_event_ring(b, s);
+        drain_aux_rings(b, s);
+
+        barrier(b);
+        uint32_t phase = ld32(fw, FWDATA_PHASE);
+
+        if (phase == 1u && !answered)
+        {
+            gen = ld64(fw, FWDATA_GENERATION);
+            /* Capture live GMMU fault banks + XRAY while firmware is halted in phase 1
+             * (before acknowledging 2; firmware may mutate/clear state on resume). */
+            capture_gmmu_fault_banks(b, s);
+            if (on_phase1 != NULL)
+                on_phase1(ctx);
+            barrier(b);
+            st32(fw, FWDATA_PHASE, 2u);
+            barrier(b);
+            answered = 1;
+            continue;
+        }
+        if (phase == 3u && answered)
+        {
+            uint64_t cur_gen = ld64(fw, FWDATA_GENERATION);
+            if (cur_gen != gen)
+            {
+                s->recoveries_failed++;
+                return AGXW_G17_BOOT_ERR_PROTOCOL;
+            }
+            (void)drain_event_ring(b, s);
+            drain_aux_rings(b, s);
+            barrier(b);
+            st32(fw, FWDATA_PHASE, 0u);
+            barrier(b);
+            s->halted = 0u;
+            s->last_recovery_gen = gen;
+            s->recoveries_succeeded++;
+            return AGXW_G17_BOOT_OK;
+        }
+        if ((phase != 0u && !answered) || (phase != 2u && answered))
+        {
+            s->recoveries_failed++;
+            return AGXW_G17_BOOT_ERR_PROTOCOL;
+        }
+
+        /* Phantom trailing phase-0 error notification on an idle GPU (g16/recovery/logic.rs). */
+        if (phase == 0u && !answered && !has_inflight)
+        {
+            int elapsed_50ms = 0;
+            if (b->ops.counter != NULL && b->ticks_per_us != 0u)
+            {
+                uint64_t now = b->ops.counter(b->ops.context);
+                if (now > start && now - start >= UINT64_C(50000) * (uint64_t)b->ticks_per_us)
+                    elapsed_50ms = 1;
+            }
+            else if (polls >= 500u)
+            {
+                elapsed_50ms = 1;
+            }
+            if (elapsed_50ms)
+            {
+                s->halted = 0u;
+                s->recoveries_succeeded++;
+                return AGXW_G17_BOOT_OK;
+            }
+        }
+
+        polls++;
+        int expired = 0;
+        if (b->ops.counter != NULL && b->ticks_per_us != 0u)
+        {
+            uint64_t now = b->ops.counter(b->ops.context);
+            if (now > start && now - start >= UINT64_C(1000000) * (uint64_t)b->ticks_per_us)
+                expired = 1;
+        }
+        else if (polls >= 10000u)
+        {
+            expired = 1;
+        }
+        if (expired)
+        {
+            s->recoveries_failed++;
+            return AGXW_G17_BOOT_ERR_TIMEOUT;
+        }
+        if (b->ops.sleep_us != NULL)
+            b->ops.sleep_us(b->ops.context, 100u);
+    }
+}
+
 int agxw_g15_boot_poll(struct agxw_g17_boot *b)
 {
     struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
@@ -2159,17 +2421,24 @@ void agxw_g15_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     if (b == NULL)
         return;
     s = (struct agxw_g15_boot_state *)b->g15;
-    if (s != NULL && s->fault_status[0] == 0u && s->fault_status[1] == 0u &&
-        s->fault_status[2] == 0u && s->fault_status[3] == 0u)
+    if (s != NULL && (s->first_fault_status & 1u) == 0u && s->fault_status[0] == 0u &&
+        s->fault_status[1] == 0u && s->fault_status[2] == 0u && s->fault_status[3] == 0u)
         capture_gmmu_fault_banks(b, s);
     if (s != NULL)
     {
-        for (uint32_t bank = 0u; bank < 4u; bank++)
+        if ((s->first_fault_status & 1u) != 0u && s->first_fault_addr != 0u)
         {
-            if (s->fault_status[bank] != 0u && s->fault_addr[bank] != 0u)
+            detail = s->first_fault_addr;
+        }
+        else
+        {
+            for (uint32_t bank = 0u; bank < 4u; bank++)
             {
-                detail = s->fault_addr[bank];
-                break;
+                if (s->fault_status[bank] != 0u && s->fault_addr[bank] != 0u)
+                {
+                    detail = s->fault_addr[bank];
+                    break;
+                }
             }
         }
     }
@@ -2234,12 +2503,19 @@ int agxw_g15_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
         out->power_gpx = afr_after;
     if (st != 0)
     {
-        if (out != NULL)
+        /* On T6031 (J516c), PMGR_AFR is already ACTIVE (0x0f0000ff) at cold boot
+         * and remains hardware-pinned ON even after ASC is confirmed halted and
+         * PMGR_GFX is confirmed OFF. Mirror T8142's PMGR_GPX handling in
+         * agxw_g17_boot_gpu_off so unrecovered TDR fallback does not 0x116 ('G17H'). */
+        if (((b->trace.power_before[0] >> PMGR_ACTUAL_SHIFT) & PMGR_TARGET_MASK) != PMGR_PS_ACTIVE)
         {
-            out->step = AGXW_G17_GPU_OFF_STEP_POWER;
-            out->domain = PMGR_AFR;
+            if (out != NULL)
+            {
+                out->step = AGXW_G17_GPU_OFF_STEP_POWER;
+                out->domain = PMGR_AFR;
+            }
+            return st;
         }
-        return st;
     }
     b->powered_off = 1u;
     return 0;
@@ -2256,6 +2532,13 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
      * GLOBALS +0x8c/+0x90/+0x9c (ceiling) and POWER_PERFORMANCE +0x2220 (demand
      * floor) directly from shared memory — no DevCtl IMPORT_GLOBALS needed. */
     uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * 700u) / AGXW_G17_EFFORT_MAX);
+    /* Snap to exact multiples of 100 (S1=100..S8=800, matching g16/power.rs:277)
+     * so Warm thermal cap holds solid P7 (700 = 1312 MHz) instead of dithering P6/P7. */
+    cap = ((cap + 50u) / 100u) * 100u;
+    if (cap < 100u)
+        cap = 100u;
+    if (cap > 800u)
+        cap = 800u;
     if (cap == s->pstate_cap)
     {
         b->current_effort = effort;
@@ -2337,14 +2620,17 @@ void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     out->magic = AGXW_G17_STOPPED_MAGIC;
     out->version = AGXW_G17_STOPPED_VERSION;
     out->size = (uint32_t)sizeof(*out);
-    if (b == NULL || !b->faulted)
+    s = (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || (!b->faulted && (s == NULL || s->has_fault_snapshot == 0u)))
     {
         out->flags = AGXW_G17_STOPPED_NOT_FAULTED;
         return;
     }
+    if (!b->faulted)
+        out->flags = AGXW_G17_STOPPED_LIVE;
     /* Copy captured 4-cluster GMMU fault banks + engine busy + job diag snapshot
-     * before checking b->powered_off so they persist after AgxwG17rLose() powers off SGX. */
-    s = (const struct agxw_g15_boot_state *)b->g15;
+     * before checking b->powered_off so they persist both across same-boot recovery
+     * and after AgxwG17rLose() powers off SGX. */
     if (s != NULL)
     {
         for (uint32_t bank = 0u; bank < 4u; bank++)
@@ -2353,9 +2639,23 @@ void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
             out->slot[bank * 2u + 1u] = s->fault_addr[bank];
             if (out->gmmu_fault_info == 0u && s->fault_status[bank] != 0u)
             {
-                out->gmmu_bank = s->fault_addr[bank];
+                out->gmmu_bank = (uint64_t)bank;
                 out->gmmu_fault_info = s->fault_status[bank];
+                out->gmmu_fault_addr = s->fault_addr[bank];
             }
+        }
+        if ((s->first_fault_status & 1u) != 0u)
+        {
+            out->gmmu_bank = s->first_fault_bank;
+            out->gmmu_fault_info = s->first_fault_status;
+            out->gmmu_fault_addr = s->first_fault_addr;
+        }
+        else if (out->gmmu_fault_info == 0u)
+        {
+            /* Zero GMMU faults across all 16 banks: surface live SGX RT/SCS regs +
+             * cp_descriptor cursors in slot[0..7] for stall diagnosis. */
+            for (uint32_t i = 0u; i < 8u; i++)
+                out->slot[i] = s->scs_regs[i];
         }
         out->slot[8] = s->hw_busy[0];
         out->slot[9] = s->hw_busy[1];
@@ -2396,6 +2696,7 @@ void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     {
         out->gmmu_bank = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_BANK);
         out->gmmu_fault_info = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_STATUS);
+        out->gmmu_fault_addr = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDR) << 6;
     }
     if ((out->cpu_control[0] & ASC_RUN_BIT) != 0u)
         out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
@@ -2431,5 +2732,17 @@ void agxw_g15_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
         }
         out->gmmu_bank = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_BANK);
         out->gmmu_fault_info = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_STATUS);
+        out->gmmu_fault_addr = hw_r64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDR) << 6;
     }
+}
+
+void agxw_g15_boot_copy_xray(const struct agxw_g17_boot *b, uint8_t *dst, size_t dst_cap)
+{
+    if (b == NULL || b->g15 == NULL || dst == NULL || dst_cap < 16u + 128u + 640u)
+        return;
+    const struct agxw_g15_boot_state *s = (const struct agxw_g15_boot_state *)b->g15;
+    uint32_t hdr[4] = { 0x59415258u /* 'XRAY' */, 0u, 16u, 40u };
+    memcpy(dst, hdr, sizeof(hdr));
+    memcpy(dst + 16u, s->cdm_regs, sizeof(s->cdm_regs));
+    memcpy(dst + 16u + sizeof(s->cdm_regs), s->usc_cdm, sizeof(s->usc_cdm));
 }

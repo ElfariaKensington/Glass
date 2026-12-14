@@ -634,10 +634,10 @@ static BOOLEAN OnlyKnownCommands(void) {
     BOOLEAN known = TRUE;
     for (ULONG i = 0; i < FwCommandCount(); ++i) {
         ULONG id = FwCommand(i)->Id;
-        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 20 ||
-                          id == 43 || id == 49 || id == 51 || id == 52 || id == 65551 || id == 65537 ||
-                          id == 131072 || id == 131073 || id == 131094 || id == 196608 || id == 458801 ||
-                          id == 720897);
+        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
+                          id == 19 || id == 20 || id == 43 || id == 49 || id == 51 || id == 52 ||
+                          id == 65551 || id == 65537 || id == 131072 || id == 131073 || id == 131094 ||
+                          id == 196608 || id == 458801 || id == 720897);
     }
     return known;
 }

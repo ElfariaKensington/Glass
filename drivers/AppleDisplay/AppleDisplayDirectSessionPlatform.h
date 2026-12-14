@@ -200,7 +200,8 @@ BOOLEAN AppleDisplayDirectCursorReady(VOID);
 NTSTATUS AppleDisplayDirectCursorSetPosition(
     _In_ INT X, _In_ INT Y, _In_ BOOLEAN Visible, _In_ BOOLEAN UpdatePosition);
 NTSTATUS AppleDisplayDirectCursorSetShape(
-    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ ULONG Flags,
+    _In_ const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
     _In_ ULONG XHot, _In_ ULONG YHot);
 VOID AppleDisplayDirectCursorSetSourceVisible(_In_ BOOLEAN Visible);

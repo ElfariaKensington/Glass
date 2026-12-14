@@ -568,7 +568,7 @@ static void test_plan_and_materialize(void)
     uint32_t pipe;
 
     memset(views, 0, sizeof(views));
-    agxw_queue_plan_build(specs);
+    agxw_queue_plan_build(specs, false);
     check(specs[0].role == AGXW_QUEUE_ROLE_NOTIFIER_LIST &&
               specs[0].heap_class == NTASI_AGX_HEAP_SHARED,
           "notifier list is shared");
@@ -588,7 +588,7 @@ static void test_plan_and_materialize(void)
     }
     fill_views(specs, views, AGXW_QUEUE_OBJECT_COUNT,
                UINT64_C(0xffffffa100000000));
-    check(agxw_queue_materialize(7u, 2u, views, &materialized) ==
+    check(agxw_queue_materialize(7u, 2u, views, false, &materialized) ==
               AGXW_QUEUE_OK,
           "exact queue graph materializes");
     check(materialized.config.gpu_context == views[3].dva,
@@ -609,12 +609,12 @@ static void test_plan_and_materialize(void)
               "RingState pins exact entry count");
     }
     views[8].pipe = 0u;
-    check(agxw_queue_materialize(7u, 2u, views, &materialized) ==
+    check(agxw_queue_materialize(7u, 2u, views, false, &materialized) ==
               AGXW_QUEUE_ERR_LAYOUT,
           "pipe-role mismatch is rejected before mutation");
     views[8].pipe = specs[8].pipe;
     views[5].dva = views[4].dva;
-    check(agxw_queue_materialize(7u, 2u, views, &materialized) ==
+    check(agxw_queue_materialize(7u, 2u, views, false, &materialized) ==
               AGXW_QUEUE_ERR_BACKING,
           "overlapping DVA ranges are rejected by proven backing core");
     free_views(views, AGXW_QUEUE_OBJECT_COUNT);
@@ -722,7 +722,7 @@ static void test_persistent_buffer(void)
     fill_vm_views(vm_specs, vm_views, AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT,
                   UINT64_C(0x0000006000000000));
     check(agxw_queue_buffer_materialize(
-              global_views, vm_views, &materialized) == AGXW_QUEUE_OK,
+              global_views, vm_views, false, &materialized) == AGXW_QUEUE_OK,
           "persistent Buffer/TVB graph materializes exactly");
     check(materialized.config.block_control == global_views[0].dva &&
               materialized.config.counter == global_views[1].dva &&
@@ -752,13 +752,13 @@ static void test_persistent_buffer(void)
 
     vm_views[9].instance = 0u;
     check(agxw_queue_buffer_materialize(
-              global_views, vm_views, &materialized) ==
+              global_views, vm_views, false, &materialized) ==
               AGXW_QUEUE_ERR_LAYOUT,
           "TVB instance alias is rejected before mutation");
     vm_views[9].instance = vm_specs[9].instance;
     vm_views[3].dva = vm_views[2].dva;
     check(agxw_queue_buffer_materialize(
-              global_views, vm_views, &materialized) ==
+              global_views, vm_views, false, &materialized) ==
               AGXW_QUEUE_ERR_BACKING,
           "overlapping TVB blocks are rejected by the backing core");
 
@@ -773,7 +773,7 @@ static void test_shared_role_namespace(void)
     uint32_t queue_index;
     uint32_t buffer_index;
 
-    agxw_queue_plan_build(queue);
+    agxw_queue_plan_build(queue, false);
     agxw_queue_buffer_plan_build(buffer);
     check(AGXW_QUEUE_ROLE_GPU_CONTEXT ==
               NTASI_AGX_QUEUE_MEMORY_GPU_CONTEXT,
@@ -816,7 +816,7 @@ static void test_heap_transaction_and_generation_ledger(void)
     check(ntasi_agx_heap_transaction_begin(heaps, transaction) ==
               NTASI_AGX_HEAP_SET_OK,
           "queue heap transaction begins");
-    agxw_queue_plan_build(specs);
+    agxw_queue_plan_build(specs, false);
     for (index = 0; index < AGXW_QUEUE_OBJECT_COUNT; index++) {
         struct ntasi_agx_heap_transaction_allocation allocation;
 
@@ -913,7 +913,7 @@ static void test_persistent_queue_reservation_flush_pressure(void)
                   NTASI_AGX_HEAP_SET_OK,
           "retired private objects enter firmware quarantine");
 
-    agxw_queue_plan_build(specs);
+    agxw_queue_plan_build(specs, false);
     agxw_queue_buffer_plan_build(&specs[AGXW_QUEUE_OBJECT_COUNT]);
     check(agxw_queue_heap_node_requirements(
               specs,

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 3
 #include "CentauriWifi.h"
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 /* The WiFiCx owner is C++ and cannot use this macro (it expands to
  * `extern "C" extern const ...`, which clang rejects there), so the context
@@ -1205,11 +1206,14 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     WDFDEVICE device; WDF_PNPPOWER_EVENT_CALLBACKS callbacks; WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_OBJECT_ATTRIBUTES attributes; WDF_TIMER_CONFIG timer;
     WDF_IO_QUEUE_CONFIG queue; WIFI_DEVICE *w; NTSTATUS status;
-    UCHAR address[6], country[2];
+    UCHAR address[6];
+    char country[2] = { 0, 0 };
+    BOOLEAN countryValid = FALSE, countryPinned = FALSE;
+    enum apple_wifi_country_source countrySource = APPLE_WIFI_COUNTRY_SRC_NONE;
     UNREFERENCED_PARAMETER(Driver);
-    /* Validate provisioned identity BEFORE attaching NetAdapterCx/WifiCx so a
-     * missing WifiAddress/WifiCountry on first enumeration fails AddDevice
-     * cleanly instead of tearing down a WDFDEVICE with WifiCx attached prior to
+    /* Validate provisioned WifiAddress BEFORE attaching NetAdapterCx/WifiCx so a
+     * missing address on first enumeration fails AddDevice cleanly instead of
+     * tearing down a WDFDEVICE with WifiCx attached prior to
      * WifiDeviceInitialize (which faults WifiCx.sys on cleanup). */
     *Step = 1; status = WifiReadInitBinary(Init, &addressName, address, sizeof(address));
     if (!NT_SUCCESS(status)) return status;
@@ -1217,10 +1221,30 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
         (address[0] & address[1] & address[2] & address[3] & address[4] & address[5]) == 0xff ||
         (address[0] & 1))
         return STATUS_INVALID_PARAMETER;
-    *Step = 2; status = WifiReadInitBinary(Init, &countryName, country, sizeof(country));
-    if (!NT_SUCCESS(status)) return status;
-    if (country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z')
-        return STATUS_INVALID_PARAMETER;
+    /* Step 2: resolve regulatory country.
+     *   1. Explicit WifiCountry (REG_BINARY 2/3B or REG_SZ 2 chars) -> pinned.
+     *      An explicitly present but malformed/placeholder value is refused.
+     *   2. Windows system Geo (Name / Nation) or LocaleName -> unpinned.
+     *   3. Absent -> world/auto mode (firmware cmd 10 + 802.11d beacons). */
+    *Step = 2;
+    {
+        WDFKEY devKey = NULL;
+        BOOLEAN present = FALSE;
+        if (NT_SUCCESS(WdfFdoInitOpenRegistryKey(Init, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                                 WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+            countryValid = AppleWifiWinQueryCountryValue(devKey, &countryName, country, &present);
+            WdfRegistryClose(devKey);
+            if (present && !countryValid)
+                return STATUS_INVALID_PARAMETER;
+            if (countryValid) {
+                countryPinned = TRUE;
+                countrySource = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
+            }
+        }
+        if (!countryValid && AppleWifiWinReadSystemCountry(country, &countrySource)) {
+            countryValid = TRUE;
+        }
+    }
     /* Steps 2-3 were the FDO name and SDDL. The N1-11 build failed NDIS miniport
      * creation inside NetAdapterCreate (step 9, 0xC000000D) with them; the NDIS
      * FDO name is NetAdapterCx/NDIS state, so the driver no longer assigns one. */
@@ -1244,7 +1268,17 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     w->RoamScanStatus = (NTSTATUS)MAXULONG;
     CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
     RtlCopyMemory(w->Address, address, sizeof(address));
-    w->Country[0] = country[0]; w->Country[1] = country[1]; w->Country[2] = 1;
+    w->CountryValid = countryValid;
+    w->CountryPinned = countryPinned;
+    w->CountrySource = countrySource;
+    if (countryValid) {
+        w->Country[0] = (UCHAR)country[0];
+        w->Country[1] = (UCHAR)country[1];
+        w->Country[2] = 1;
+    } else {
+        RtlZeroMemory(w->Country, sizeof(w->Country));
+    }
+    WifiScanRefreshChannels(w);
     /* Step 9 used to create the NetAdapter here. The station adapter is now
      * created by WifiCx's EvtWifiDeviceCreateAdapter after prepare-hardware. */
     *Step = 9; status = WifiCxInitialize(w, device); if (!NT_SUCCESS(status)) return status;

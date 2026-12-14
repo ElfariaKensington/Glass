@@ -91,4 +91,11 @@ int agxw_unified_resources_with_pool(
 int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out);
+/* J313 (T8103, M1 G13G, 26B131) unified _CRS validation: 2 MMIO (SGX, GFX-ASC) +
+ * 7 Cacheable 40-bit DRAM iBoot carveouts (handoff, ttbs, pagetables, shared_l2,
+ * text, data, shared_ro) + 7 J313 display windows (validated against
+ * asi_dcp_board_j313) + 0..2 interrupts (IRQ 0 = 578 agx_mbox, IRQ 1 = 430 dcp_mbox). */
+int agxw_j313_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
+    void *context, struct agxw_unified_inventory *out);
 #endif
