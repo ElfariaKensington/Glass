@@ -46,7 +46,7 @@ extern "C" {
 #define AGXW_G17_JOB_JOURNAL 256u
 /* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
  * remains owned and participates in scrub/rebind. */
-#define AGXW_G17_JOB_RETIRED_TARGETS 24u
+#define AGXW_G17_JOB_RETIRED_TARGETS 40u
 /* 64-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..63
  * lazily allocated on geometry-switch misses to eliminate WC memset +
  * encode_deflake, full UAT re-walks, and pipeline breaks across multi-surface
