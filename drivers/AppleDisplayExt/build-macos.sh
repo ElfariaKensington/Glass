@@ -27,7 +27,7 @@ includes=(
     /I "$shim" /I "$wdf_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
     /I "$sdk_include/shared" /I "$sdk_include/ucrt"
-    /I "$driver" /I "$project_dir/drivers/AppleDisplay" /I "$project_dir/drivers/AppleDart"
+    /I "$driver" /I "$project_dir/common/adt" /I "$project_dir/drivers/AppleDisplay" /I "$project_dir/drivers/AppleDart"
     /I "$project_dir/drivers/AppleRtkit" /I "$project_dir/drivers/AppleDcp" /I "$project_dir/drivers/AppleTypeC"
 )
 flags=(

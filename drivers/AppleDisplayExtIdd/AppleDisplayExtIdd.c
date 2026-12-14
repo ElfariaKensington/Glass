@@ -100,6 +100,10 @@ typedef struct _IDD_ADAPTER_CTX {
     UINT32        ActiveWidth;
     UINT32        ActiveHeight;
     UINT32        ActiveFps;
+    UINT32        CloneWidth;
+    UINT32        CloneHeight;
+    UINT32        CloneFpsNum;
+    UINT32        CloneFpsDen;
     UINT32        HwModeCount;
     APPLE_DISPEXT_TIMING_MODE HwModes[APPLE_DISPEXT_MAX_MODES];
     HANDLE        HotplugStopEvent;
@@ -132,6 +136,274 @@ static UINT32 g_HwModeCount = 0u;
 static UINT32 g_ActiveWidth = 1920u;
 static UINT32 g_ActiveHeight = 1080u;
 static UINT32 g_ActiveFps = 60u;
+static UINT32 g_CloneWidth = 2560u;
+static UINT32 g_CloneHeight = 1664u;
+static UINT32 g_CloneFpsNum = 60u;
+static UINT32 g_CloneFpsDen = 1u;
+
+typedef LONG (WINAPI *PFN_GetDisplayConfigBufferSizes)(UINT32, UINT32 *, UINT32 *);
+typedef LONG (WINAPI *PFN_QueryDisplayConfig)(
+    UINT32, UINT32 *, DISPLAYCONFIG_PATH_INFO *, UINT32 *, DISPLAYCONFIG_MODE_INFO *,
+    DISPLAYCONFIG_TOPOLOGY_ID *);
+typedef LONG (WINAPI *PFN_RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+typedef LONG (WINAPI *PFN_RegEnumKeyExA)(HKEY, DWORD, LPSTR, LPDWORD, LPDWORD, LPSTR, LPDWORD, PFILETIME);
+typedef LONG (WINAPI *PFN_RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+typedef LONG (WINAPI *PFN_RegCloseKey)(HKEY);
+
+static BOOL StrHasPrefixA(const char *S, const char *Prefix)
+{
+    while (*Prefix) {
+        if (*S != *Prefix) return FALSE;
+        S++;
+        Prefix++;
+    }
+    return TRUE;
+}
+
+static BOOL FirstSegmentContainsA(const char *S, const char *Needle)
+{
+    size_t nLen = 0;
+    const char *p;
+    while (Needle[nLen]) nLen++;
+    if (nLen == 0) return FALSE;
+    for (p = S; *p && *p != '+' && *p != '^'; p++) {
+        size_t i = 0;
+        while (i < nLen && p[i] && p[i] != '+' && p[i] != '^' && p[i] == Needle[i]) i++;
+        if (i == nLen) return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Dynamically discover the built-in internal panel's resolution and exact rational
+ * refresh rate so Win+P Duplicate/Clone matches any Apple Silicon MacBook/iMac
+ * (M1-M6) rather than hardcoding a single panel geometry.
+ */
+static VOID QueryInternalPanelMode(_Inout_ PIDD_ADAPTER_CTX ACtx)
+{
+    UINT32 BestW = 0u, BestH = 0u, BestNum = 60u, BestDen = 1u;
+    BOOL Found = FALSE;
+
+    /* Primary: QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS) via user32.dll for the exact
+     * internal display source resolution and target rational vSyncFreq. */
+    {
+        HMODULE hUser32 = LoadLibraryA("user32.dll");
+        if (hUser32 != NULL) {
+            PFN_GetDisplayConfigBufferSizes pGetSizes =
+                (PFN_GetDisplayConfigBufferSizes)(void *)GetProcAddress(hUser32, "GetDisplayConfigBufferSizes");
+            PFN_QueryDisplayConfig pQuery =
+                (PFN_QueryDisplayConfig)(void *)GetProcAddress(hUser32, "QueryDisplayConfig");
+            if (pGetSizes != NULL && pQuery != NULL) {
+                UINT32 PathCount = 0u, ModeCount = 0u;
+                if (pGetSizes(QDC_ONLY_ACTIVE_PATHS, &PathCount, &ModeCount) == ERROR_SUCCESS &&
+                    PathCount > 0u && ModeCount > 0u && PathCount <= 32u && ModeCount <= 128u) {
+                    DISPLAYCONFIG_PATH_INFO *Paths = (DISPLAYCONFIG_PATH_INFO *)HeapAlloc(
+                        GetProcessHeap(), 0, sizeof(DISPLAYCONFIG_PATH_INFO) * PathCount);
+                    DISPLAYCONFIG_MODE_INFO *Modes = (DISPLAYCONFIG_MODE_INFO *)HeapAlloc(
+                        GetProcessHeap(), 0, sizeof(DISPLAYCONFIG_MODE_INFO) * ModeCount);
+                    if (Paths != NULL && Modes != NULL &&
+                        pQuery(QDC_ONLY_ACTIVE_PATHS, &PathCount, Paths, &ModeCount, Modes, NULL) == ERROR_SUCCESS) {
+                        UINT32 Pass, i;
+                        /* Pass 0: strictly INTERNAL panel; Pass 1: any non-external-DP active output */
+                        for (Pass = 0u; Pass < 2u && !Found; Pass++) {
+                            for (i = 0u; i < PathCount; i++) {
+                                UINT32 sIdx = Paths[i].sourceInfo.modeInfoIdx;
+                                UINT32 tIdx = Paths[i].targetInfo.modeInfoIdx;
+                                DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech = Paths[i].targetInfo.outputTechnology;
+                                if (Pass == 0u && tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) {
+                                    continue;
+                                }
+                                if (Pass == 1u && tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL) {
+                                    continue;
+                                }
+                                if (sIdx < ModeCount && Modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                                    UINT32 W = Modes[sIdx].sourceMode.width;
+                                    UINT32 H = Modes[sIdx].sourceMode.height;
+                                    if (W >= 640u && H >= 480u && W <= 8192u && H <= 8192u) {
+                                        BestW = W;
+                                        BestH = H;
+                                        BestNum = 60u;
+                                        BestDen = 1u;
+                                        if (tIdx < ModeCount && Modes[tIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                                            UINT32 n = Modes[tIdx].targetMode.targetVideoSignalInfo.vSyncFreq.Numerator;
+                                            UINT32 d = Modes[tIdx].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator;
+                                            if (n > 0u && d > 0u && (n / d) >= 24u && (n / d) <= 240u) {
+                                                BestNum = n;
+                                                BestDen = d;
+                                            }
+                                        }
+                                        Found = TRUE;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (Paths != NULL) HeapFree(GetProcessHeap(), 0, Paths);
+                    if (Modes != NULL) HeapFree(GetProcessHeap(), 0, Modes);
+                }
+            }
+            FreeLibrary(hUser32);
+        }
+    }
+
+    /* Secondary: hardware DXGI adapter output (AppleAgxWddm) */
+    if (!Found) {
+        IDXGIFactory2 *Factory = NULL;
+        if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory2, (void **)&Factory)) && Factory != NULL) {
+            IDXGIAdapter1 *Adapter = NULL;
+            UINT aIdx;
+            for (aIdx = 0u; !Found && SUCCEEDED(IDXGIFactory2_EnumAdapters1(Factory, aIdx, &Adapter)); aIdx++) {
+                DXGI_ADAPTER_DESC1 ADesc;
+                memset(&ADesc, 0, sizeof(ADesc));
+                IDXGIAdapter1_GetDesc1(Adapter, &ADesc);
+                if ((ADesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u && ADesc.VendorId != 0x1414u) {
+                    IDXGIOutput *Output = NULL;
+                    if (SUCCEEDED(IDXGIAdapter1_EnumOutputs(Adapter, 0u, &Output)) && Output != NULL) {
+                        DXGI_OUTPUT_DESC ODesc;
+                        memset(&ODesc, 0, sizeof(ODesc));
+                        if (SUCCEEDED(IDXGIOutput_GetDesc(Output, &ODesc))) {
+                            LONG W = ODesc.DesktopCoordinates.right - ODesc.DesktopCoordinates.left;
+                            LONG H = ODesc.DesktopCoordinates.bottom - ODesc.DesktopCoordinates.top;
+                            if (W >= 640 && H >= 480 && W <= 8192 && H <= 8192) {
+                                UINT ModeCnt = 0u;
+                                BestW = (UINT32)W;
+                                BestH = (UINT32)H;
+                                BestNum = 60u;
+                                BestDen = 1u;
+                                if (SUCCEEDED(IDXGIOutput_GetDisplayModeList(
+                                        Output, DXGI_FORMAT_B8G8R8A8_UNORM, 0u, &ModeCnt, NULL)) &&
+                                    ModeCnt > 0u && ModeCnt <= 256u) {
+                                    DXGI_MODE_DESC *List = (DXGI_MODE_DESC *)HeapAlloc(
+                                        GetProcessHeap(), 0, sizeof(DXGI_MODE_DESC) * ModeCnt);
+                                    if (List != NULL) {
+                                        if (SUCCEEDED(IDXGIOutput_GetDisplayModeList(
+                                                Output, DXGI_FORMAT_B8G8R8A8_UNORM, 0u, &ModeCnt, List))) {
+                                            UINT m;
+                                            for (m = 0u; m < ModeCnt; m++) {
+                                                if (List[m].Width == BestW && List[m].Height == BestH &&
+                                                    List[m].RefreshRate.Numerator > 0u &&
+                                                    List[m].RefreshRate.Denominator > 0u) {
+                                                    BestNum = List[m].RefreshRate.Numerator;
+                                                    BestDen = List[m].RefreshRate.Denominator;
+                                                }
+                                            }
+                                        }
+                                        HeapFree(GetProcessHeap(), 0, List);
+                                    }
+                                }
+                                Found = TRUE;
+                            }
+                        }
+                        IDXGIOutput_Release(Output);
+                    }
+                }
+                IDXGIAdapter1_Release(Adapter);
+                Adapter = NULL;
+            }
+            IDXGIFactory2_Release(Factory);
+        }
+    }
+
+    /* Tertiary (Session 0 WUDFHost-safe): read Windows CCD GraphicsDrivers\Configuration
+     * for the most recent primary internal panel entry (ActiveSize + exact rational VSyncFreq). */
+    if (!Found) {
+        HMODULE hAdv = LoadLibraryA("advapi32.dll");
+        if (hAdv != NULL) {
+            PFN_RegOpenKeyExA pOpen  = (PFN_RegOpenKeyExA)(void *)GetProcAddress(hAdv, "RegOpenKeyExA");
+            PFN_RegEnumKeyExA pEnum  = (PFN_RegEnumKeyExA)(void *)GetProcAddress(hAdv, "RegEnumKeyExA");
+            PFN_RegQueryValueExA pQry = (PFN_RegQueryValueExA)(void *)GetProcAddress(hAdv, "RegQueryValueExA");
+            PFN_RegCloseKey pClose   = (PFN_RegCloseKey)(void *)GetProcAddress(hAdv, "RegCloseKey");
+            if (pOpen != NULL && pEnum != NULL && pQry != NULL && pClose != NULL) {
+                HKEY hCfg = NULL;
+                if (pOpen(HKEY_LOCAL_MACHINE,
+                          "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Configuration",
+                          0u, KEY_READ, &hCfg) == ERROR_SUCCESS && hCfg != NULL) {
+                    UINT64 BestTs = 0ULL;
+                    BOOL BestHasRat = FALSE;
+                    DWORD idx;
+                    for (idx = 0u; idx < 64u; idx++) {
+                        char Name[256];
+                        DWORD NameLen = sizeof(Name);
+                        HKEY hSet = NULL, hSub = NULL;
+                        UINT64 Ts = 0ULL;
+                        DWORD Sz, Type;
+                        DWORD Cx = 0u, Cy = 0u, VNum = 0u, VDen = 0u;
+
+                        if (pEnum(hCfg, idx, Name, &NameLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+                            break;
+                        }
+                        /* Skip simulated/generic keys and our own IddCx EDID (year 2026 = _01_07EA_) */
+                        if (StrHasPrefixA(Name, "SIMULATED") ||
+                            StrHasPrefixA(Name, "NOEDID") ||
+                            StrHasPrefixA(Name, "MSNIL") ||
+                            FirstSegmentContainsA(Name, "_01_07EA_")) {
+                            continue;
+                        }
+                        if (pOpen(hCfg, Name, 0u, KEY_READ, &hSet) != ERROR_SUCCESS || hSet == NULL) {
+                            continue;
+                        }
+                        Sz = sizeof(Ts);
+                        Type = 0u;
+                        (VOID)pQry(hSet, "Timestamp", NULL, &Type, (LPBYTE)&Ts, &Sz);
+
+                        if (pOpen(hSet, "00\\00", 0u, KEY_READ, &hSub) == ERROR_SUCCESS && hSub != NULL) {
+                            Sz = sizeof(Cx);   (VOID)pQry(hSub, "ActiveSize.cx", NULL, NULL, (LPBYTE)&Cx, &Sz);
+                            Sz = sizeof(Cy);   (VOID)pQry(hSub, "ActiveSize.cy", NULL, NULL, (LPBYTE)&Cy, &Sz);
+                            Sz = sizeof(VNum); (VOID)pQry(hSub, "VSyncFreq.Numerator", NULL, NULL, (LPBYTE)&VNum, &Sz);
+                            Sz = sizeof(VDen); (VOID)pQry(hSub, "VSyncFreq.Denominator", NULL, NULL, (LPBYTE)&VDen, &Sz);
+                            pClose(hSub);
+                        }
+                        pClose(hSet);
+
+                        if (Cx >= 640u && Cy >= 480u && Cx <= 8192u && Cy <= 8192u) {
+                            BOOL HasRat = FALSE;
+                            UINT32 CandNum = 60u, CandDen = 1u;
+                            if (VNum > 0u && VDen > 0u && VNum < 0x80000000u && VDen < 0x80000000u) {
+                                UINT32 Hz = (VNum + VDen / 2u) / VDen;
+                                if (Hz >= 24u && Hz <= 240u) {
+                                    CandNum = VNum;
+                                    CandDen = VDen;
+                                    HasRat = TRUE;
+                                }
+                            }
+                            /* Prefer entries with an exact rational VSyncFreq (single-panel CCD
+                             * keys often store 0xFFFFFFFE = UNSPECIFIED); tie-break by Timestamp. */
+                            if (!Found || (HasRat && !BestHasRat) || (HasRat == BestHasRat && Ts >= BestTs)) {
+                                BestTs     = Ts;
+                                BestHasRat = HasRat;
+                                BestW      = Cx;
+                                BestH      = Cy;
+                                BestNum    = CandNum;
+                                BestDen    = CandDen;
+                                Found      = TRUE;
+                            }
+                        }
+                    }
+                    pClose(hCfg);
+                }
+            }
+            FreeLibrary(hAdv);
+        }
+    }
+
+    if (Found) {
+        ACtx->CloneWidth  = BestW;
+        ACtx->CloneHeight = BestH;
+        ACtx->CloneFpsNum = BestNum;
+        ACtx->CloneFpsDen = BestDen;
+    } else if (ACtx->CloneWidth < 640u || ACtx->CloneHeight < 480u) {
+        ACtx->CloneWidth  = 2560u;
+        ACtx->CloneHeight = 1664u;
+        ACtx->CloneFpsNum = 60u;
+        ACtx->CloneFpsDen = 1u;
+    }
+
+    g_CloneWidth  = ACtx->CloneWidth;
+    g_CloneHeight = ACtx->CloneHeight;
+    g_CloneFpsNum = ACtx->CloneFpsNum;
+    g_CloneFpsDen = ACtx->CloneFpsDen;
+}
 
 static VOID WriteEdidDtd(_Out_writes_(18) BYTE *Dtd, UINT32 W, UINT32 H, UINT32 Fps, UINT16 WidthMm, UINT16 HeightMm)
 {
@@ -232,8 +504,16 @@ static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128)
         memcpy(&Edid[95], Name, 13);
     }
 
-    /* Descriptor 4 (offset 108): 2560x1664@60Hz DTD so Duplicate/Clone with M5 internal panel always works */
-    WriteEdidDtd(&Edid[108], 2560u, 1664u, 60u, WidthMm, HeightMm);
+    /* Descriptor 4 (offset 108): dynamically discovered internal panel DTD so Duplicate/Clone works on any Mac */
+    {
+        UINT32 CloneW = (ACtx->CloneWidth >= 640u && ACtx->CloneWidth <= 4095u) ? ACtx->CloneWidth : 2560u;
+        UINT32 CloneH = (ACtx->CloneHeight >= 480u && ACtx->CloneHeight <= 4095u) ? ACtx->CloneHeight : 1664u;
+        UINT32 CloneHz = (ACtx->CloneFpsDen != 0u)
+            ? ((ACtx->CloneFpsNum + ACtx->CloneFpsDen / 2u) / ACtx->CloneFpsDen)
+            : 60u;
+        if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
+        WriteEdidDtd(&Edid[108], CloneW, CloneH, CloneHz, WidthMm, HeightMm);
+    }
 
     /* Recompute EDID 1.4 checksum */
     for (i = 0; i < 127u; i++) {
@@ -275,6 +555,7 @@ static VOID QueryHardwareMode(_Inout_ PIDD_ADAPTER_CTX Ctx)
     g_ActiveWidth  = Ctx->ActiveWidth;
     g_ActiveHeight = Ctx->ActiveHeight;
     g_ActiveFps    = Ctx->ActiveFps;
+    QueryInternalPanelMode(Ctx);
 }
 
 static VOID HwModeToRational(UINT16 FpsInt, UINT16 FpsFrac, _Out_ UINT32 *Num, _Out_ UINT32 *Den)
@@ -296,7 +577,18 @@ static VOID FillSignalInfoRational(
     _Out_ DISPLAYCONFIG_VIDEO_SIGNAL_INFO *Sig,
     UINT32 W, UINT32 H, UINT32 FpsNum, UINT32 FpsDen, UINT32 VSyncDiv)
 {
-    UINT32 FpsApprox = (FpsDen != 0u) ? ((FpsNum + FpsDen / 2u) / FpsDen) : 60u;
+    UINT32 DenSafe = (FpsDen != 0u) ? FpsDen : 1u;
+    UINT32 FpsApprox = (FpsNum + DenSafe / 2u) / DenSafe;
+    UINT64 hNum = (UINT64)FpsNum * (UINT64)H;
+    UINT64 hDen = (UINT64)DenSafe;
+    while (hNum > 0xFFFFFFFFULL && hDen > 1ULL) {
+        hNum >>= 1;
+        hDen >>= 1;
+    }
+    if (hNum > 0xFFFFFFFFULL) {
+        hNum = (UINT64)(FpsApprox ? FpsApprox : 60u) * (UINT64)H;
+        hDen = 1ULL;
+    }
     memset(Sig, 0, sizeof(*Sig));
     Sig->totalSize.cx = W;
     Sig->totalSize.cy = H;
@@ -305,10 +597,10 @@ static VOID FillSignalInfoRational(
     Sig->AdditionalSignalInfo.vSyncFreqDivider = VSyncDiv;
     Sig->AdditionalSignalInfo.videoStandard = 255;
     Sig->vSyncFreq.Numerator = FpsNum;
-    Sig->vSyncFreq.Denominator = FpsDen ? FpsDen : 1u;
-    Sig->hSyncFreq.Numerator = FpsNum * H;
-    Sig->hSyncFreq.Denominator = FpsDen ? FpsDen : 1u;
-    Sig->pixelRate = (UINT64)FpsApprox * (UINT64)W * (UINT64)H;
+    Sig->vSyncFreq.Denominator = DenSafe;
+    Sig->hSyncFreq.Numerator = (UINT32)hNum;
+    Sig->hSyncFreq.Denominator = (UINT32)(hDen ? hDen : 1ULL);
+    Sig->pixelRate = (UINT64)(FpsApprox ? FpsApprox : 60u) * (UINT64)W * (UINT64)H;
     Sig->scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
 }
 
@@ -808,7 +1100,7 @@ static NTSTATUS IddEvtAdapterCommitModes(
             UINT32 H = P->TargetVideoSignalInfo.activeSize.cy;
             UINT32 Num = P->TargetVideoSignalInfo.vSyncFreq.Numerator;
             UINT32 Den = P->TargetVideoSignalInfo.vSyncFreq.Denominator;
-            UINT32 FpsInt = (Den != 0u) ? (Num / Den) : 60u;
+            UINT32 FpsInt = (Den != 0u) ? ((Num + Den / 2u) / Den) : 60u;
             if (W >= 640u && H >= 480u && FpsInt >= 24u) {
                 HANDLE h = CreateFileA(
                     APPLE_DISPEXT_WIN32_DEVICE_NAME,
@@ -850,15 +1142,6 @@ static NTSTATUS IddEvtAdapterCommitModes(
     return STATUS_SUCCESS;
 }
 
-static const struct { UINT32 W; UINT32 H; } kExtraCloneModes[] = {
-    { 2560u, 1664u }, /* MacBook Air 13" M5 native panel (enables Win+P Duplicate) */
-    { 1920u, 1200u },
-    { 1680u, 1050u },
-    { 1440u,  900u },
-    { 1280u,  800u },
-    { 1280u,  720u },
-};
-
 static NTSTATUS IddEvtParseMonitorDescription(
     _In_ const IDARG_IN_PARSEMONITORDESCRIPTION *pInArgs,
     _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION *pOutArgs)
@@ -873,7 +1156,7 @@ static NTSTATUS IddEvtParseMonitorDescription(
     List[Total].Den = 1u;
     Total++;
 
-    /* Add every deduplicated real hardware resolution & refresh rate from dcpext0 */
+    /* Add every deduplicated real hardware resolution & refresh rate from dcpext */
     for (i = 0; i < g_HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = g_HwModes[i].Width;
         UINT32 H = g_HwModes[i].Height;
@@ -897,18 +1180,33 @@ static NTSTATUS IddEvtParseMonitorDescription(
         }
     }
 
-    /* Include 2560x1664@60Hz (and Apple Panel exact rational) for Duplicate/Clone */
-    if (Total + 2u <= ARRAYSIZE(List)) {
-        List[Total].W = 2560u;
-        List[Total].H = 1664u;
-        List[Total].Num = 60u;
-        List[Total].Den = 1u;
-        Total++;
-        List[Total].W = 2560u;
-        List[Total].H = 1664u;
-        List[Total].Num = 3342125u;
-        List[Total].Den = 55704u;
-        Total++;
+    /* Include dynamically discovered internal panel resolution & exact rational refresh for Duplicate/Clone */
+    if (g_CloneWidth >= 640u && g_CloneHeight >= 480u) {
+        UINT32 CloneHz = (g_CloneFpsDen != 0u)
+            ? ((g_CloneFpsNum + g_CloneFpsDen / 2u) / g_CloneFpsDen)
+            : 60u;
+        BOOL DupInt = FALSE, DupRat = FALSE;
+        if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
+        for (j = 0; j < Total; j++) {
+            if (List[j].W == g_CloneWidth && List[j].H == g_CloneHeight) {
+                if (List[j].Num == CloneHz && List[j].Den == 1u) DupInt = TRUE;
+                if (List[j].Num == g_CloneFpsNum && List[j].Den == g_CloneFpsDen) DupRat = TRUE;
+            }
+        }
+        if (!DupInt && Total < ARRAYSIZE(List)) {
+            List[Total].W = g_CloneWidth;
+            List[Total].H = g_CloneHeight;
+            List[Total].Num = CloneHz;
+            List[Total].Den = 1u;
+            Total++;
+        }
+        if (!DupRat && g_CloneFpsDen > 1u && Total < ARRAYSIZE(List)) {
+            List[Total].W = g_CloneWidth;
+            List[Total].H = g_CloneHeight;
+            List[Total].Num = g_CloneFpsNum;
+            List[Total].Den = g_CloneFpsDen;
+            Total++;
+        }
     }
 
     pOutArgs->MonitorModeBufferOutputCount = Total;
@@ -988,18 +1286,33 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
         }
     }
 
-    /* Include 2560x1664@60Hz (and Apple Panel exact rational) for Duplicate/Clone */
-    if (Total + 2u <= ARRAYSIZE(List)) {
-        List[Total].W = 2560u;
-        List[Total].H = 1664u;
-        List[Total].Num = 60u;
-        List[Total].Den = 1u;
-        Total++;
-        List[Total].W = 2560u;
-        List[Total].H = 1664u;
-        List[Total].Num = 3342125u;
-        List[Total].Den = 55704u;
-        Total++;
+    /* Include dynamically discovered internal panel resolution & exact rational refresh for Duplicate/Clone */
+    if (ACtx->CloneWidth >= 640u && ACtx->CloneHeight >= 480u) {
+        UINT32 CloneHz = (ACtx->CloneFpsDen != 0u)
+            ? ((ACtx->CloneFpsNum + ACtx->CloneFpsDen / 2u) / ACtx->CloneFpsDen)
+            : 60u;
+        BOOL DupInt = FALSE, DupRat = FALSE;
+        if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
+        for (j = 0; j < Total; j++) {
+            if (List[j].W == ACtx->CloneWidth && List[j].H == ACtx->CloneHeight) {
+                if (List[j].Num == CloneHz && List[j].Den == 1u) DupInt = TRUE;
+                if (List[j].Num == ACtx->CloneFpsNum && List[j].Den == ACtx->CloneFpsDen) DupRat = TRUE;
+            }
+        }
+        if (!DupInt && Total < ARRAYSIZE(List)) {
+            List[Total].W = ACtx->CloneWidth;
+            List[Total].H = ACtx->CloneHeight;
+            List[Total].Num = CloneHz;
+            List[Total].Den = 1u;
+            Total++;
+        }
+        if (!DupRat && ACtx->CloneFpsDen > 1u && Total < ARRAYSIZE(List)) {
+            List[Total].W = ACtx->CloneWidth;
+            List[Total].H = ACtx->CloneHeight;
+            List[Total].Num = ACtx->CloneFpsNum;
+            List[Total].Den = ACtx->CloneFpsDen;
+            Total++;
+        }
     }
 
     pOutArgs->TargetModeBufferOutputCount = Total;

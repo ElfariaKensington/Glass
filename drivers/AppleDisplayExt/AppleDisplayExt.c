@@ -11,10 +11,12 @@
 
 #include <ntddk.h>
 #include <wdf.h>
+#include <intrin.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 
+#include "AppleAdtCore.h"
 #include "AppleDisplayExtIoctl.h"
 #include "../AppleTypeC/AppleTypeCIoctl.h"
 #include "../AppleDisplay/AppleDisplayDartPlatform.h"
@@ -32,10 +34,16 @@
 
 #define DISPEXT_TAG 'txED'
 
-/* T8142 (J813) dcpext0 (Port 0 / ATC0) & dcpext1 (Port 1 / ATC1) physical addresses */
+#define DISPEXT_DEFAULT_MBOX_OFF    0x08000u
+#define DISPEXT_HW_SOURCE_NONE      0u
+#define DISPEXT_HW_SOURCE_PNP       1u
+#define DISPEXT_HW_SOURCE_ADT       2u
+#define DISPEXT_HW_SOURCE_FALLBACK  3u
+
+/* T8142 (J813) fallback physical addresses when neither PnP _CRS nor live ADT resolves hardware */
 #define T8142_DCPEXT0_COPROC_PA     UINT64_C(0x506e00000)
 #define T8142_DCPEXT0_COPROC_SIZE   0x10000u
-#define T8142_DCPEXT0_MBOX_OFF      0x08000u
+#define T8142_DCPEXT0_MBOX_OFF      DISPEXT_DEFAULT_MBOX_OFF
 #define T8142_DART_DCPEXT0_PA       UINT64_C(0x506340000)
 #define T8142_DART_DCPEXT0_SIZE     0x20000u
 #define T8142_DART_DCPEXT0_SID      23u
@@ -45,7 +53,7 @@
 
 #define T8142_DCPEXT1_COPROC_PA     UINT64_C(0x3aae00000)
 #define T8142_DCPEXT1_COPROC_SIZE   0x10000u
-#define T8142_DCPEXT1_MBOX_OFF      0x08000u
+#define T8142_DCPEXT1_MBOX_OFF      DISPEXT_DEFAULT_MBOX_OFF
 #define T8142_DART_DCPEXT1_PA       UINT64_C(0x3aa340000)
 #define T8142_DART_DCPEXT1_SIZE     0x20000u
 #define T8142_DART_DCPEXT1_SID      23u
@@ -96,6 +104,23 @@ typedef struct _DISPEXT_DMA_BUF {
 typedef struct _DISPEXT_CONTEXT {
     WDFDEVICE Device;
     KMUTEX Lock;
+
+    /* PnP _CRS memory descriptors captured in PrepareHardware (optional) */
+    PHYSICAL_ADDRESS PnpMemPa[4];
+    ULONG            PnpMemLen[4];
+    ULONG            PnpMemCount;
+
+    /* Resolved hardware aperture & DART parameters */
+    uint64_t CoprocPa;
+    uint64_t DcpDartPa;
+    uint64_t DispDartPa;
+    uint32_t MboxOffset;
+    uint32_t DcpDartSid;
+    uint32_t DispDartSid;
+    BOOLEAN  DcpDartIsT6000;
+    BOOLEAN  DispDartIsT6000;
+    uint32_t ChipId;
+    uint32_t HwSource;
 
     /* Mapped MMIO regions */
     PUCHAR CoprocBase;
@@ -467,7 +492,7 @@ static void DispExtAscCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
 static uint32_t DispExtAscMboxRead32(void *Opaque, uint32_t Offset)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
-    uint32_t Val = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->CoprocBase + T8142_DCPEXT0_MBOX_OFF + Offset));
+    uint32_t Val = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->CoprocBase + Ctx->MboxOffset + Offset));
     if (Offset == NTASI_ASC_MBOX_I2A_CONTROL && (Val & NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u) {
         KeStallExecutionProcessor(5u);
     }
@@ -477,19 +502,19 @@ static uint32_t DispExtAscMboxRead32(void *Opaque, uint32_t Offset)
 static uint64_t DispExtAscMboxRead64(void *Opaque, uint32_t Offset)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
-    return READ_REGISTER_ULONG64((volatile ULONG64 *)(Ctx->CoprocBase + T8142_DCPEXT1_MBOX_OFF + Offset));
+    return READ_REGISTER_ULONG64((volatile ULONG64 *)(Ctx->CoprocBase + Ctx->MboxOffset + Offset));
 }
 
 static void DispExtAscMboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
-    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Ctx->CoprocBase + T8142_DCPEXT1_MBOX_OFF + Offset), Value);
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Ctx->CoprocBase + Ctx->MboxOffset + Offset), Value);
 }
 
 static void DispExtAscMboxWritePair(void *Opaque, uint32_t Offset, uint64_t Lo, uint64_t Hi)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Opaque;
-    PUCHAR Base = Ctx->CoprocBase + T8142_DCPEXT1_MBOX_OFF + Offset;
+    PUCHAR Base = Ctx->CoprocBase + Ctx->MboxOffset + Offset;
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)Base, Lo);
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + 8u), Hi);
 }
@@ -1644,6 +1669,319 @@ static NTSTATUS DispExtSwapBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Fb
  * Full dcpext1 bringup pipeline (runs on worker thread)
  * ------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------
+ * Multi-SoC hardware discovery (PnP _CRS -> live Aura EL2 ADT -> T8142 fallback)
+ * ------------------------------------------------------------------------- */
+
+#define DISPEXT_ADT_MAX_SLOTS   4u
+#define DISPEXT_ADT_MAX_RANGES  16u
+
+typedef struct _DISPEXT_ADT_RANGE {
+    uint64_t BusAddr;
+    uint64_t ParentAddr;
+    uint64_t Size;
+} DISPEXT_ADT_RANGE;
+
+typedef struct _DISPEXT_ADT_SLOT {
+    BOOLEAN  HasCoproc;
+    uint64_t CoprocBus;
+    uint64_t CoprocSize;
+    BOOLEAN  HasDcpDart;
+    uint64_t DcpDartBus;
+    uint64_t DcpDartSize;
+    BOOLEAN  DcpDartIsT6000;
+    BOOLEAN  HasDcpSid;
+    uint32_t DcpDartSid;
+    BOOLEAN  HasDispDart;
+    uint64_t DispDartBus;
+    uint64_t DispDartSize;
+    BOOLEAN  DispDartIsT6000;
+    BOOLEAN  HasDispSid;
+    uint32_t DispDartSid;
+} DISPEXT_ADT_SLOT;
+
+typedef struct _DISPEXT_ADT_SCAN {
+    uint32_t          RangeCount;
+    DISPEXT_ADT_RANGE Ranges[DISPEXT_ADT_MAX_RANGES];
+    DISPEXT_ADT_SLOT  Slots[DISPEXT_ADT_MAX_SLOTS];
+} DISPEXT_ADT_SCAN;
+
+static BOOLEAN DispExtMatchIndexedNode(
+    const char *Name,
+    uint32_t NameLen,
+    const char *Prefix,
+    uint32_t *OutIndex)
+{
+    size_t pLen = strlen(Prefix);
+    uint32_t actualLen = 0;
+
+    while (actualLen < NameLen && Name[actualLen] != '\0') {
+        actualLen++;
+    }
+    if (actualLen < pLen) {
+        return FALSE;
+    }
+    if (memcmp(Name, Prefix, pLen) != 0) {
+        return FALSE;
+    }
+    if (actualLen == pLen) {
+        /* Unindexed node (e.g. /arm-io/dcpext, /arm-io/dart-dcpext on M1/M2/M3) -> slot 0 */
+        *OutIndex = 0u;
+        return TRUE;
+    }
+    if (actualLen == pLen + 1u && Name[pLen] >= '0' && Name[pLen] < (char)('0' + DISPEXT_ADT_MAX_SLOTS)) {
+        *OutIndex = (uint32_t)(Name[pLen] - '0');
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static uint64_t DispExtTranslateArmIoBus(const DISPEXT_ADT_SCAN *Scan, uint64_t BusAddr)
+{
+    uint32_t i;
+    for (i = 0; i < Scan->RangeCount; i++) {
+        uint64_t start = Scan->Ranges[i].BusAddr;
+        uint64_t size  = Scan->Ranges[i].Size;
+        if (BusAddr >= start && (BusAddr - start) < size) {
+            return Scan->Ranges[i].ParentAddr + (BusAddr - start);
+        }
+    }
+    return BusAddr;
+}
+
+static int DispExtAdtScanCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
+{
+    DISPEXT_ADT_SCAN *Scan = (DISPEXT_ADT_SCAN *)UserCtx;
+    uint32_t slot = 0;
+    (void)PropRawSize;
+
+    if (Depth == 1u && AppleAdtStrEq(Path[1], PathLen[1], "arm-io")) {
+        if (AppleAdtStrEq(PropName, 32u, "ranges") && PropSize >= 24u) {
+            uint32_t n = PropSize / 24u;
+            uint32_t i;
+            if (n > DISPEXT_ADT_MAX_RANGES) n = DISPEXT_ADT_MAX_RANGES;
+            Scan->RangeCount = n;
+            for (i = 0; i < n; i++) {
+                const uint8_t *e = PropVal + (size_t)i * 24u;
+                Scan->Ranges[i].BusAddr    = AppleAdtRd64(e + 0u);
+                Scan->Ranges[i].ParentAddr = AppleAdtRd64(e + 8u);
+                Scan->Ranges[i].Size       = AppleAdtRd64(e + 16u);
+            }
+        }
+        return 1;
+    }
+
+    if (Depth < 2u || !AppleAdtStrEq(Path[1], PathLen[1], "arm-io")) {
+        return 1;
+    }
+
+    if (Depth == 2u) {
+        if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dcpext", &slot)) {
+            if (AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 16u) {
+                Scan->Slots[slot].CoprocBus  = AppleAdtRd64(PropVal + 0u);
+                Scan->Slots[slot].CoprocSize = AppleAdtRd64(PropVal + 8u);
+                Scan->Slots[slot].HasCoproc  = TRUE;
+            }
+        } else if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dart-dcpext", &slot)) {
+            if (AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 16u) {
+                Scan->Slots[slot].DcpDartBus  = AppleAdtRd64(PropVal + 0u);
+                Scan->Slots[slot].DcpDartSize = AppleAdtRd64(PropVal + 8u);
+                Scan->Slots[slot].HasDcpDart  = TRUE;
+            } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
+                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020") ||
+                    AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                    Scan->Slots[slot].DcpDartIsT6000 = TRUE;
+                }
+            }
+        } else if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dart-dispext", &slot)) {
+            if (AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 16u) {
+                Scan->Slots[slot].DispDartBus  = AppleAdtRd64(PropVal + 0u);
+                Scan->Slots[slot].DispDartSize = AppleAdtRd64(PropVal + 8u);
+                Scan->Slots[slot].HasDispDart  = TRUE;
+            } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
+                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020") ||
+                    AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                    Scan->Slots[slot].DispDartIsT6000 = TRUE;
+                }
+            }
+        }
+        return 1;
+    }
+
+    if (Depth == 3u) {
+        uint32_t childSlot = 0;
+        if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dart-dcpext", &slot)) {
+            if (DispExtMatchIndexedNode(Path[3], PathLen[3], "mapper-dcpext", &childSlot) &&
+                AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 4u) {
+                Scan->Slots[slot].DcpDartSid = AppleAdtRd32(PropVal);
+                Scan->Slots[slot].HasDcpSid  = TRUE;
+            }
+        } else if (DispExtMatchIndexedNode(Path[2], PathLen[2], "dart-dispext", &slot)) {
+            if (DispExtMatchIndexedNode(Path[3], PathLen[3], "mapper-dispext", &childSlot) &&
+                AppleAdtStrEq(PropName, 32u, "reg") && PropSize >= 4u) {
+                Scan->Slots[slot].DispDartSid = AppleAdtRd32(PropVal);
+                Scan->Slots[slot].HasDispSid  = TRUE;
+            }
+        }
+    }
+    return 1;
+}
+
+static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
+{
+    WDFKEY Key = NULL;
+    NTSTATUS St;
+    DECLARE_CONST_UNICODE_STRING(vHwSource,   L"HwSource");
+    DECLARE_CONST_UNICODE_STRING(vChipId,     L"ChipId");
+    DECLARE_CONST_UNICODE_STRING(vPortIndex,  L"PortIndex");
+    DECLARE_CONST_UNICODE_STRING(vCoprocPaLo, L"CoprocPaLo");
+    DECLARE_CONST_UNICODE_STRING(vCoprocPaHi, L"CoprocPaHi");
+    DECLARE_CONST_UNICODE_STRING(vDcpDartSid, L"DcpDartSid");
+    DECLARE_CONST_UNICODE_STRING(vDispDartSid, L"DispDartSid");
+
+    St = WdfDeviceOpenRegistryKey(
+        Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key);
+    if (!NT_SUCCESS(St) || Key == NULL) {
+        return;
+    }
+    (VOID)WdfRegistryAssignULong(Key, &vHwSource, Ctx->HwSource);
+    (VOID)WdfRegistryAssignULong(Key, &vChipId, Ctx->ChipId);
+    (VOID)WdfRegistryAssignULong(Key, &vPortIndex, Ctx->PortIndex);
+    (VOID)WdfRegistryAssignULong(Key, &vCoprocPaLo, (ULONG)(Ctx->CoprocPa & 0xFFFFFFFFULL));
+    (VOID)WdfRegistryAssignULong(Key, &vCoprocPaHi, (ULONG)(Ctx->CoprocPa >> 32));
+    (VOID)WdfRegistryAssignULong(Key, &vDcpDartSid, Ctx->DcpDartSid);
+    (VOID)WdfRegistryAssignULong(Key, &vDispDartSid, Ctx->DispDartSid);
+    WdfRegistryClose(Key);
+}
+
+static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    DISPEXT_ADT_SCAN *Scan = NULL;
+    uint32_t ChipId = 0;
+    BOOLEAN AdtOk = FALSE;
+    uint32_t SlotIdx = (Ctx->PortIndex < DISPEXT_ADT_MAX_SLOTS) ? Ctx->PortIndex : 0u;
+    DISPEXT_ADT_SLOT Chosen;
+
+    RtlZeroMemory(&Chosen, sizeof(Chosen));
+    Ctx->MboxOffset = DISPEXT_DEFAULT_MBOX_OFF;
+
+    /* Probe live Aura EL2 ADT (36-bit M1/M2 or 42-bit M1 Pro/Max - M6) */
+    {
+        PHYSICAL_ADDRESS AdtPa;
+        const uint8_t *AdtProbe = NULL;
+#if defined(_M_ARM64)
+        uint64_t Mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+        AdtPa.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(Mmfr0);
+#else
+        AdtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+#endif
+        AdtProbe = (const uint8_t *)MmMapIoSpaceEx(AdtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+        if (AdtProbe != NULL) {
+            ChipId = AppleAdtDetectChipId(AdtProbe, APPLE_ADT_PROBE_BYTES);
+            MmUnmapIoSpace((PVOID)AdtProbe, APPLE_ADT_PROBE_BYTES);
+        }
+        if (ChipId != 0u) {
+            uint32_t FullSize = AppleAdtMapBytesForChip(ChipId);
+            const uint8_t *AdtFull = (const uint8_t *)MmMapIoSpaceEx(AdtPa, FullSize, PAGE_READONLY);
+            Ctx->ChipId = ChipId;
+            if (AdtFull != NULL) {
+                Scan = (DISPEXT_ADT_SCAN *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Scan), DISPEXT_TAG);
+                if (Scan != NULL) {
+                    RtlZeroMemory(Scan, sizeof(*Scan));
+                    if (AppleAdtWalkProps(AdtFull, FullSize, DispExtAdtScanCallback, Scan)) {
+                        const DISPEXT_ADT_SLOT *s = &Scan->Slots[SlotIdx];
+                        if (!(s->HasCoproc && s->HasDcpDart && s->HasDispDart) && SlotIdx != 0u) {
+                            /* Single-dcpext SoCs (M1/M2/M3) route any USB-C port through slot 0 */
+                            s = &Scan->Slots[0];
+                        }
+                        if (s->HasCoproc && s->HasDcpDart && s->HasDispDart) {
+                            Chosen = *s;
+                            AdtOk = TRUE;
+                        }
+                    }
+                }
+                MmUnmapIoSpace((PVOID)AdtFull, FullSize);
+            }
+        }
+    }
+
+    /* Tier 1: PnP _CRS memory descriptors (Coproc, DcpDart, DispDart) */
+    if (Ctx->PnpMemCount >= 3u && Ctx->PnpMemLen[0] >= (DISPEXT_DEFAULT_MBOX_OFF + 0x4000u)) {
+        Ctx->CoprocPa        = (uint64_t)Ctx->PnpMemPa[0].QuadPart;
+        Ctx->CoprocSize      = (Ctx->PnpMemLen[0] >= 0x10000u) ? 0x10000u : Ctx->PnpMemLen[0];
+        Ctx->DcpDartPa       = (uint64_t)Ctx->PnpMemPa[1].QuadPart;
+        Ctx->DcpDartSize     = Ctx->PnpMemLen[1];
+        Ctx->DispDartPa      = (uint64_t)Ctx->PnpMemPa[2].QuadPart;
+        Ctx->DispDartSize    = Ctx->PnpMemLen[2];
+        Ctx->DcpDartIsT6000  = AdtOk ? Chosen.DcpDartIsT6000 : FALSE;
+        Ctx->DispDartIsT6000 = AdtOk ? Chosen.DispDartIsT6000 : FALSE;
+        Ctx->DcpDartSid      = (AdtOk && Chosen.HasDcpSid) ? Chosen.DcpDartSid : T8142_DART_DCPEXT0_SID;
+        Ctx->DispDartSid     = (AdtOk && Chosen.HasDispSid) ? Chosen.DispDartSid : T8142_DART_DISPEXT0_SID;
+        Ctx->HwSource        = DISPEXT_HW_SOURCE_PNP;
+    } else if (AdtOk && Scan != NULL && Chosen.CoprocSize >= (DISPEXT_DEFAULT_MBOX_OFF + 0x4000u)) {
+        /* Tier 2: Dynamic live ADT discovery across all Apple Silicon M1-M6 SoCs */
+        uint64_t copSz  = (Chosen.CoprocSize >= 0x10000u) ? 0x10000u : Chosen.CoprocSize;
+        uint64_t dcpSz  = (Chosen.DcpDartSize >= 0x4000u && Chosen.DcpDartSize <= 0x40000u)
+                              ? Chosen.DcpDartSize : 0x4000u;
+        uint64_t dispSz = (Chosen.DispDartSize >= 0x4000u && Chosen.DispDartSize <= 0x40000u)
+                              ? Chosen.DispDartSize : 0x4000u;
+
+        Ctx->CoprocPa        = DispExtTranslateArmIoBus(Scan, Chosen.CoprocBus);
+        Ctx->CoprocSize      = (SIZE_T)copSz;
+        Ctx->DcpDartPa       = DispExtTranslateArmIoBus(Scan, Chosen.DcpDartBus);
+        Ctx->DcpDartSize     = (SIZE_T)dcpSz;
+        Ctx->DispDartPa      = DispExtTranslateArmIoBus(Scan, Chosen.DispDartBus);
+        Ctx->DispDartSize    = (SIZE_T)dispSz;
+        Ctx->DcpDartIsT6000  = Chosen.DcpDartIsT6000;
+        Ctx->DispDartIsT6000 = Chosen.DispDartIsT6000;
+        Ctx->DcpDartSid      = Chosen.HasDcpSid ? Chosen.DcpDartSid
+                                                : (Chosen.DcpDartIsT6000 ? 0u : T8142_DART_DCPEXT0_SID);
+        Ctx->DispDartSid     = Chosen.HasDispSid ? Chosen.DispDartSid : 0u;
+        Ctx->HwSource        = DISPEXT_HW_SOURCE_ADT;
+    } else if (ChipId == 0u || ChipId == 0x8142u) {
+        /* Tier 3: T8142 fallback when ADT is unavailable */
+        BOOLEAN IsPort0 = (Ctx->PortIndex == 0u);
+        Ctx->CoprocPa        = IsPort0 ? T8142_DCPEXT0_COPROC_PA : T8142_DCPEXT1_COPROC_PA;
+        Ctx->CoprocSize      = IsPort0 ? T8142_DCPEXT0_COPROC_SIZE : T8142_DCPEXT1_COPROC_SIZE;
+        Ctx->DcpDartPa       = IsPort0 ? T8142_DART_DCPEXT0_PA : T8142_DART_DCPEXT1_PA;
+        Ctx->DcpDartSize     = IsPort0 ? T8142_DART_DCPEXT0_SIZE : T8142_DART_DCPEXT1_SIZE;
+        Ctx->DispDartPa      = IsPort0 ? T8142_DART_DISPEXT0_PA : T8142_DART_DISPEXT1_PA;
+        Ctx->DispDartSize    = IsPort0 ? T8142_DART_DISPEXT0_SIZE : T8142_DART_DISPEXT1_SIZE;
+        Ctx->DcpDartIsT6000  = FALSE;
+        Ctx->DispDartIsT6000 = FALSE;
+        Ctx->DcpDartSid      = IsPort0 ? T8142_DART_DCPEXT0_SID : T8142_DART_DCPEXT1_SID;
+        Ctx->DispDartSid     = IsPort0 ? T8142_DART_DISPEXT0_SID : T8142_DART_DISPEXT1_SID;
+        Ctx->HwSource        = DISPEXT_HW_SOURCE_FALLBACK;
+    } else {
+        if (Scan != NULL) {
+            ExFreePoolWithTag(Scan, DISPEXT_TAG);
+        }
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (Scan != NULL) {
+        ExFreePoolWithTag(Scan, DISPEXT_TAG);
+    }
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplayExt: hw src=%u chip=0x%04x port=%u coproc=0x%llx+0x%Ix "
+               "dcpDart=0x%llx(sid=%u,t6k=%u) dispDart=0x%llx(sid=%u,t6k=%u)\n",
+               Ctx->HwSource, Ctx->ChipId, Ctx->PortIndex,
+               (unsigned long long)Ctx->CoprocPa, Ctx->CoprocSize,
+               (unsigned long long)Ctx->DcpDartPa, Ctx->DcpDartSid, Ctx->DcpDartIsT6000 ? 1u : 0u,
+               (unsigned long long)Ctx->DispDartPa, Ctx->DispDartSid, Ctx->DispDartIsT6000 ? 1u : 0u);
+    DispExtPublishHwTelemetry(Ctx);
+    return STATUS_SUCCESS;
+}
+
 static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx);
 
 static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
@@ -1662,24 +2000,23 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     uint32_t BestScore = 0;
     uint32_t i;
 
-    /* Step 1: Map MMIO if not already mapped (Port 0 -> dcpext0, Port 1 -> dcpext1) */
+    /* Step 1: Select active USB-C port, resolve MMIO via PnP/ADT, and map registers */
     if (Ctx->CoprocBase == NULL) {
         PHYSICAL_ADDRESS Pa;
-        BOOLEAN IsPort0;
         APPLE_TYPEC_STATUS_RESPONSE TcSt;
         uint32_t SelectedPort = 0xFFFFFFFFu;
 
         RtlZeroMemory(&TcSt, sizeof(TcSt));
         if (NT_SUCCESS(DispExtCallTypeCIoctl(
                 IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
-            for (i = 0; i < 2u; i++) {
+            for (i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
                 if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
                     SelectedPort = i;
                     break;
                 }
             }
             if (SelectedPort == 0xFFFFFFFFu) {
-                for (i = 0; i < 2u; i++) {
+                for (i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
                     if (TcSt.Ports[i].Present == 1u) {
                         SelectedPort = i;
                         break;
@@ -1692,37 +2029,52 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.PortIndex = SelectedPort;
         }
 
-        IsPort0 = (Ctx->PortIndex == 0u);
         Ctx->Status.LastStep = STEP_MAP_MMIO;
+        Status = DispExtResolveHardware(Ctx);
+        if (!NT_SUCCESS(Status)) {
+            Ctx->Status.LastError = (int32_t)Status;
+            return Status;
+        }
 
-        Pa.QuadPart = (LONGLONG)(IsPort0 ? T8142_DCPEXT0_COPROC_PA : T8142_DCPEXT1_COPROC_PA);
-        Ctx->CoprocSize = IsPort0 ? T8142_DCPEXT0_COPROC_SIZE : T8142_DCPEXT1_COPROC_SIZE;
+        Pa.QuadPart = (LONGLONG)Ctx->CoprocPa;
         Ctx->CoprocBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
 
-        Pa.QuadPart = (LONGLONG)(IsPort0 ? T8142_DART_DCPEXT0_PA : T8142_DART_DCPEXT1_PA);
-        Ctx->DcpDartSize = IsPort0 ? T8142_DART_DCPEXT0_SIZE : T8142_DART_DCPEXT1_SIZE;
+        Pa.QuadPart = (LONGLONG)Ctx->DcpDartPa;
         Ctx->DcpDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DcpDartSize, PAGE_READWRITE | PAGE_NOCACHE);
 
-        Pa.QuadPart = (LONGLONG)(IsPort0 ? T8142_DART_DISPEXT0_PA : T8142_DART_DISPEXT1_PA);
-        Ctx->DispDartSize = IsPort0 ? T8142_DART_DISPEXT0_SIZE : T8142_DART_DISPEXT1_SIZE;
+        Pa.QuadPart = (LONGLONG)Ctx->DispDartPa;
         Ctx->DispDartBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->DispDartSize, PAGE_READWRITE | PAGE_NOCACHE);
 
         if (!Ctx->CoprocBase || !Ctx->DcpDartBase || !Ctx->DispDartBase) {
+            if (Ctx->CoprocBase != NULL) {
+                MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
+                Ctx->CoprocBase = NULL;
+            }
+            if (Ctx->DcpDartBase != NULL) {
+                MmUnmapIoSpace(Ctx->DcpDartBase, Ctx->DcpDartSize);
+                Ctx->DcpDartBase = NULL;
+            }
+            if (Ctx->DispDartBase != NULL) {
+                MmUnmapIoSpace(Ctx->DispDartBase, Ctx->DispDartSize);
+                Ctx->DispDartBase = NULL;
+            }
             Ctx->Status.LastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
 
-    /* Step 2: Attach DARTs (non-destructive handoff) */
+    /* Step 2: Attach DARTs (non-destructive handoff, supporting both T8110 and T6000/T8020) */
     if (!Ctx->DcpDart.Attached) {
         Ctx->Status.LastStep = STEP_ATTACH_DARTS;
-        Status = AppleDisplayDartPlatformAttach(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, T8142_DART_DCPEXT1_SID);
+        Status = Ctx->DcpDartIsT6000
+            ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid)
+            : AppleDisplayDartPlatformAttach(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
             return Status;
         }
         {
-            /* Verify DART handoff map works on dart-dcpext0 before booting RTKit */
+            /* Verify DART handoff map works on dart-dcpext before booting RTKit */
             DISPEXT_DMA_BUF Probe;
             uint8_t *Va = NULL;
             uint64_t *Phys = NULL;
@@ -1746,7 +2098,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             (void)ntasi_dart_handoff_unmap(&Ctx->DcpDart.Runtime, TestIova, Rounded);
             DispExtFreeContigPages(Va, Phys, Pages);
         }
-        Status = AppleDisplayDartPlatformAttach(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, T8142_DART_DISPEXT1_SID);
+        Status = Ctx->DispDartIsT6000
+            ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid)
+            : AppleDisplayDartPlatformAttach(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
             return Status;
@@ -2702,9 +3056,21 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
     PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
     HANDLE ThreadHandle = NULL;
     NTSTATUS Status;
+    ULONG ResCount;
+    ULONG i;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    Ctx->PnpMemCount = 0u;
+    ResCount = (ResourcesTranslated != NULL) ? WdfCmResourceListGetCount(ResourcesTranslated) : 0u;
+    for (i = 0; i < ResCount && Ctx->PnpMemCount < ARRAYSIZE(Ctx->PnpMemPa); i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (Desc != NULL && Desc->Type == CmResourceTypeMemory && Desc->u.Memory.Length != 0u) {
+            Ctx->PnpMemPa[Ctx->PnpMemCount]  = Desc->u.Memory.Start;
+            Ctx->PnpMemLen[Ctx->PnpMemCount] = Desc->u.Memory.Length;
+            Ctx->PnpMemCount++;
+        }
+    }
 
     InterlockedExchange(&Ctx->Stopping, 0);
     KeClearEvent(&Ctx->StopEvent);
@@ -2740,7 +3106,27 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
     }
-    /* Do not sleep dcpext0 RTKit on unload: keep live session intact */
+    /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap CPU MMIO windows. */
+    if (Ctx->CoprocBase != NULL) {
+        MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
+        Ctx->CoprocBase = NULL;
+        Ctx->CoprocSize = 0;
+    }
+    if (Ctx->DcpDartBase != NULL) {
+        MmUnmapIoSpace(Ctx->DcpDartBase, Ctx->DcpDartSize);
+        Ctx->DcpDartBase = NULL;
+        Ctx->DcpDartSize = 0;
+    }
+    if (Ctx->DispDartBase != NULL) {
+        MmUnmapIoSpace(Ctx->DispDartBase, Ctx->DispDartSize);
+        Ctx->DispDartBase = NULL;
+        Ctx->DispDartSize = 0;
+    }
+    Ctx->DcpDart.Attached = FALSE;
+    Ctx->DcpDart.Registers = NULL;
+    Ctx->DispDart.Attached = FALSE;
+    Ctx->DispDart.Registers = NULL;
+    Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
     return STATUS_SUCCESS;
 }
 
