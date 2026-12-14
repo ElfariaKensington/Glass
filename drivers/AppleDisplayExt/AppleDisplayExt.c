@@ -2426,12 +2426,18 @@ static VOID DispExtEvtIoDeviceControl(
                     uint32_t W = Ctx->Status.ActiveWidth;
                     uint32_t H = Ctx->Status.ActiveHeight;
                     uint32_t Stride = Ctx->Status.ActiveStride;
-                    for (y = 0; y < H; y++) {
-                        uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
-                        for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                    if (!Ctx->Fb[Back].Mapped || Ctx->Fb[Back].CpuVa == NULL ||
+                        W == 0u || H == 0u || (uint64_t)W * 4u > (uint64_t)Stride ||
+                        (uint64_t)H * (uint64_t)Stride > (uint64_t)Ctx->Fb[Back].Size) {
+                        Status = STATUS_DEVICE_NOT_READY;
+                    } else {
+                        for (y = 0; y < H; y++) {
+                            uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
+                            for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                        }
+                        DispExtDrainWriteCombine();
+                        Status = DispExtSwapBuffer(Ctx, Back);
                     }
-                    DispExtDrainWriteCombine();
-                    Status = DispExtSwapBuffer(Ctx, Back);
                 }
             }
             KeReleaseMutex(&Ctx->Lock, FALSE);

@@ -3763,7 +3763,8 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
                  View->Format == D3DDDIFMT_A8B8G8R8
 #if APPLE_DISPLAY_DIRECT_SESSION
                  || (AppleDisplayDirectOwnerHdrCapable() &&
-                     View->Format == D3DDDIFMT_A2R10G10B10)
+                     View->Format == D3DDDIFMT_A2R10G10B10 &&
+                     !AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation))
 #endif
     );
     (VOID)AgxwDisplayGetOrMapResult(

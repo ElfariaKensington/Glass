@@ -4308,7 +4308,11 @@ static VOID AveApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
     aclLen = (aclLen + 3u) & ~3u;
 
     PACL dacl = (PACL)ExAllocatePool2(POOL_FLAG_PAGED, aclLen, AVE_POOL_TAG);
-    if (!dacl) return;
+    if (!dacl) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAve: LPAC DACL allocation failed (aclLen=%lu)\n", aclLen);
+        return;
+    }
 
     SECURITY_DESCRIPTOR sd;
     NTSTATUS st = RtlCreateAcl(dacl, aclLen, ACL_REVISION);
@@ -4325,9 +4329,13 @@ static VOID AveApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
         st = ObOpenObjectByPointer(
             DevObj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &hDev);
         if (NT_SUCCESS(st)) {
-            (VOID)ZwSetSecurityObject(hDev, DACL_SECURITY_INFORMATION, &sd);
+            st = ZwSetSecurityObject(hDev, DACL_SECURITY_INFORMATION, &sd);
             ZwClose(hDev);
         }
+    }
+    if (!NT_SUCCESS(st)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAve: failed to apply LPAC device DACL (st=0x%08x)\n", (unsigned)st);
     }
     ExFreePoolWithTag(dacl, AVE_POOL_TAG);
 }
