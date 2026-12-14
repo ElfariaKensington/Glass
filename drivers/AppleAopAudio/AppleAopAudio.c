@@ -456,8 +456,14 @@ static NTSTATUS AppleAopWdmFileCleanupOrClose(WDFDEVICE Device, PIRP Irp)
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT wdmFile = (irpSp != NULL) ? irpSp->FileObject : NULL;
 
-    if (adapter != NULL && adapter->IsT8152 && adapter->T8152 != NULL && wdmFile != NULL) {
-        AppleAopT8152Sgv2OnFileClose(adapter->T8152, (uintptr_t)wdmFile);
+    if (adapter != NULL && adapter->IsT8152 && wdmFile != NULL &&
+        ExAcquireRundownProtection(&adapter->T8152Rundown)) {
+        PNTASI_AOP_T8152_STATE t8152 = adapter->T8152;
+
+        if (t8152 != NULL) {
+            AppleAopT8152Sgv2OnFileClose(t8152, (uintptr_t)wdmFile);
+        }
+        ExReleaseRundownProtection(&adapter->T8152Rundown);
     }
     /*
      * Required by KMDF before WdfDeviceWdmDispatchPreprocessedIrp when no
@@ -811,6 +817,15 @@ NTSTATUS AppleAopEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     adapter = AppleAopGetContext(device);
     RtlZeroMemory(adapter, sizeof(*adapter));
     adapter->Device = device;
+    /*
+     * Keep T8152Rundown closed until AppleAopT8152PrepareHardware finishes
+     * initializing locks/MMIO and re-opens it, so WDM IRP_MJ_CLEANUP/CLOSE
+     * callbacks can never race half-initialized or torn-down T8152 state.
+     */
+    ExInitializeRundownProtection(&adapter->T8152Rundown);
+    ExWaitForRundownProtectionRelease(&adapter->T8152Rundown);
+    ExRundownCompleted(&adapter->T8152Rundown);
+    adapter->T8152RundownActive = FALSE;
     adapter->Telemetry.Version = NTASI_AOP_TELEMETRY_VERSION;
     adapter->Telemetry.Size = sizeof(adapter->Telemetry);
     adapter->Telemetry.AdmacChannel = NTASI_AOP_MIC_ADMAC_CHANNEL;

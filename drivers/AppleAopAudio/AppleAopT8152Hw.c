@@ -4310,6 +4310,14 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         goto fail;
     }
 
+    /* Initialize fail-closed speakerguardd v2 state before opening rundown so
+     * concurrent WDM file cleanup/close callbacks always see initialized locks
+     * and state even if AOP boot returns early for diagnostics. */
+    ntasi_sgv2_init(&st->Sgv2);
+    KeMemoryBarrier();
+    ExReInitializeRundownProtection(&Adapter->T8152Rundown);
+    Adapter->T8152RundownActive = TRUE;
+
     /* Boot AOP (Stage 1 + Stage 2 + Stage 3 AFK EP 0x22). */
     st->Stage = 3u;
     status = (st->Prof.Board == NtasiAopBoardJ813) ? T8142BootAop(st) : T8152BootAop(st);
@@ -4363,7 +4371,6 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
 
     /* Probe & init SN012776 amps on I2C3 + live ADT identity for speakerguardd v2. */
     st->Stage = 6u;
-    ntasi_sgv2_init(&st->Sgv2);
     T8152ReadAdtIdentity(st);
     if ((st->Handoff.flags & J804_AUDIO_FLAG_SPKR_READY) != 0u)
         (VOID)T8152AmpsInit(st);
@@ -4427,16 +4434,16 @@ VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter)
     WdfSpinLockRelease(st->DmaLock);
 }
 
-VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter)
+static VOID T8152D0ExitState(PNTASI_AOP_T8152_STATE st)
 {
-    PNTASI_AOP_T8152_STATE st = (Adapter != NULL) ? Adapter->T8152 : NULL;
-
     if (st == NULL)
         return;
 
-    WdfSpinLockAcquire(st->DmaLock);
-    ntasi_sgv2_on_resume(&st->Sgv2);
-    WdfSpinLockRelease(st->DmaLock);
+    if (st->DmaLock != NULL) {
+        WdfSpinLockAcquire(st->DmaLock);
+        ntasi_sgv2_on_resume(&st->Sgv2);
+        WdfSpinLockRelease(st->DmaLock);
+    }
 
     AppleAopT8152StreamStop(st, NtasiT8152StreamSpkr);
     AppleAopT8152StreamStop(st, NtasiT8152StreamCout);
@@ -4444,10 +4451,31 @@ VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter)
     AppleAopT8152StreamStop(st, NtasiT8152StreamHpai);
 }
 
-VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
+VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter)
 {
     PNTASI_AOP_T8152_STATE st = (Adapter != NULL) ? Adapter->T8152 : NULL;
 
+    T8152D0ExitState(st);
+}
+
+VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
+{
+    PNTASI_AOP_T8152_STATE st;
+
+    if (Adapter == NULL)
+        return;
+
+    /* Block new WDM IRP_MJ_CLEANUP/CLOSE callers and drain in-flight ones
+     * before stopping timers, shutting down amps, unmapping MMIO, or freeing st. */
+    if (Adapter->T8152RundownActive) {
+        ExWaitForRundownProtectionRelease(&Adapter->T8152Rundown);
+        ExRundownCompleted(&Adapter->T8152Rundown);
+        Adapter->T8152RundownActive = FALSE;
+    }
+
+    st = Adapter->T8152;
+    Adapter->T8152 = NULL;
+    Adapter->HardwareReady = FALSE;
     if (st == NULL)
         return;
 
@@ -4462,7 +4490,7 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st->WatchdogTimer != NULL)
         (VOID)WdfTimerStop(st->WatchdogTimer, TRUE);
 
-    AppleAopT8152D0Exit(Adapter);
+    T8152D0ExitState(st);
 
     /* Ensure shared SDZ GPIO 202 is safely LOW before unmapping. */
     if (st->AmpsSdzHigh) {
@@ -4478,8 +4506,6 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
 
     T8152UnmapResources(st);
     ExFreePoolWithTag(st, NTASI_T8152_POOL_TAG);
-    Adapter->T8152 = NULL;
-    Adapter->HardwareReady = FALSE;
 }
 
 /* V3: one render stream's pump state. Caller holds DmaLock. */
