@@ -119,6 +119,8 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t DispDartSid;
     BOOLEAN  DcpDartIsT6000;
     BOOLEAN  DispDartIsT6000;
+    BOOLEAN  DcpDartIsT8020;
+    BOOLEAN  DispDartIsT8020;
     uint32_t ChipId;
     uint32_t HwSource;
 
@@ -1690,12 +1692,14 @@ typedef struct _DISPEXT_ADT_SLOT {
     uint64_t DcpDartBus;
     uint64_t DcpDartSize;
     BOOLEAN  DcpDartIsT6000;
+    BOOLEAN  DcpDartIsT8020;
     BOOLEAN  HasDcpSid;
     uint32_t DcpDartSid;
     BOOLEAN  HasDispDart;
     uint64_t DispDartBus;
     uint64_t DispDartSize;
     BOOLEAN  DispDartIsT6000;
+    BOOLEAN  DispDartIsT8020;
     BOOLEAN  HasDispSid;
     uint32_t DispDartSid;
 } DISPEXT_ADT_SLOT;
@@ -1796,8 +1800,9 @@ static int DispExtAdtScanCallback(
                 Scan->Slots[slot].DcpDartSize = AppleAdtRd64(PropVal + 8u);
                 Scan->Slots[slot].HasDcpDart  = TRUE;
             } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
-                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020") ||
-                    AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020")) {
+                    Scan->Slots[slot].DcpDartIsT8020 = TRUE;
+                } else if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
                     Scan->Slots[slot].DcpDartIsT6000 = TRUE;
                 }
             }
@@ -1807,8 +1812,9 @@ static int DispExtAdtScanCallback(
                 Scan->Slots[slot].DispDartSize = AppleAdtRd64(PropVal + 8u);
                 Scan->Slots[slot].HasDispDart  = TRUE;
             } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
-                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020") ||
-                    AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020")) {
+                    Scan->Slots[slot].DispDartIsT8020 = TRUE;
+                } else if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
                     Scan->Slots[slot].DispDartIsT6000 = TRUE;
                 }
             }
@@ -1923,6 +1929,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DispDartSize    = Ctx->PnpMemLen[2];
         Ctx->DcpDartIsT6000  = AdtOk ? Chosen.DcpDartIsT6000 : FALSE;
         Ctx->DispDartIsT6000 = AdtOk ? Chosen.DispDartIsT6000 : FALSE;
+        Ctx->DcpDartIsT8020  = AdtOk ? Chosen.DcpDartIsT8020 : FALSE;
+        Ctx->DispDartIsT8020 = AdtOk ? Chosen.DispDartIsT8020 : FALSE;
         Ctx->DcpDartSid      = (AdtOk && Chosen.HasDcpSid) ? Chosen.DcpDartSid : T8142_DART_DCPEXT0_SID;
         Ctx->DispDartSid     = (AdtOk && Chosen.HasDispSid) ? Chosen.DispDartSid : T8142_DART_DISPEXT0_SID;
         Ctx->HwSource        = DISPEXT_HW_SOURCE_PNP;
@@ -1942,6 +1950,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DispDartSize    = (SIZE_T)dispSz;
         Ctx->DcpDartIsT6000  = Chosen.DcpDartIsT6000;
         Ctx->DispDartIsT6000 = Chosen.DispDartIsT6000;
+        Ctx->DcpDartIsT8020  = Chosen.DcpDartIsT8020;
+        Ctx->DispDartIsT8020 = Chosen.DispDartIsT8020;
         Ctx->DcpDartSid      = Chosen.HasDcpSid ? Chosen.DcpDartSid
                                                 : (Chosen.DcpDartIsT6000 ? 0u : T8142_DART_DCPEXT0_SID);
         Ctx->DispDartSid     = Chosen.HasDispSid ? Chosen.DispDartSid : 0u;
@@ -1957,6 +1967,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DispDartSize    = IsPort0 ? T8142_DART_DISPEXT0_SIZE : T8142_DART_DISPEXT1_SIZE;
         Ctx->DcpDartIsT6000  = FALSE;
         Ctx->DispDartIsT6000 = FALSE;
+        Ctx->DcpDartIsT8020  = FALSE;
+        Ctx->DispDartIsT8020 = FALSE;
         Ctx->DcpDartSid      = IsPort0 ? T8142_DART_DCPEXT0_SID : T8142_DART_DCPEXT1_SID;
         Ctx->DispDartSid     = IsPort0 ? T8142_DART_DISPEXT0_SID : T8142_DART_DISPEXT1_SID;
         Ctx->HwSource        = DISPEXT_HW_SOURCE_FALLBACK;
@@ -1969,6 +1981,15 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     if (Scan != NULL) {
         ExFreePoolWithTag(Scan, DISPEXT_TAG);
+    }
+
+    /* dart,t8020 (36-bit M1 / T8103) uses shift-14 PTEs, DISABLE_SP, and < 4 GiB IOVA;
+     * fail closed until T8020 handoff support is wired into AppleDisplayDartPlatform. */
+    if (Ctx->DcpDartIsT8020 || Ctx->DispDartIsT8020) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleDisplayExt: chip=0x%04x uses dart,t8020 (36-bit M1) which is not yet supported; failing closed\n",
+                   Ctx->ChipId);
+        return STATUS_NOT_SUPPORTED;
     }
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
@@ -2063,17 +2084,84 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         }
     }
 
-    /* Step 2: Attach DARTs (non-destructive handoff, supporting both T8110 and T6000/T8020) */
-    if (!Ctx->DcpDart.Attached) {
+    /* Step 2: Attach DARTs (non-destructive handoff, supporting T8110 and T6000) */
+    if (!Ctx->DcpDart.Attached || !Ctx->DispDart.Attached ||
+        (Ctx->DcpDartIsT6000 && Ctx->DcpDart.Runtime.window_count == 0u) ||
+        (Ctx->DispDartIsT6000 && Ctx->DispDart.Runtime.window_count == 0u)) {
+        BOOLEAN RunDcpProbe = !Ctx->DcpDart.Attached ||
+                              (Ctx->DcpDartIsT6000 && Ctx->DcpDart.Runtime.window_count == 0u);
         Ctx->Status.LastStep = STEP_ATTACH_DARTS;
-        Status = Ctx->DcpDartIsT6000
-            ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid)
-            : AppleDisplayDartPlatformAttach(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid);
-        if (!NT_SUCCESS(Status)) {
-            Ctx->Status.LastError = (int32_t)Status;
-            return Status;
+
+        if (!Ctx->DcpDart.Attached) {
+            Status = Ctx->DcpDartIsT6000
+                ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid)
+                : AppleDisplayDartPlatformAttach(&Ctx->DcpDart, Ctx->DcpDartBase, Ctx->DcpDartSize, Ctx->DcpDartSid);
+            if (!NT_SUCCESS(Status)) {
+                Ctx->Status.LastError = (int32_t)Status;
+                return Status;
+            }
         }
-        {
+        if (!Ctx->DispDart.Attached) {
+            Status = Ctx->DispDartIsT6000
+                ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid)
+                : AppleDisplayDartPlatformAttach(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid);
+            if (!NT_SUCCESS(Status)) {
+                Ctx->Status.LastError = (int32_t)Status;
+                return Status;
+            }
+        }
+        /*
+         * AppleDisplayDartPlatformAttachT6000Mmio() maps RootVa without initializing
+         * Platform->Runtime; select a mutually free L1 IOVA window across both T6000
+         * DART roots and initialize handoff (matching AppleDisplayDcpPlatform.c).
+         */
+        if ((Ctx->DcpDartIsT6000 && Ctx->DcpDart.Runtime.window_count == 0u) ||
+            (Ctx->DispDartIsT6000 && Ctx->DispDart.Runtime.window_count == 0u)) {
+            uint64_t ChosenIovaBase = 0u;
+            uint32_t Slot;
+            const uint64_t *DcpRoot  = (const uint64_t *)Ctx->DcpDart.RootVa;
+            const uint64_t *DispRoot = (const uint64_t *)Ctx->DispDart.RootVa;
+
+            if (DcpRoot == NULL || DispRoot == NULL) {
+                Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            for (Slot = 8u; Slot <= 118u; Slot++) {
+                uint32_t Run;
+                BOOLEAN FreeRun = TRUE;
+                for (Run = 0u; Run < NTASI_DART_HANDOFF_MAX_WINDOWS; Run++) {
+                    if (DcpRoot[Slot + Run] != 0u || DispRoot[Slot + Run] != 0u) {
+                        FreeRun = FALSE;
+                        break;
+                    }
+                }
+                if (FreeRun) {
+                    ChosenIovaBase = (uint64_t)Slot * NTASI_DART_HANDOFF_WINDOW_SIZE;
+                    break;
+                }
+            }
+            if (ChosenIovaBase == 0u) {
+                Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            if (Ctx->DcpDartIsT6000 && Ctx->DcpDart.Runtime.window_count == 0u) {
+                Status = AppleDisplayDartPlatformInitHandoff(
+                    &Ctx->DcpDart, ChosenIovaBase, APPLE_DISPLAY_DART_IOVA_LENGTH);
+                if (!NT_SUCCESS(Status)) {
+                    Ctx->Status.LastError = (int32_t)Status;
+                    return Status;
+                }
+            }
+            if (Ctx->DispDartIsT6000 && Ctx->DispDart.Runtime.window_count == 0u) {
+                Status = AppleDisplayDartPlatformInitHandoff(
+                    &Ctx->DispDart, ChosenIovaBase, APPLE_DISPLAY_DART_IOVA_LENGTH);
+                if (!NT_SUCCESS(Status)) {
+                    Ctx->Status.LastError = (int32_t)Status;
+                    return Status;
+                }
+            }
+        }
+        if (RunDcpProbe) {
             /* Verify DART handoff map works on dart-dcpext before booting RTKit */
             DISPEXT_DMA_BUF Probe;
             uint8_t *Va = NULL;
@@ -2097,13 +2185,6 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             }
             (void)ntasi_dart_handoff_unmap(&Ctx->DcpDart.Runtime, TestIova, Rounded);
             DispExtFreeContigPages(Va, Phys, Pages);
-        }
-        Status = Ctx->DispDartIsT6000
-            ? AppleDisplayDartPlatformAttachT6000Mmio(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid)
-            : AppleDisplayDartPlatformAttach(&Ctx->DispDart, Ctx->DispDartBase, Ctx->DispDartSize, Ctx->DispDartSid);
-        if (!NT_SUCCESS(Status)) {
-            Ctx->Status.LastError = (int32_t)Status;
-            return Status;
         }
     }
 
@@ -3106,7 +3187,16 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
     }
-    /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap CPU MMIO windows. */
+    /* Do not sleep dcpext RTKit on unload (keeps live session intact), but unmap all CPU MMIO windows
+     * including the 16 KiB DART RootVa mappings from AppleDisplayDartPlatformAttach*. */
+    if (Ctx->DcpDart.RootVa != NULL) {
+        MmUnmapIoSpace(Ctx->DcpDart.RootVa, NTASI_DART_PAGE_SIZE);
+    }
+    RtlZeroMemory(&Ctx->DcpDart, sizeof(Ctx->DcpDart));
+    if (Ctx->DispDart.RootVa != NULL) {
+        MmUnmapIoSpace(Ctx->DispDart.RootVa, NTASI_DART_PAGE_SIZE);
+    }
+    RtlZeroMemory(&Ctx->DispDart, sizeof(Ctx->DispDart));
     if (Ctx->CoprocBase != NULL) {
         MmUnmapIoSpace(Ctx->CoprocBase, Ctx->CoprocSize);
         Ctx->CoprocBase = NULL;
@@ -3122,10 +3212,6 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
         Ctx->DispDartBase = NULL;
         Ctx->DispDartSize = 0;
     }
-    Ctx->DcpDart.Attached = FALSE;
-    Ctx->DcpDart.Registers = NULL;
-    Ctx->DispDart.Attached = FALSE;
-    Ctx->DispDart.Registers = NULL;
     Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
     return STATUS_SUCCESS;
 }

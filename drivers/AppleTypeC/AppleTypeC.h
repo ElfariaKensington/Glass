@@ -18,8 +18,11 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint8_t         HpmUsid;
     BOOLEAN         HpmAwake;
 
-    volatile uint8_t *Core;       /* 0x403000000 + p*0x8000000 (0x58000) */
+    PHYSICAL_ADDRESS  CorePa;
+    volatile uint8_t *Core;       /* 0x403000000 + p*0x8000000 (0x4c000/0x58000) */
     ULONG             CoreLen;
+    volatile uint8_t *DpXbar;     /* Separate 0x4000 map at CorePa + DpXbarOffset when CoreLen < 0x4d000 */
+    ULONG             DpXbarLen;
     volatile uint8_t *Axi2af;     /* 0x400000000 + p*0x8000000 (0x8000) */
     ULONG             Axi2afLen;
     volatile uint8_t *Lioa;       /* 0x400020000 + p*0x8000000 (0x4000) */
@@ -47,7 +50,7 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ModeRetryCooldown;
     uint32_t        LastFailedDesiredMode;
 
-    /* T8142 DP Alt Mode state */
+    /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
     BOOLEAN         DpXbarRouted;
     BOOLEAN         DpXbarLinkUp;

@@ -301,12 +301,43 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
 
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8122 = {
+    .ChipId              = 0x8122u,
+    .Name                = "T8122 (Apple M3)",
+    .SpmiStatusOff       = SPMI_GEN3_STATUS,
+    .SpmiCmdOff          = SPMI_GEN3_CMD,
+    .SpmiReplyOff        = SPMI_GEN3_REPLY,
+    .SpmiRxEmptyMask     = SPMI_GEN3_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_GEN3_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 1u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6030,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    /* T8122 (J613/J615) routes dcpext onto both ports with mux index 2. */
+    .DpXbarState         = { 2u,    2u,    0u,    0u    },
+    .HpmBus              = { 0u,    0u,    0u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
+};
+
 static const APPLE_TYPEC_SOC_PROFILE *
 AppleTypeCSelectProfile(uint32_t ChipId)
 {
     switch (ChipId) {
     case 0x8142u:
         return &kTypecProfileT8142;
+    case 0x8122u:
+        return &kTypecProfileT8122;
     case 0x6030u:
         return &kTypecProfileT6030;
     case 0x6031u:
@@ -320,9 +351,13 @@ AppleTypeCSelectProfile(uint32_t ChipId)
 static __forceinline volatile uint8_t *
 PortDpxbarBase(const APPLE_TYPEC_SOC_PROFILE *Prof, PAPPLE_TYPEC_PORT_STATE Port)
 {
-    if (Prof == NULL || Prof->DpXbarKind == AppleTypeCDpXbarNone ||
-        Port == NULL || Port->Core == NULL ||
-        Port->CoreLen < Prof->DpXbarOffset + 0x1000u) {
+    if (Prof == NULL || Prof->DpXbarKind == AppleTypeCDpXbarNone || Port == NULL) {
+        return NULL;
+    }
+    if (Port->DpXbar != NULL && Port->DpXbarLen >= 0x1000u) {
+        return Port->DpXbar;
+    }
+    if (Port->Core == NULL || Port->CoreLen < Prof->DpXbarOffset + 0x1000u) {
         return NULL;
     }
     return Port->Core + Prof->DpXbarOffset;
@@ -1871,8 +1906,16 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->PortIndex     = p;
         port->SpmiBus       = prof->HpmBus[p];
         port->HpmUsid       = prof->HpmUsid[p];
+        port->CorePa        = mems[idx].u.Memory.Start;
         port->Core          = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
         port->CoreLen       = mems[idx].u.Memory.Length;
+        if (prof->SupportsDpAltMode && prof->DpXbarKind != AppleTypeCDpXbarNone &&
+            port->CoreLen < prof->DpXbarOffset + 0x1000u && port->CorePa.QuadPart != 0) {
+            PHYSICAL_ADDRESS xbarPa;
+            xbarPa.QuadPart = port->CorePa.QuadPart + (LONGLONG)prof->DpXbarOffset;
+            port->DpXbar    = MapMmio(xbarPa, 0x4000u, FALSE);
+            port->DpXbarLen = (port->DpXbar != NULL) ? 0x4000u : 0u;
+        }
         idx++;
         port->Axi2af        = MapMmio(mems[idx].u.Memory.Start, mems[idx].u.Memory.Length, FALSE);
         port->Axi2afLen     = mems[idx].u.Memory.Length;
@@ -1936,6 +1979,7 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     }
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapIf(&ctx->Ports[p].DpXbar,  &ctx->Ports[p].DpXbarLen);
         UnmapIf(&ctx->Ports[p].Core,    &ctx->Ports[p].CoreLen);
         UnmapIf(&ctx->Ports[p].Axi2af,  &ctx->Ports[p].Axi2afLen);
         UnmapIf(&ctx->Ports[p].Lioa,    &ctx->Ports[p].LioaLen);

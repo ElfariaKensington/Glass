@@ -150,6 +150,13 @@ typedef LONG (WINAPI *PFN_RegEnumKeyExA)(HKEY, DWORD, LPSTR, LPDWORD, LPDWORD, L
 typedef LONG (WINAPI *PFN_RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 typedef LONG (WINAPI *PFN_RegCloseKey)(HKEY);
 
+static UINT32 RoundDivU32(UINT32 Num, UINT32 Den)
+{
+    UINT64 Den64 = (Den != 0u) ? (UINT64)Den : 1ULL;
+    UINT64 Val = ((UINT64)Num + (Den64 / 2ULL)) / Den64;
+    return (Val > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (UINT32)Val;
+}
+
 static BOOL StrHasPrefixA(const char *S, const char *Prefix)
 {
     while (*Prefix) {
@@ -322,15 +329,20 @@ static VOID QueryInternalPanelMode(_Inout_ PIDD_ADAPTER_CTX ACtx)
                     UINT64 BestTs = 0ULL;
                     BOOL BestHasRat = FALSE;
                     DWORD idx;
-                    for (idx = 0u; idx < 64u; idx++) {
-                        char Name[256];
+                    for (idx = 0u; idx < 256u; idx++) {
+                        char Name[512];
                         DWORD NameLen = sizeof(Name);
+                        LONG EnumRc;
                         HKEY hSet = NULL, hSub = NULL;
                         UINT64 Ts = 0ULL;
                         DWORD Sz, Type;
                         DWORD Cx = 0u, Cy = 0u, VNum = 0u, VDen = 0u;
 
-                        if (pEnum(hCfg, idx, Name, &NameLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+                        EnumRc = pEnum(hCfg, idx, Name, &NameLen, NULL, NULL, NULL, NULL);
+                        if (EnumRc == ERROR_MORE_DATA) {
+                            continue;
+                        }
+                        if (EnumRc != ERROR_SUCCESS) {
                             break;
                         }
                         /* Skip simulated/generic keys and our own IddCx EDID (year 2026 = _01_07EA_) */
@@ -360,7 +372,7 @@ static VOID QueryInternalPanelMode(_Inout_ PIDD_ADAPTER_CTX ACtx)
                             BOOL HasRat = FALSE;
                             UINT32 CandNum = 60u, CandDen = 1u;
                             if (VNum > 0u && VDen > 0u && VNum < 0x80000000u && VDen < 0x80000000u) {
-                                UINT32 Hz = (VNum + VDen / 2u) / VDen;
+                                UINT32 Hz = RoundDivU32(VNum, VDen);
                                 if (Hz >= 24u && Hz <= 240u) {
                                     CandNum = VNum;
                                     CandDen = VDen;
@@ -509,7 +521,7 @@ static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128)
         UINT32 CloneW = (ACtx->CloneWidth >= 640u && ACtx->CloneWidth <= 4095u) ? ACtx->CloneWidth : 2560u;
         UINT32 CloneH = (ACtx->CloneHeight >= 480u && ACtx->CloneHeight <= 4095u) ? ACtx->CloneHeight : 1664u;
         UINT32 CloneHz = (ACtx->CloneFpsDen != 0u)
-            ? ((ACtx->CloneFpsNum + ACtx->CloneFpsDen / 2u) / ACtx->CloneFpsDen)
+            ? RoundDivU32(ACtx->CloneFpsNum, ACtx->CloneFpsDen)
             : 60u;
         if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
         WriteEdidDtd(&Edid[108], CloneW, CloneH, CloneHz, WidthMm, HeightMm);
@@ -578,7 +590,7 @@ static VOID FillSignalInfoRational(
     UINT32 W, UINT32 H, UINT32 FpsNum, UINT32 FpsDen, UINT32 VSyncDiv)
 {
     UINT32 DenSafe = (FpsDen != 0u) ? FpsDen : 1u;
-    UINT32 FpsApprox = (FpsNum + DenSafe / 2u) / DenSafe;
+    UINT32 FpsApprox = RoundDivU32(FpsNum, DenSafe);
     UINT64 hNum = (UINT64)FpsNum * (UINT64)H;
     UINT64 hDen = (UINT64)DenSafe;
     while (hNum > 0xFFFFFFFFULL && hDen > 1ULL) {
@@ -1100,7 +1112,7 @@ static NTSTATUS IddEvtAdapterCommitModes(
             UINT32 H = P->TargetVideoSignalInfo.activeSize.cy;
             UINT32 Num = P->TargetVideoSignalInfo.vSyncFreq.Numerator;
             UINT32 Den = P->TargetVideoSignalInfo.vSyncFreq.Denominator;
-            UINT32 FpsInt = (Den != 0u) ? ((Num + Den / 2u) / Den) : 60u;
+            UINT32 FpsInt = (Den != 0u) ? RoundDivU32(Num, Den) : 60u;
             if (W >= 640u && H >= 480u && FpsInt >= 24u) {
                 HANDLE h = CreateFileA(
                     APPLE_DISPEXT_WIN32_DEVICE_NAME,
@@ -1183,7 +1195,7 @@ static NTSTATUS IddEvtParseMonitorDescription(
     /* Include dynamically discovered internal panel resolution & exact rational refresh for Duplicate/Clone */
     if (g_CloneWidth >= 640u && g_CloneHeight >= 480u) {
         UINT32 CloneHz = (g_CloneFpsDen != 0u)
-            ? ((g_CloneFpsNum + g_CloneFpsDen / 2u) / g_CloneFpsDen)
+            ? RoundDivU32(g_CloneFpsNum, g_CloneFpsDen)
             : 60u;
         BOOL DupInt = FALSE, DupRat = FALSE;
         if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
@@ -1289,7 +1301,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     /* Include dynamically discovered internal panel resolution & exact rational refresh for Duplicate/Clone */
     if (ACtx->CloneWidth >= 640u && ACtx->CloneHeight >= 480u) {
         UINT32 CloneHz = (ACtx->CloneFpsDen != 0u)
-            ? ((ACtx->CloneFpsNum + ACtx->CloneFpsDen / 2u) / ACtx->CloneFpsDen)
+            ? RoundDivU32(ACtx->CloneFpsNum, ACtx->CloneFpsDen)
             : 60u;
         BOOL DupInt = FALSE, DupRat = FALSE;
         if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
