@@ -207,11 +207,14 @@ static HRESULT APIENTRY tritonVideoCreateProcessorEnum(
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
     TRITON_DDI_PROGRESS();
     (void)hDevice;
+    (void)args;
+    (void)hEnum;
     (void)hRuntimeEnum;
-    if (!args || !hEnum.pDrvPrivate)
-        return E_INVALIDARG;
-    ((TRITON_VIDEO_PROCESSOR_ENUM *)hEnum.pDrvPrivate)->marker = 0;
-    return S_OK;
+    /* Returning S_OK with zeroed caps causes Chromium/Edge DCompPresenter to
+     * call CreateVideoProcessor(enum, 0) -> E_INVALIDARG -> SWAP_FAILED and
+     * repeatedly crash/restart the GPU process on video playback. Report
+     * E_NOTIMPL so callers fall back cleanly to shader presentation. */
+    return E_NOTIMPL;
 }
 
 static void APIENTRY tritonVideoDestroyProcessorEnum(
@@ -429,49 +432,28 @@ HRESULT APIENTRY tritonRetrieveSubObject(
     if (!params || !outputParams)
         return E_INVALIDARG;
 
-    switch (subDeviceId) {
-    case D3D11_1DDI_VIDEO_FUNCTIONS: {
-        D3D11_1DDI_VIDEO_INPUT *input;
-        if (paramSize < sizeof(*input) ||
-            outputParamSize < sizeof(D3D11_1DDI_VIDEO_OUTPUT))
-            return E_INVALIDARG;
-        input = (D3D11_1DDI_VIDEO_INPUT *)params;
-        if (!input->p11VideoDeviceFuncs)
-            return E_INVALIDARG;
-        tritonFillVideo11_1(input->p11VideoDeviceFuncs);
-        memset(outputParams, 0, sizeof(D3D11_1DDI_VIDEO_OUTPUT));
-        return S_OK;
-    }
+    /*
+     * Triton has no hardware video decoder or video processor. Advertising
+     * ID3D11VideoDevice/ID3D11VideoDevice1 here caused Chromium/Edge
+     * (ui/gl/direct_composition_support.cc) to enable DirectComposition NV12
+     * software video overlays and crash-loop in SwapChainPresenter::
+     * InitializeVideoProcessor when CreateVideoProcessorEnumerator returned
+     * E_NOTIMPL. Returning E_NOINTERFACE matches WARP / Basic Display Adapter:
+     * d3d11.dll only calls RetrieveSubObject lazily on video QI/feature queries
+     * (never during D3D11CreateDevice), and Chromium cleanly falls back to
+     * hardware-accelerated ANGLE/Skia D3D11 shader video composition.
+     */
+    (void)tritonFillVideo11_1;
 #if D3D11DDI_MINOR_HEADER_VERSION >= 5
-    case D3DWDDM2_0DDI_VIDEO_FUNCTIONS: {
-        D3DWDDM2_0DDI_VIDEO_INPUT *input;
-        if (paramSize < sizeof(*input) ||
-            outputParamSize < sizeof(D3DWDDM2_0DDI_VIDEO_OUTPUT))
-            return E_INVALIDARG;
-        input = (D3DWDDM2_0DDI_VIDEO_INPUT *)params;
-        if (!input->pWDDM2_0VideoDeviceFuncs)
-            return E_INVALIDARG;
-        tritonFillVideoWddm2_0(input->pWDDM2_0VideoDeviceFuncs);
-        memset(outputParams, 0, sizeof(D3DWDDM2_0DDI_VIDEO_OUTPUT));
-        return S_OK;
-    }
+    (void)tritonFillVideoWddm2_0;
+#endif
+    switch (subDeviceId) {
+    case D3D11_1DDI_VIDEO_FUNCTIONS:
+#if D3D11DDI_MINOR_HEADER_VERSION >= 5
+    case D3DWDDM2_0DDI_VIDEO_FUNCTIONS:
 #endif
 #if D3D11DDI_MINOR_HEADER_VERSION >= 10
-    case D3DWDDM2_1DDI_VIDEO_FUNCTIONS: {
-        D3DWDDM2_1DDI_VIDEO_INPUT *input;
-        if (paramSize < sizeof(*input) ||
-            outputParamSize < sizeof(D3DWDDM2_1DDI_VIDEO_OUTPUT))
-            return E_INVALIDARG;
-        input = (D3DWDDM2_1DDI_VIDEO_INPUT *)params;
-        if (!input->pWDDM2_1VideoDeviceFuncs)
-            return E_INVALIDARG;
-        memset(input->pWDDM2_1VideoDeviceFuncs, 0,
-               sizeof(*input->pWDDM2_1VideoDeviceFuncs));
-        tritonFillVideoWddm2_0(
-            (D3DWDDM2_0DDI_VIDEODEVICEFUNCS *)input->pWDDM2_1VideoDeviceFuncs);
-        memset(outputParams, 0, sizeof(D3DWDDM2_1DDI_VIDEO_OUTPUT));
-        return S_OK;
-    }
+    case D3DWDDM2_1DDI_VIDEO_FUNCTIONS:
 #endif
     default:
         return E_NOINTERFACE;

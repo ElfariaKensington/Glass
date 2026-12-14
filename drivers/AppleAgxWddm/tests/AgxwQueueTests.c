@@ -985,8 +985,129 @@ out:
     free(heaps);
 }
 
+static void test_stats_ring_power_off_scan(void)
+{
+    uint8_t ring[16u * 0x40u];
+
+    memset(ring, 0, sizeof(ring));
+    ring[5u * 0x40u] = (uint8_t)AGXW_STATS_MSG_TAG_POWER_OFF;
+    check(agxw_stats_ring_has_power_off(ring, sizeof(ring), 0x40u, 16u, 3u,
+                                        4u),
+          "detects PowerOff tag 0x03 within linear window");
+    check(!agxw_stats_ring_has_power_off(ring, sizeof(ring), 0x40u, 16u, 0u,
+                                         5u),
+          "ignores PowerOff outside exclusive end of window");
+    ring[1u * 0x40u] = (uint8_t)AGXW_STATS_MSG_TAG_POWER_OFF;
+    ring[5u * 0x40u] = 0u;
+    check(agxw_stats_ring_has_power_off(ring, sizeof(ring), 0x40u, 16u, 14u,
+                                        4u),
+          "detects PowerOff tag across ring wrap boundary");
+    check(!agxw_stats_ring_has_power_off(NULL, sizeof(ring), 0x40u, 16u, 0u,
+                                         1u),
+          "rejects NULL stats ring cleanly");
+    check(!agxw_stats_ring_has_power_off(ring, sizeof(ring), 0x40u, 16u, 0u,
+                                         17u),
+          "rejects over-capacity stats count cleanly");
+}
+
+static void test_powered_queue_quarantine_ring(void)
+{
+    struct ntasi_agx_heap_set *heaps =
+        (struct ntasi_agx_heap_set *)calloc(1, sizeof(*heaps));
+    struct ntasi_agx_heap_transaction *tx =
+        (struct ntasi_agx_heap_transaction *)calloc(1, sizeof(*tx));
+    struct agxw_powered_queue_ring *ring =
+        (struct agxw_powered_queue_ring *)calloc(1, sizeof(*ring));
+    struct agxw_queue_object_spec specs[AGXW_QUEUE_OBJECT_COUNT];
+    uint32_t i;
+
+    check(heaps != NULL && tx != NULL && ring != NULL,
+          "powered-queue fixture allocates");
+    if (heaps == NULL || tx == NULL || ring == NULL)
+        goto out;
+    check(ntasi_agx_heap_set_init(heaps, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "powered-queue heap set initializes");
+    agxw_powered_queue_ring_init(ring);
+    agxw_queue_plan_build(specs, true);
+
+    for (i = 0u; i <= AGXW_POWERED_QUEUE_CAPACITY; i++) {
+        uint32_t j;
+
+        check(ntasi_agx_heap_transaction_begin(heaps, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+              "powered-queue tx begins");
+        for (j = 0u; j < AGXW_QUEUE_OBJECT_COUNT; j++) {
+            struct ntasi_agx_heap_transaction_allocation ignored;
+            check(ntasi_agx_heap_transaction_reserve(
+                      heaps, tx,
+                      (enum ntasi_agx_heap_class)specs[j].heap_class,
+                      specs[j].role, specs[j].size, specs[j].alignment,
+                      &ignored) == NTASI_AGX_HEAP_SET_OK,
+                  "powered-queue node reserves");
+        }
+        check(ntasi_agx_heap_transaction_publish(heaps, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+              "powered-queue tx publishes");
+        check(agxw_powered_queue_push(ring, heaps, tx) == AGXW_QUEUE_OK &&
+                  tx->state == NTASI_AGX_HEAP_TX_RETIRED,
+              "powered-queue push retains published allocations cleanly");
+    }
+
+    check(ring->count == AGXW_POWERED_QUEUE_CAPACITY,
+          "powered-queue FIFO bounds retention and evicts oldest entry");
+    check(heaps->heaps[NTASI_AGX_HEAP_PRIVATE].active_count ==
+              AGXW_POWERED_QUEUE_CAPACITY * 7u,
+          "retained powered queues remain active until PowerOff or eviction");
+    check(heaps->heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count == 7u,
+          "evicted oldest queue enters firmware quarantine");
+
+    check(agxw_powered_queue_drain_all(ring, heaps, false) == AGXW_QUEUE_OK &&
+              ring->count == 0u &&
+              heaps->heaps[NTASI_AGX_HEAP_PRIVATE].active_count == 0u &&
+              heaps->heaps[NTASI_AGX_HEAP_SHARED].active_count == 0u,
+          "PowerOff drain retires all remaining powered queues cleanly");
+
+    {
+        uint32_t quarantine_before =
+            heaps->heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count;
+
+        check(ntasi_agx_heap_transaction_begin(heaps, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+              "discard tx begins");
+        for (i = 0u; i < AGXW_QUEUE_OBJECT_COUNT; i++) {
+            struct ntasi_agx_heap_transaction_allocation ignored;
+            check(ntasi_agx_heap_transaction_reserve(
+                      heaps, tx,
+                      (enum ntasi_agx_heap_class)specs[i].heap_class,
+                      specs[i].role, specs[i].size, specs[i].alignment,
+                      &ignored) == NTASI_AGX_HEAP_SET_OK,
+                  "discard node reserves");
+        }
+        check(ntasi_agx_heap_transaction_publish(heaps, tx) ==
+                      NTASI_AGX_HEAP_SET_OK &&
+                  agxw_powered_queue_push(ring, heaps, tx) == AGXW_QUEUE_OK &&
+                  agxw_powered_queue_drain_all(ring, heaps, true) ==
+                      AGXW_QUEUE_OK &&
+                  heaps->heaps[NTASI_AGX_HEAP_PRIVATE].active_count == 0u &&
+                  heaps->heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count ==
+                      quarantine_before,
+              "unobserved powered-queue discard frees without quarantine");
+    }
+
+out:
+    free(ring);
+    free(tx);
+    free(heaps);
+}
+
 int main(void)
 {
+    check(agxw_queue_drain_cold_compute(13u, 4u) &&
+          agxw_queue_drain_cold_compute(13u, 7u) &&
+          !agxw_queue_drain_cold_compute(13u, 3u) &&
+          !agxw_queue_drain_cold_compute(13u, 0u) &&
+          !agxw_queue_drain_cold_compute(14u, 4u),
+          "only the first G13 CDM publication needs all writer CPUs");
     test_read_retention_epoch_lifetime();
     test_read_retention_cache_key();
     test_read_retention_mapping_overlap();
@@ -997,6 +1118,8 @@ int main(void)
     test_shared_role_namespace();
     test_heap_transaction_and_generation_ledger();
     test_persistent_queue_reservation_flush_pressure();
+    test_stats_ring_power_off_scan();
+    test_powered_queue_quarantine_ring();
     printf("AgxwQueueTests: %u checks, %u failures\n", checks, failures);
     return failures == 0u ? 0 : 1;
 }

@@ -348,6 +348,40 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
             tritonFdLog("gate: latch retained by owner %s", text);
             return TRUE;
         }
+        /* Reclaim latch if the previous dwm.exe owner exited (e.g. after TDR restart). */
+        if (strncmp(text, "pid ", 4) == 0) {
+            unsigned long holder_pid = strtoul(text + 4, NULL, 10);
+            if (holder_pid != 0ul) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)holder_pid);
+                BOOL holder_alive = FALSE;
+                if (hp != NULL) {
+                    DWORD ec = 0;
+                    if (GetExitCodeProcess(hp, &ec) && ec == STILL_ACTIVE)
+                        holder_alive = TRUE;
+                    CloseHandle(hp);
+                } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+                    holder_alive = TRUE;
+                }
+                if (!holder_alive) {
+                    HANDLE wf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (wf != INVALID_HANDLE_VALUE) {
+                        GetSystemTime(&now);
+                        n = (DWORD)_snprintf_s(text, sizeof(text), _TRUNCATE,
+                                               "pid %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
+                                               GetCurrentProcessId(), now.wYear, now.wMonth,
+                                               now.wDay, now.wHour, now.wMinute, now.wSecond);
+                        if ((int)n > 0)
+                            (void)WriteFile(wf, text, n, &n, NULL);
+                        CloseHandle(wf);
+                        g_fd_latch_won = TRUE;
+                        tritonFdLog("gate: latch reclaimed from exited pid %lu by pid %lu",
+                                    holder_pid, GetCurrentProcessId());
+                        return TRUE;
+                    }
+                }
+            }
+        }
     }
     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
     return TRUE;

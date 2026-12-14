@@ -479,14 +479,15 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
         next_dva += span;
     }
 
+    const size_t hwdata_b_size = AgxwFirmwareHwDataBSize(Adapter);
+
     core_status = ntasi_agx_iomap_blob_write(
-        blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-        entries, count);
+        blob, hwdata_b_size, entries, count);
     if (core_status != NTASI_AGX_IOMAP_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto done;
     }
-    {
+    if (!AgxwFirmwareIsG13(Adapter)) {
         SIZE_T sram_pages = (SIZE_T)(
             NTASI_AGX_IOMAP_T602X_SRAM_SIZE /
             NTASI_AGX_UAT_PAGE_SIZE);
@@ -529,10 +530,13 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
         if (!retained_mappings)
             Adapter->MmioMappingCount = record_index;
         if (ntasi_agx_iomap_blob_write_sram_ptr(
-                blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+                blob, hwdata_b_size,
                 next_dva) != NTASI_AGX_IOMAP_OK) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
         }
+    } else if (ntasi_agx_iomap_blob_write_sram_ptr(
+                   blob, hwdata_b_size, 0u) != NTASI_AGX_IOMAP_OK) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     if (retained_mappings &&
