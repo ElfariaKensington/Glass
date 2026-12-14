@@ -1893,6 +1893,54 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+    PAGXW_DEVICE Device,
+    uint64_t GpuVa,
+    uint64_t MaxLength,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    uint64_t *CoveredLength,
+    uint64_t *PageCount)
+{
+    PAGXW_USER_UAT_STATE state;
+    uint64_t covered = 0u;
+    uint64_t certified_pages = 0u;
+    int result;
+    NTSTATUS status;
+
+    if (CoveredLength != NULL)
+        *CoveredLength = 0u;
+    if (PageCount != NULL)
+        *PageCount = 0u;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Device->Adapter == NULL || FlushRun == NULL ||
+        CoveredLength == NULL || PageCount == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = (PAGXW_USER_UAT_STATE)Device->UserUatState;
+    if (!AgxwUserUatStateIsConfiguredLocked(state) ||
+        !state->ReadRangeCertificateKeyValid ||
+        state->ReadRangeCertificateTable.entries == NULL)
+        return STATUS_NOT_FOUND;
+    result = agxw_read_range_certificate_lookup_prefix(
+        &state->ReadRangeCertificateTable, GpuVa, MaxLength,
+        &covered, &certified_pages);
+    if (result == AGXW_DIRECT_BINDING_STALE) {
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return STATUS_NOT_FOUND;
+    status = AgxwDirectFlushRunNoteReplayedWriteCombined(
+        Device->Adapter, FlushRun, certified_pages);
+    if (!NT_SUCCESS(status))
+        return status;
+    *CoveredLength = covered;
+    *PageCount = certified_pages;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
     PAGXW_DEVICE Device,
     const struct agxw_submit_read_range *Range,

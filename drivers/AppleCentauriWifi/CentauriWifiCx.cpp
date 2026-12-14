@@ -40,19 +40,13 @@ static const DOT11_AUTH_CIPHER_PAIR CxMulticastAlgorithms[] = {
     { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
 };
 
-/* Channels the firmware was measured on: 2.4 GHz 1-11 and 5 GHz UNII-1/2/3. */
-static WDI_CHANNEL_MAPPING_ENTRY CxChannels24[] = {
-    { 1, 2412 }, { 2, 2417 }, { 3, 2422 }, { 4, 2427 }, { 5, 2432 }, { 6, 2437 },
-    { 7, 2442 }, { 8, 2447 }, { 9, 2452 }, { 10, 2457 }, { 11, 2462 },
-};
-static WDI_CHANNEL_MAPPING_ENTRY CxChannels5[] = {
-    { 36, 5180 }, { 40, 5200 }, { 44, 5220 }, { 48, 5240 },
-    { 52, 5260 }, { 56, 5280 }, { 60, 5300 }, { 64, 5320 },
-    { 100, 5500 }, { 104, 5520 }, { 108, 5540 }, { 112, 5560 },
-    { 116, 5580 }, { 120, 5600 }, { 124, 5620 }, { 128, 5640 },
-    { 132, 5660 }, { 136, 5680 }, { 140, 5700 }, { 144, 5720 },
-    { 149, 5745 }, { 153, 5765 }, { 157, 5785 }, { 161, 5805 }, { 165, 5825 },
-};
+/* Country-aware 2.4 GHz (up to ch 14) and 5 GHz (up to ch 177) channel tables,
+ * populated dynamically in CxSetBandCapabilities from AppleWifiCountryBuildBandPlan
+ * so international channels (EU ch 12-13, JP ch 14, US UNII-4 169-177) are
+ * recognized by WiFiCx while firmware command 9 + command 19 enforce active
+ * over-the-air regulatory rules. */
+static WDI_CHANNEL_MAPPING_ENTRY CxChannels24[APPLE_WIFI_MAX_24GHZ_CHANNELS];
+static WDI_CHANNEL_MAPPING_ENTRY CxChannels5[APPLE_WIFI_MAX_5GHZ_CHANNELS];
 /* Extended tables first (HE/EHT, 160 MHz: the N1 is a 2x2 Wi-Fi 7 radio and the
  * firmware builds the association request from its own capabilities); the
  * legacy HT/VHT tables are what earlier builds advertised and are the fallback
@@ -206,13 +200,35 @@ static NTSTATUS CxSetStationCapabilities(WDFDEVICE Device, BOOLEAN Enterprise) {
     return WifiDeviceSetStationCapabilities(Device, &capabilities);
 }
 
-static NTSTATUS CxSetBandCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
+static NTSTATUS CxSetBandCapabilities(WIFI_DEVICE *W, BOOLEAN Extended) {
+    struct apple_wifi_reg_channel plan[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    const char *pinnedAlpha2 = (W->CountryValid && W->CountryPinned) ? reinterpret_cast<const char *>(W->Country) : NULL;
+    size_t count = AppleWifiCountryBuildBandPlan(pinnedAlpha2, 1, plan, RTL_NUMBER_OF(plan));
+    ULONG n24 = 0, n5 = 0;
+    size_t i;
     WIFI_BAND_CAPABILITIES capabilities;
+
+    for (i = 0; i < count; ++i) {
+        if (plan[i].band == APPLE_WIFI_REG_BAND_24GHZ && n24 < RTL_NUMBER_OF(CxChannels24)) {
+            CxChannels24[n24].ChannelNumber = plan[i].channel;
+            CxChannels24[n24].ChannelCenterFrequency = plan[i].center_mhz;
+            ++n24;
+        } else if (plan[i].band == APPLE_WIFI_REG_BAND_5GHZ && n5 < RTL_NUMBER_OF(CxChannels5)) {
+            CxChannels5[n5].ChannelNumber = plan[i].channel;
+            CxChannels5[n5].ChannelCenterFrequency = plan[i].center_mhz;
+            ++n5;
+        }
+    }
+    CxBandInfo[0].NumValidChannelTypes = n24;
+    CxBandInfo[1].NumValidChannelTypes = n5;
+    CxBandInfoLegacy[0].NumValidChannelTypes = n24;
+    CxBandInfoLegacy[1].NumValidChannelTypes = n5;
+
     RtlZeroMemory(&capabilities, sizeof(capabilities));
     capabilities.Size = sizeof(capabilities);
     capabilities.NumBands = RTL_NUMBER_OF(CxBandInfo);
     capabilities.BandInfoList = Extended ? CxBandInfo : CxBandInfoLegacy;
-    return WifiDeviceSetBandCapabilities(Device, &capabilities);
+    return WifiDeviceSetBandCapabilities(W->Bus.Device, &capabilities);
 }
 
 static NTSTATUS CxSetPhyCapabilities(WDFDEVICE Device, BOOLEAN Extended) {
@@ -253,10 +269,10 @@ extern "C" NTSTATUS WifiCxSetCapabilities(WIFI_DEVICE *W) {
      * earlier builds published, so a refusal cannot cost the adapter. */
     W->Cx.PhyExtended = FALSE;
     if (NT_SUCCESS(status) && W->Tune.PhyExtended &&
-        NT_SUCCESS(CxSetBandCapabilities(device, TRUE)) && NT_SUCCESS(CxSetPhyCapabilities(device, TRUE))) {
+        NT_SUCCESS(CxSetBandCapabilities(W, TRUE)) && NT_SUCCESS(CxSetPhyCapabilities(device, TRUE))) {
         W->Cx.PhyExtended = TRUE;
     } else if (NT_SUCCESS(status)) {
-        status = CxSetBandCapabilities(device, FALSE);
+        status = CxSetBandCapabilities(W, FALSE);
         if (NT_SUCCESS(status)) status = CxSetPhyCapabilities(device, FALSE);
     }
     if (NT_SUCCESS(status)) W->Cx.CapabilitiesSet = TRUE;
@@ -374,9 +390,22 @@ static VOID CxScanIndicate(WIFI_DEVICE *W) {
     WdfWaitLockRelease(W->Bus.Lock);
     CxSendIndication(W, WDI_INDICATION_SCAN_COMPLETE, completion, completionMemory);
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
+    BOOLEAN wasDeferred = cx->ScanDeferred;
     cx->ScanTransaction = 0;
     cx->ScanDeferred = FALSE;
     ++cx->Scans;
+    /* If country is not explicitly pinned and the adapter is idle/disconnected
+     * after a real over-the-air scan, adopt an 802.11d Country IE consensus
+     * and refresh firmware's regulatory channel list (cmd 9 + cmd 19). */
+    if (!wasDeferred && !W->CountryPinned && W->Ready && !W->Connected &&
+        !cx->ConnectPending && !WifiScanActive(W) && CenHealthy(&W->Bus)) {
+        char voted[2] = { 0, 0 };
+        uint32_t minVotes = W->CountryValid ? 2u : 1u;
+        if (AppleWifiCountryVotesResolve(&W->CountryVotes, minVotes, voted) &&
+            (!W->CountryValid || voted[0] != (char)W->Country[0] || voted[1] != (char)W->Country[1])) {
+            (VOID)WifiCountryApply(W, voted, APPLE_WIFI_COUNTRY_SRC_80211D);
+        }
+    }
     WdfWaitLockRelease(W->Bus.Lock);
     CxRecordScanDiag(W);
 }

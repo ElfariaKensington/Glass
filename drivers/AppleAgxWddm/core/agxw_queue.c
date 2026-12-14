@@ -375,7 +375,8 @@ int agxw_read_retention_ranges_overlap_span(
 }
 
 void agxw_queue_plan_build(
-    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT])
+    struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT],
+    bool g13)
 {
     uint32_t count = 0;
     uint32_t pipe;
@@ -408,7 +409,9 @@ void agxw_queue_plan_build(
                        (uint8_t)pipe);
         agxw_queue_add(out, &count, AGXW_QUEUE_ROLE_PIPE_INFO,
                        NTASI_AGX_HEAP_PRIVATE,
-                       NTASI_AGX_G14X_QUEUE_INFO_SIZE, (uint8_t)pipe);
+                       g13 ? NTASI_AGX_G13_QUEUE_INFO_SIZE
+                           : NTASI_AGX_G14X_QUEUE_INFO_SIZE,
+                       (uint8_t)pipe);
     }
 }
 
@@ -564,7 +567,7 @@ int agxw_queue_firmware_id_reserve(
 int agxw_queue_materialize(
     uint32_t queue_id, uint32_t priority,
     const struct agxw_queue_object_view views[AGXW_QUEUE_OBJECT_COUNT],
-    struct agxw_queue_materialized *out)
+    bool g13, struct agxw_queue_materialized *out)
 {
     struct agxw_queue_object_spec specs[AGXW_QUEUE_OBJECT_COUNT];
     struct ntasi_agx_g14x_queue_backing_buffers buffers;
@@ -575,7 +578,7 @@ int agxw_queue_materialize(
 
     if (views == NULL || out == NULL || queue_id == 0u || priority > 3u)
         return AGXW_QUEUE_ERR_ARGUMENT;
-    agxw_queue_plan_build(specs);
+    agxw_queue_plan_build(specs, g13);
     for (index = 0; index < AGXW_QUEUE_OBJECT_COUNT; index++)
         if (!agxw_queue_view_matches(&views[index], &specs[index]))
             return AGXW_QUEUE_ERR_LAYOUT;
@@ -586,6 +589,8 @@ int agxw_queue_materialize(
     config.priority = priority;
     config.ring_entry_count = NTASI_AGX_G14X_WQ_ENTRY_COUNT;
     config.disable_compute_preemption = true;
+    config.generation = g13 ? NTASI_AGX_QUEUE_BACKING_G13
+                            : NTASI_AGX_QUEUE_BACKING_G14X;
     config.notifier_list = views[0].dva;
     config.threshold = views[1].dva;
     config.notifier = views[2].dva;
@@ -656,6 +661,7 @@ int agxw_queue_buffer_materialize(
         global_views[AGXW_QUEUE_BUFFER_OBJECT_COUNT],
     const struct agxw_queue_vm_object_view
         vm_views[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT],
+    bool g13,
     struct agxw_queue_buffer_materialized *out)
 {
     struct agxw_queue_object_spec global_specs[AGXW_QUEUE_BUFFER_OBJECT_COUNT];
@@ -681,6 +687,7 @@ int agxw_queue_buffer_materialize(
 
     memset(&config, 0, sizeof(config));
     memset(&buffers, 0, sizeof(buffers));
+    config.info_shift = g13 ? NTASI_AGX_G13_BUFFER_INFO_SHIFT : 0u;
     config.block_control = global_views[0].dva;
     config.counter = global_views[1].dva;
     buffers.block_control.data = global_views[0].cpu;

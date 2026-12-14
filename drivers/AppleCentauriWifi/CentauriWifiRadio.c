@@ -154,6 +154,11 @@ next:
         pos += size + 2;
     }
     if (pos != frameSize || !bss.Channel) goto invalid;
+    if (!W->CountryPinned && frameSize > 36u) {
+        char ieCountry[2];
+        if (AppleWifiParseCountryIe(frame + 36u, frameSize - 36u, ieCountry))
+            AppleWifiCountryVotesAdd(&W->CountryVotes, bss.Bssid, ieCountry);
+    }
     bss.Band = bss.Channel <= 14 ? 0 : 1; bss.Wpa2Ccmp = psk && ccmp;
     /* VHT elements in a 2.4 GHz beacon are vendor extensions, not 11ac. */
     if (!bss.Band) phy &= (UCHAR)~CEN_BSS_PHY_VHT;
@@ -585,6 +590,9 @@ NTSTATUS WifiPoll(WIFI_DEVICE *W) {
     return NT_SUCCESS(status) ? WifiDataDrain(W) : status;
 }
 
+#define CEN_CMD_SET_COUNTRY 9u
+#define CEN_CMD_GET_COUNTRY 10u
+#define CEN_CMD_GET_CHANNEL_LIST 19u
 #define CEN_CMD_GET_PRIVACY_CONFIG 0x00000031u
 #define CEN_CMD_GET_PRIVACY_CONFIG_GROUP7 0x00070031u
 #define CEN_CMD_RX_CLASSIFIER_MGMT 0x00000033u
@@ -596,6 +604,56 @@ NTSTATUS WifiPoll(WIFI_DEVICE *W) {
 #define CEN_CMD_LINK_STATUS 0x00000014u
 #define CEN_CMD_ROAM_SCAN_OFF 0x00020016u
 #define CEN_CMD_STATISTICS 0x000b0001u
+
+VOID WifiScanRefreshChannels(WIFI_DEVICE *W) {
+    const char *alpha2 = W->CountryValid ? (const char *)W->Country : NULL;
+    W->ScanChannelCount = (ULONG)AppleWifiCountryBuildBandPlan(
+        alpha2, 0, W->ScanChannels, APPLE_WIFI_MAX_SCAN_CHANNELS);
+    W->ScanChannelsFromFw = FALSE;
+}
+
+/* Query firmware command 19 (getChannelList) in probe+capture mode, matching
+ * Linux t6050/centauri_wifi.c firmware_report(19). Keeps the country-aware
+ * fallback plan if this firmware build ignores or refuses command 19. */
+static VOID WifiQueryChannelList(WIFI_DEVICE *W) {
+    struct apple_wifi_reg_channel parsed[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    NTSTATUS status;
+    size_t n;
+    if (!CenHealthy(&W->Bus)) return;
+    status = W->ChannelListStatus =
+        WifiCommandRun(W, CEN_CMD_GET_CHANNEL_LIST, NULL, 0, TRUE, TRUE);
+    if (NT_SUCCESS(status)) {
+        n = AppleWifiCentauriParseChannelList(W->Capture, W->CaptureLength, 0,
+                                              parsed, APPLE_WIFI_MAX_SCAN_CHANNELS);
+        if (n > 0u) {
+            RtlCopyMemory(W->ScanChannels, parsed, n * sizeof(parsed[0]));
+            W->ScanChannelCount = (ULONG)n;
+            W->ScanChannelsFromFw = TRUE;
+            return;
+        }
+    }
+    WifiScanRefreshChannels(W);
+}
+
+NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
+                          enum apple_wifi_country_source Source) {
+    UCHAR payload[3];
+    NTSTATUS status;
+    if (!W || !AppleWifiCountryIsValid(Alpha2)) return STATUS_INVALID_PARAMETER;
+    if (!W->Ready || !CenHealthy(&W->Bus)) return STATUS_DEVICE_NOT_READY;
+    payload[0] = (UCHAR)Alpha2[0];
+    payload[1] = (UCHAR)Alpha2[1];
+    payload[2] = 1u;
+    status = W->CountryStatus = WifiCommand(W, CEN_CMD_SET_COUNTRY, payload, sizeof(payload));
+    if (NT_SUCCESS(status)) {
+        RtlCopyMemory(W->Country, payload, sizeof(payload));
+        W->CountryValid = TRUE;
+        W->CountrySource = Source;
+        if (CenHealthy(&W->Bus))
+            WifiQueryChannelList(W);
+    }
+    return status;
+}
 
 static const UCHAR PowerSaveOff = 3; /* setPowerSaveMode: 0 enabled, 3 disabled */
 static const UCHAR PowerSaveOn = 0;
@@ -663,8 +721,30 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
         if (W->Bus.Faulted) s = W->PowerStatus;
     }
     if (NT_SUCCESS(s)) {
-        W->StartStep = 50; W->CountryStatus = WifiCommand(W, 9, W->Country, sizeof(W->Country));
-        if (W->Bus.Faulted) s = W->CountryStatus;
+        W->StartStep = 50;
+        if (W->CountryValid) {
+            W->CountryStatus = WifiCommand(W, CEN_CMD_SET_COUNTRY, W->Country, sizeof(W->Country));
+            if (W->Bus.Faulted) s = W->CountryStatus;
+        } else {
+            /* No WifiCountry or Windows Geo resolved: probe firmware's active
+             * country via command 10 (getCountryCode, Linux centauri_wifi.c). */
+            char fwCountry[2];
+            W->CountryGetStatus = WifiCommandRun(W, CEN_CMD_GET_COUNTRY, NULL, 0, TRUE, TRUE);
+            if (W->Bus.Faulted) {
+                s = W->CountryGetStatus;
+            } else if (NT_SUCCESS(W->CountryGetStatus) && W->CaptureLength >= 3u &&
+                       AppleWifiCountryParseBytes(W->Capture, 3u, fwCountry)) {
+                W->Country[0] = (UCHAR)fwCountry[0];
+                W->Country[1] = (UCHAR)fwCountry[1];
+                W->Country[2] = 1u;
+                W->CountryValid = TRUE;
+                W->CountrySource = APPLE_WIFI_COUNTRY_SRC_FIRMWARE;
+            }
+        }
+        if (NT_SUCCESS(s) && CenHealthy(&W->Bus)) {
+            WifiQueryChannelList(W);
+            if (W->Bus.Faulted) s = W->Bus.LastError;
+        }
     }
     if (NT_SUCCESS(s)) {
         W->StartStep = 51; W->HostStatus = WifiCommand(W, 6, HostAwake, sizeof(HostAwake));
@@ -699,34 +779,37 @@ static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Valu
     return TRUE;
 }
 static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
-    static const UCHAR channels[38] = {
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-        36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
-        116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165,
-    };
     /* Keep passive dwell non-zero (T8152 N1 firmware rejects zero passive dwell
-     * in scan command 65551) while keeping a full 38-channel 3-chunk scan under
-     * ~2.2 s so Windows' 4000 ms WDI_TASK_SCAN MaximumScanTime does not abort
-     * before CONNECT. */
+     * in scan command 65551) while keeping a full scan under ~2.2 s so
+     * Windows' 4000 ms WDI_TASK_SCAN MaximumScanTime does not abort before
+     * CONNECT. */
     UCHAR scan[128] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 35, 0, 55, 0, 35, 0};
     CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
     USHORT used = 14;
     scan[0] = (UCHAR)(s->Chunk + 1);
+    s->ChunkChannels = 8u;
     if (W->Bus.Platform.ChipId == 0x8152u) {
         /* T8152 (0x8152) N1 firmware requires non-zero passive dwell plus
-         * TLV 0x104 (channel list, 13 entries/chunk) and TLV 0x165 (OCE flags). */
+         * TLV 0x104 (channel list, up to 13 entries/chunk) and TLV 0x165
+         * (OCE flags). Byte 2 of each TLV 0x104 entry carries band bits 0-1
+         * plus firmware CHANNEL_PASSIVE (bit 4) / CHANNEL_RADAR (bit 6),
+         * matching Linux t6050/centauri_wifi.c scan_profile27(). */
         static const UCHAR oce[5] = {0, 0, 1, 0, 0};
         UCHAR list[1 + 4 * 13] = {0};
+        ULONG total = W->ScanChannelCount;
         ULONG first = s->Chunk * 13u;
-        ULONG n = first < RTL_NUMBER_OF(channels) ? RTL_NUMBER_OF(channels) - first : 0;
+        ULONG n = first < total ? total - first : 0u;
         ULONG i;
-        if (n > 13) n = 13;
+        if (n > 13u) n = 13u;
+        if (n == 0u) return WifiScanFinish(W, STATUS_SUCCESS, FALSE);
         list[0] = (UCHAR)n;
         for (i = 0; i < n; ++i) {
-            UCHAR ch = channels[first + i];
-            list[1 + 4 * i] = ch;
-            list[2 + 4 * i] = (UCHAR)(ch > 14 ? 1 : 0);
+            const struct apple_wifi_reg_channel *ch = &W->ScanChannels[first + i];
+            list[1 + 4 * i] = ch->channel;
+            list[2 + 4 * i] = (UCHAR)((ch->band & 3u) |
+                (ch->flags & (APPLE_WIFI_CHAN_PASSIVE | APPLE_WIFI_CHAN_RADAR)));
         }
+        s->ChunkChannels = n;
         if (!WifiTlv(scan, &used, 0x104u, list, (USHORT)(1 + 4 * n)) ||
             !WifiTlv(scan, &used, 0x165u, oce, sizeof(oce)))
             return WifiScanFinish(W, STATUS_BUFFER_OVERFLOW, FALSE);
@@ -745,8 +828,14 @@ NTSTATUS WifiScanBegin(WIFI_DEVICE *W, ULONG BudgetMs) {
     if (!CenHealthy(&W->Bus))
         return NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError;
     if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
+    if (!W->ScanChannelCount) WifiScanRefreshChannels(W);
+    AppleWifiCountryVotesReset(&W->CountryVotes);
     RtlZeroMemory(&W->ScanState, sizeof(W->ScanState));
     W->Scan.Version = CEN_WIFI_ABI; W->Scan.Count = 0;
+    W->ScanState.ChunkCount = W->Bus.Platform.ChipId == 0x8152u
+        ? ((W->ScanChannelCount + 12u) / 13u)
+        : 3u;
+    if (!W->ScanState.ChunkCount) W->ScanState.ChunkCount = 1u;
     W->ScanState.OverallDeadline = CenNow() + BudgetMs;
     W->ScanState.Status = STATUS_PENDING;
     return WifiScanChunk(W);
@@ -761,8 +850,9 @@ VOID WifiScanBindWindows(WIFI_DEVICE *W, USHORT PortId, ULONG TransactionId) {
 }
 static NTSTATUS WifiScanChunkDone(WIFI_DEVICE *W) {
     CEN_SCAN_STATE *s = &W->ScanState;
+    ULONG limit = s->ChunkCount ? s->ChunkCount : 3u;
     if (s->Cancelled) return WifiScanFinish(W, s->CancelStatus, FALSE);
-    if (++s->Chunk == 3) return WifiScanFinish(W, STATUS_SUCCESS, FALSE);
+    if (++s->Chunk >= limit) return WifiScanFinish(W, STATUS_SUCCESS, FALSE);
     return WifiScanChunk(W);
 }
 NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
@@ -795,7 +885,8 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
         return STATUS_PENDING;
     }
     if (s->Cancelled ||
-        W->ChannelsSeen - s->ChannelsBase >= (W->Bus.Platform.ChipId == 0x8152u ? 13u : 8u)) {
+        W->ChannelsSeen - s->ChannelsBase >=
+            (s->ChunkChannels ? s->ChunkChannels : (W->Bus.Platform.ChipId == 0x8152u ? 13u : 8u))) {
         s->AckValid = FALSE; s->AckStatus = 0;
         status = WifiCommandStart(W, 65537, NULL, 0, &s->Sequence);
         if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, TRUE);
@@ -1044,8 +1135,11 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
      * is open (post 4-way handshake), matching Linux wifi_regulatory without
      * disturbing EAPOL-Key exchange. Non-fatal unless the bus faulted. */
     if (CenHealthy(&W->Bus)) {
-        W->Join.CountrySent = TRUE;
-        W->Join.CountryStatus = W->CountryStatus2 = WifiCommand(W, 9, W->Country, sizeof(W->Country));
+        if (W->CountryValid) {
+            W->Join.CountrySent = TRUE;
+            W->Join.CountryStatus = W->CountryStatus2 =
+                WifiCommand(W, CEN_CMD_SET_COUNTRY, W->Country, sizeof(W->Country));
+        }
         if (CenHealthy(&W->Bus))
             W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
     }

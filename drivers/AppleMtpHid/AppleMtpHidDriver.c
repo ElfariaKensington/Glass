@@ -1034,8 +1034,9 @@ AppleMtpHandleControlReport(
         gpioInterface = event.Gpio.Interface < APPLE_MTP_MAX_INTERFACES ?
             &Context->GpioInterfaces[event.Gpio.Interface] : NULL;
         if (gpioInterface != NULL && gpioInterface->Present &&
-            !gpioInterface->Invalid && event.Gpio.WireLength ==
-                APPLE_MTP_HID_GPIO_EVENT_SIZE) {
+            !gpioInterface->Invalid &&
+            event.Gpio.WireLength >= APPLE_MTP_MIN_GPIO_EVENT_SIZE &&
+            event.Gpio.WireLength <= sizeof(gpioInterface->PendingWire)) {
             KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
             if (!gpioInterface->EventPending &&
                 AppleMtpGpioRequirementMatches(
@@ -1044,7 +1045,9 @@ AppleMtpHandleControlReport(
                 AppleMtpBootstrapSuccess) {
                 RtlCopyMemory(
                     gpioInterface->PendingWire, event.Gpio.WireData,
-                    APPLE_MTP_HID_GPIO_EVENT_SIZE);
+                    event.Gpio.WireLength);
+                gpioInterface->PendingWireLength =
+                    (USHORT)event.Gpio.WireLength;
                 gpioInterface->EventPending = TRUE;
                 queueWork = TRUE;
             }
@@ -1368,7 +1371,8 @@ AppleMtpHandleInputReport(
         return;
     }
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
-        ULONGLONG now100ns = KeQueryInterruptTime();
+        ULONG64 qpc = 0;
+        ULONGLONG now100ns = KeQueryInterruptTimePrecise(&qpc);
 
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
         if (Context->Haptics.HostModeActive) {
@@ -2219,8 +2223,42 @@ AppleMtpWriteGpio(
         NULL);
 }
 
+/*
+ * One level on a GPIO request's line: through the GpioClx connection, and,
+ * when that write fails on the AFE reset line, through AppleSmcGpio's
+ * SET_MTP_RESET -- the same fallback the power-method-2 path uses, with the
+ * pin chosen by the SMC driver from the board's SMCG _DSD, never here.
+ */
+static NTSTATUS
+AppleMtpWriteRequestedGpio(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    PAPPLE_MTP_GPIO_INTERFACE GpioInterface,
+    UCHAR Value
+    )
+{
+    uint32_t connectionIndex;
+    NTSTATUS status;
+    NTSTATUS smcStatus;
+
+    status = AppleMtpWriteGpio(GpioInterface->Target, Value);
+    if (NT_SUCCESS(status))
+        return status;
+    if (AppleMtpGpioConnectionIndex(&GpioInterface->Requirement,
+                                    &connectionIndex) !=
+            AppleMtpBootstrapSuccess ||
+        connectionIndex != APPLE_MTP_GPIO_CONNECTION_AFE_RESET)
+        return status;
+    smcStatus = AppleMtpSmcSetMtpReset(Value);
+    Context->MtDiagGpioSmcStatus = smcStatus;
+    if (!NT_SUCCESS(smcStatus))
+        return status;
+    Context->MtDiagGpioSmcWrites++;
+    return smcStatus;
+}
+
 static NTSTATUS
 AppleMtpPulseGpio(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
     PAPPLE_MTP_GPIO_INTERFACE GpioInterface
     )
 {
@@ -2229,19 +2267,19 @@ AppleMtpPulseGpio(
     NTSTATUS releaseStatus;
 
     /*
-     * J414s afe-reset and stm-reset are GPIO_ACTIVE_LOW.  GpioClx's raw
+     * afe-reset and stm-reset are GPIO_ACTIVE_LOW.  GpioClx's raw
      * IOCTL_GPIO_WRITE_PINS payload carries the physical output level, so
      * assert with 0 and leave the line safely deasserted at 1.
      */
-    status = AppleMtpWriteGpio(GpioInterface->Target, 0U);
+    status = AppleMtpWriteRequestedGpio(Context, GpioInterface, 0U);
     if (!NT_SUCCESS(status))
         return status;
     interval.QuadPart = APPLE_MTP_HID_GPIO_PULSE_100NS;
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
-    releaseStatus = AppleMtpWriteGpio(GpioInterface->Target, 1U);
+    releaseStatus = AppleMtpWriteRequestedGpio(Context, GpioInterface, 1U);
     if (!NT_SUCCESS(releaseStatus)) {
         /* One bounded best-effort deassert before reporting failure. */
-        (void)AppleMtpWriteGpio(GpioInterface->Target, 1U);
+        (void)AppleMtpWriteRequestedGpio(Context, GpioInterface, 1U);
         return releaseStatus;
     }
     return STATUS_SUCCESS;
@@ -2339,6 +2377,7 @@ AppleMtpServicePendingGpio(
     PAPPLE_MTP_ENDPOINT endpoint;
     APPLE_MTP_GPIO_EVENT_VIEW event;
     UCHAR wire[APPLE_MTP_HID_GPIO_EVENT_SIZE];
+    USHORT wireLength = 0U;
     BOOLEAN pending;
     KIRQL oldIrql;
     NTSTATUS status;
@@ -2346,24 +2385,27 @@ AppleMtpServicePendingGpio(
     KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
     pending = GpioInterface->EventPending;
     if (pending) {
-        RtlCopyMemory(
-            wire, GpioInterface->PendingWire,
-            APPLE_MTP_HID_GPIO_EVENT_SIZE);
+        wireLength = GpioInterface->PendingWireLength;
+        if (wireLength > sizeof(wire))
+            wireLength = sizeof(wire);
+        RtlCopyMemory(wire, GpioInterface->PendingWire, wireLength);
         GpioInterface->EventPending = FALSE;
+        GpioInterface->PendingWireLength = 0U;
     }
     KeReleaseSpinLock(&Context->TransportLock, oldIrql);
-    if (!pending)
+    if (!pending || wireLength < APPLE_MTP_MIN_GPIO_EVENT_SIZE)
         return;
 
     event.Interface = wire[1];
     event.Gpio = wire[2];
     event.Command = wire[4];
     event.WireData = wire;
-    event.WireLength = sizeof(wire);
+    event.WireLength = wireLength;
     status = AppleMtpGpioRequirementMatches(
         &GpioInterface->Requirement, GpioInterface->Interface,
         &event) == AppleMtpBootstrapSuccess ?
-        AppleMtpPulseGpio(GpioInterface) : STATUS_DEVICE_PROTOCOL_ERROR;
+        AppleMtpPulseGpio(Context, GpioInterface) :
+        STATUS_DEVICE_PROTOCOL_ERROR;
     AppleMtpSendGpioAck(
         Context, &event,
         NT_SUCCESS(status) ? 0U : APPLE_MTP_HID_GPIO_FAILURE);

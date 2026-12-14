@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include "../AppleCentauriCommon/Centauri.h"
+#include "../AppleWifiCommon/WifiCountry.h"
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 #include "CentauriWifiIoctl.h"
@@ -219,12 +220,23 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN Tr25Tried;
     UCHAR Address[6];
     UCHAR Country[3];
+    BOOLEAN CountryValid, CountryPinned;
+    enum apple_wifi_country_source CountrySource;
     /* BAR window taken from the bus's resource requirement (WifiFilterResources). */
     PHYSICAL_ADDRESS BarStart;
     SIZE_T BarLength;
     BOOLEAN BarFromBus;
     NTSTATUS CountryStatus; /* setCountryCode (9) result; non-fatal. */
     NTSTATUS CountryStatus2; /* setCountryCode (9) resent after association; non-fatal. */
+    NTSTATUS CountryGetStatus; /* getCountryCode (10) probe result; non-fatal. */
+    NTSTATUS ChannelListStatus; /* getChannelList (19) probe result; non-fatal. */
+    /* Active regulatory scan channel list (from firmware command 19 when
+     * supported, otherwise country-aware fallback band plan) and per-scan
+     * 802.11d Country IE consensus tracker (Bus.Lock). */
+    struct apple_wifi_reg_channel ScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    ULONG ScanChannelCount;
+    BOOLEAN ScanChannelsFromFw;
+    struct apple_wifi_country_votes CountryVotes;
     ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
     /* Linux-matched setup command results (non-fatal) and connect/data-path
      * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
@@ -295,6 +307,10 @@ typedef struct _WIFI_DEVICE {
 
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
+/* Regulatory country & channel-list helpers (CentauriWifiRadio.c, Bus.Lock). */
+VOID WifiScanRefreshChannels(WIFI_DEVICE *W);
+NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
+                          enum apple_wifi_country_source Source);
 /* DISPATCH_LEVEL-safe data-ring fast-path helpers (CentauriWifiRadio.c / AppleCentauriWifi.c). */
 VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql);
 VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql);

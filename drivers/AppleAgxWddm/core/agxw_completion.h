@@ -150,6 +150,11 @@ struct agxw_completion_notification {
     bool succeeded;
     bool scheduler_notified;
     enum ntasi_agx_queue_fault fault;
+    /* Fault confined to one context: the GPU already recovered in place, so
+     * dxgkrnl is told no engine/adapter reset is needed and removes only the
+     * faulting device. fault_va is the GPU VA the MMU reported (0: unknown). */
+    bool context_fault;
+    uint64_t fault_va;
 };
 
 void agxw_completion_store_init(struct agxw_completion_store *store);

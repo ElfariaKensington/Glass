@@ -27,6 +27,7 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J813 = 0,
     ASI_DCP_BOARD_J516C = 1,
     ASI_DCP_BOARD_J815 = 2,
+    ASI_DCP_BOARD_J313 = 3,
 };
 
 enum asi_dcp_proto_kind {
@@ -84,6 +85,52 @@ enum asi_direct_role {
 #define ASI_J516C_PANEL_PEAK_NITS 1600u       /* ADT LmaxProduct = 1600 nits (XDR mini-LED) */
 #define ASI_J516C_EDR_CEILING_X1000 16000u    /* ADT EDRPotentialHeadroom = 16.0x */
 #define ASI_J516C_PREFERRED_REFRESH_HZ 120u   /* ProMotion 120 Hz */
+
+/* J313 (MacBookAir10,1, T8103 / Apple M1, macOS 27.2.1 26B131) internal display
+ * windows (live 27.2 ADT t8103-j313.txt, Linux t8103.dtsi, GPUF.asl 9..15).
+ * T8020 DART uses a 32-bit DVA space [0x0, 0xfc000000) (126 L1 slots of 32 MiB
+ * in TTBR[0]). iBoot maps low DVAs and Aura uses [0x10000000, 0x20000000);
+ * reserve 256 MiB at [0xc0000000, 0xd0000000) (root slots 96..103). */
+#define ASI_J313_DISP_0_BASE UINT64_C(0x230000000)
+#define ASI_J313_DISP_0_LENGTH UINT64_C(0x3e8000)
+#define ASI_J313_DISP_1_BASE UINT64_C(0x231320000)
+#define ASI_J313_DISP_1_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP0_DART_BASE UINT64_C(0x231304000)
+#define ASI_J313_DISP0_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DCP_DART_BASE UINT64_C(0x23130c000)
+#define ASI_J313_DCP_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP_2_BASE UINT64_C(0x231344000)
+#define ASI_J313_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J313_DISP_3_BASE UINT64_C(0x231800000)
+#define ASI_J313_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J313_DISP_4_BASE UINT64_C(0x23b3d0000)
+#define ASI_J313_DISP_4_LENGTH UINT64_C(0x4000)
+#define ASI_J313_BW_SCRATCH_REG_BASE UINT64_C(0x23b738000)
+#define ASI_J313_BW_SCRATCH_REG_LENGTH UINT64_C(0x1000)
+#define ASI_J313_BW_SCRATCH_BASE UINT64_C(0x23b738014)
+#define ASI_J313_BW_DOORBELL_REG_BASE UINT64_C(0x23bc3c000)
+#define ASI_J313_BW_DOORBELL_REG_LENGTH UINT64_C(0x1000)
+#define ASI_J313_ASC_OFFSET UINT32_C(0x400000)
+#define ASI_J313_MAILBOX_OFFSET UINT32_C(0x408000)
+#define ASI_J313_SCANOUT_SID 0u
+#define ASI_J313_PIODMA_SID 4u
+#define ASI_J313_DCP_SID 0u
+#define ASI_J313_DVA_BASE UINT64_C(0x0)
+#define ASI_J313_DVA_LIMIT UINT64_C(0xfc000000)
+#define ASI_J313_ARENA_BASE UINT64_C(0xc0000000)
+#define ASI_J313_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_J313_CLOCK0_HZ UINT64_C(533333328)
+#define ASI_J313_PRIMARY_SLOT 0u
+#define ASI_J313_CURSOR_SLOT 1u
+#define ASI_J313_PANEL_WIDTH 2560u
+#define ASI_J313_PANEL_HEIGHT 1600u
+#define ASI_J313_PANEL_STRIDE 10240u
+#define ASI_J313_PANEL_WIDTH_MM 286u
+#define ASI_J313_PANEL_HEIGHT_MM 179u
+#define ASI_J313_PANEL_MAX_NITS 420u
+#define ASI_J313_PANEL_PEAK_NITS 420u
+#define ASI_J313_EDR_CEILING_X1000 1000u
+#define ASI_J313_PREFERRED_REFRESH_HZ 60u
 
 #define ASI_J813_DISP_0_BASE UINT64_C(0x284000000)
 #define ASI_J813_DISP_0_LENGTH UINT64_C(0xb1c000)
@@ -200,11 +247,13 @@ struct asi_dcp_board_config {
     uint32_t preferred_refresh_hz;
     uint64_t crashlog_iova;
     uint32_t crashlog_size;
+    uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020 (T8103) DART */
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;
 extern const struct asi_dcp_board_config asi_dcp_board_j815;
 extern const struct asi_dcp_board_config asi_dcp_board_j516c;
+extern const struct asi_dcp_board_config asi_dcp_board_j313;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(

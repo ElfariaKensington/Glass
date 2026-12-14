@@ -230,3 +230,71 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count)
     *count = sizeof(t6031_aliases) / sizeof(t6031_aliases[0]);
     return t6031_aliases;
 }
+
+/*
+ * T6030 / J514s (MacBook Pro 14-inch, M3 Pro, Mac15,6, Board-ID 0x04).
+ * Live Aura boot summary:
+ *   "AIC: Version 3 @ 0x351000000"
+ *   "AIC3 with 1/8 dies, 1920/4096 IRQs, reg_size:40004, config:10000,
+ *    extintrcfg_stride:00000, intmaskset_stride:00000, intmaskclear_stride:00000"
+ * Live macOS 27.3 ADT /arm-io/aic reg[0]: 0x351000000 size 0x184000.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6030_fixture(void)
+{
+    return (struct ntasi_aic3_csrt_v1){
+        .signature = NTASI_AIC3_CSRT_SIGNATURE,
+        .length = sizeof(struct ntasi_aic3_csrt_v1),
+        .abi_major = NTASI_AIC3_CSRT_ABI_MAJOR,
+        .abi_minor = NTASI_AIC3_CSRT_ABI_MINOR,
+        .aic_version = 3,
+        .flags = NTASI_AIC3_CSRT_FLAG_VALUES_RESOLVED,
+        .chip_id = UINT32_C(0x6030),
+        .board_id = UINT32_C(0x04), /* J514s */
+        .controller_base = UINT64_C(0x351000000),
+        .controller_size = UINT64_C(0x184000),
+        .event_base = UINT64_C(0x351040000),
+        .event_size = UINT64_C(0x4000),
+        .event_offset = 0,
+        .cap0_offset = 4,
+        .maxnumirq_offset = 12,
+        .config_offset = UINT32_C(0x10000),
+        .nr_irq = 1920,
+        .max_irq = 4096,
+        .nr_die = 1,
+        .max_die = 8,
+        .extintrcfg_stride = 0,
+        .intmaskset_stride = 0,
+        .intmaskclear_stride = 0,
+        .hwstate_stride = 0,
+        .aic_die_offset_stride = 0,
+        .aic_soc_offset_stride = 0,
+        .reserved = {12, 0, 0, 0},
+    };
+}
+
+/*
+ * T6030 / J514s published-GSIV <-> physical-AIC-line aliases for lines >= 1024.
+ * Bit-identical to hv_aic_aliases_t6030[] in aura src/hv/windows/hv_aic_alias.c.
+ * Note: ANS (851), UART0 (866), SMC (554..557), dockchannel-mtp (939),
+ * dart-mtp (937), DCP (589..592), SGX (815..838) are all < 1020 and
+ * identity-mapped. All published GSIVs below were verified free in the live
+ * J514s macOS 27.3 ADT.
+ */
+static const struct ntasi_csrt_alias_entry_v1 t6030_aliases[] = {
+    {997, 1087}, /* usb-drd0: Type-C port 0 xHCI host */
+    {995, 1145}, /* usb-drd1: Type-C port 1 xHCI host */
+    {994, 1203}, /* usb-drd2: Type-C port 2 xHCI host */
+    {990, 1091}, /* dart-usb0: USB0 DART fault */
+    {989, 1149}, /* dart-usb1: USB1 DART fault */
+    {988, 1207}, /* dart-usb2: USB2 DART fault */
+};
+
+_Static_assert(sizeof(t6030_aliases) / sizeof(t6030_aliases[0]) ==
+                   NTASI_AIC3_T6030_ALIAS_COUNT,
+               "T6030 alias count must match the declared constant");
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count)
+{
+    *count = sizeof(t6030_aliases) / sizeof(t6030_aliases[0]);
+    return t6030_aliases;
+}

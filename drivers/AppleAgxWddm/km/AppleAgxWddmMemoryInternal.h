@@ -113,6 +113,9 @@ struct _AGXW_ALLOCATION {
     SIZE_T ShadowPageCount;
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
+    uint32_t OwnerVmId;
+    uint32_t ShadowBucketVmId;
+    BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
     /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.
@@ -184,6 +187,14 @@ struct _AGXW_ALLOCATION {
     /* 0.44.0.0 Pillar 3: count of active/pending DCP scanout references
      * (distinct from DisplayReferenceCount which pins cached DART mappings). */
     volatile LONG DisplayScanoutActiveCount;
+    /* Intrusive tracking of non-primary CPU-authoritative (AGXW_VAPROT_USC)
+     * bound shadow pages so submit-time sync reaches every shader/Ioto BO
+     * regardless of the UMD v6 read-range cap. Mutated only under DeviceLock. */
+    ULONG CpuAuthShadowCount;
+    SIZE_T CpuAuthShadowMinPage;
+    SIZE_T CpuAuthShadowMaxPage;
+    struct _AGXW_ALLOCATION *CpuAuthShadowPrev;
+    struct _AGXW_ALLOCATION *CpuAuthShadowNext;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -269,6 +280,7 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
+#define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
@@ -595,6 +607,10 @@ NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
 NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
+NTSTATUS AgxwReferenceAllocationShadowRecordForSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, SIZE_T PageIndex,
+    uint64_t PhysicalAddress, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T Length, uint64_t *ResolvedOffset,

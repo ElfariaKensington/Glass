@@ -13,8 +13,24 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define APPLE_ADT_AURA_EL2_PA        0x5300000000ULL
-#define APPLE_ADT_PROBE_BYTES        0x64000u /* 400 KiB safe probe prefix */
+#define APPLE_ADT_AURA_EL2_PA_36BIT  0xF30000000ULL
+#define APPLE_ADT_AURA_EL2_PA_42BIT  0x5300000000ULL
+#define APPLE_ADT_AURA_EL2_PA        APPLE_ADT_AURA_EL2_PA_42BIT
+#define APPLE_ADT_PROBE_BYTES        0x40000u /* 256 KiB safe probe prefix (fits 384 KiB M1 ADT) */
+
+/*
+ * Select the live Aura EL2 ADT physical alias from ID_AA64MMFR0_EL1.PARange
+ * (bits [3:0]): 36-bit PA SoCs (PARange <= 1: T8103 M1, T8112 M2) use
+ * ADT_EL2_36_BIT (0xF30000000); 40/42/48-bit SoCs (M1 Pro/Max+, M2 Pro/Max+,
+ * M3/M4/M5/M6) use ADT_EL2_42_BIT (0x5300000000).
+ */
+static __inline uint64_t
+AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
+{
+    return ((mmfr0 & 0xFu) <= 1u) ? APPLE_ADT_AURA_EL2_PA_36BIT
+                                  : APPLE_ADT_AURA_EL2_PA_42BIT;
+}
+#define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
 #define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
@@ -121,6 +137,8 @@ static __inline uint32_t
 AppleAdtMapBytesForChip(uint32_t chipId)
 {
     switch (chipId) {
+    case 0x8103u:
+        return APPLE_ADT_MAP_BYTES_M1;
     case 0x6031u:
     case 0x6034u:
     case 0x6041u:
@@ -129,54 +147,6 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
     }
-}
-
-/*
- * Detect the Apple Silicon SoC chip ID from the live ADT header/arm-io
- * compatible string. Returns 0 when the buffer is not a valid ADT or does not
- * match a known SoC (callers should fail closed rather than guess a board).
- */
-static __inline uint32_t
-AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
-{
-    static const struct {
-        const char *Compat;
-        uint32_t ChipId;
-    } kArmIoChips[] = {
-        { "arm-io,t8152", 0x8152u },
-        { "arm-io,t8142", 0x8142u },
-        { "arm-io,t8132", 0x8132u },
-        { "arm-io,t8122", 0x8122u },
-        { "arm-io,t8112", 0x8112u },
-        { "arm-io,t8103", 0x8103u },
-        { "arm-io,t6050", 0x6050u },
-        { "arm-io,t6041", 0x6041u },
-        { "arm-io,t6040", 0x6040u },
-        { "arm-io,t6034", 0x6034u },
-        { "arm-io,t6032", 0x6032u },
-        { "arm-io,t6031", 0x6031u },
-        { "arm-io,t6030", 0x6030u },
-        { "arm-io,t6022", 0x6022u },
-        { "arm-io,t6021", 0x6021u },
-        { "arm-io,t6020", 0x6020u },
-        { "arm-io,t6002", 0x6002u },
-        { "arm-io,t6001", 0x6001u },
-        { "arm-io,t6000", 0x6000u },
-    };
-
-    if (!buf || size < 64u)
-        return 0u;
-
-    uint32_t nProps = AppleAdtRd32(buf + 0u);
-    uint32_t nChildren = AppleAdtRd32(buf + 4u);
-    if (nProps == 0u || nProps >= 128u || nChildren == 0u || nChildren >= 128u)
-        return 0u;
-
-    for (size_t i = 0; i < sizeof(kArmIoChips) / sizeof(kArmIoChips[0]); ++i) {
-        if (AppleAdtBufContainsStr(buf, size, kArmIoChips[i].Compat))
-            return kArmIoChips[i].ChipId;
-    }
-    return 0u;
 }
 
 static __inline void
@@ -330,6 +300,84 @@ AppleAdtWalkProps(const uint8_t *buf, uint32_t size, APPLE_ADT_PROP_CALLBACK cb,
     ctx.UserCtx = userCtx;
     ctx.Stopped = 0;
     return AppleAdtWalkNodeGeneric(&ctx, &pos, 0u);
+}
+
+static int
+AppleAdtChipIdCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    uint32_t *outChipId = (uint32_t *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+        AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+        uint32_t id = AppleAdtRd32(propVal);
+        if (id >= 0x6000u && id <= 0xFFFFu) {
+            *outChipId = id;
+            return 0; /* stop walking immediately */
+        }
+    }
+    return 1;
+}
+
+/*
+ * Detect the Apple Silicon SoC chip ID from the live ADT (/chosen/chip-id
+ * first via bounded structural walk, then /arm-io compatible string fallback).
+ * Returns 0 when the buffer is not a valid ADT or does not match a known SoC.
+ */
+static __inline uint32_t
+AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
+{
+    static const struct {
+        const char *Compat;
+        uint32_t ChipId;
+    } kArmIoChips[] = {
+        { "arm-io,t8152", 0x8152u },
+        { "arm-io,t8142", 0x8142u },
+        { "arm-io,t8132", 0x8132u },
+        { "arm-io,t8122", 0x8122u },
+        { "arm-io,t8112", 0x8112u },
+        { "arm-io,t8103", 0x8103u },
+        { "arm-io,t6050", 0x6050u },
+        { "arm-io,t6041", 0x6041u },
+        { "arm-io,t6040", 0x6040u },
+        { "arm-io,t6034", 0x6034u },
+        { "arm-io,t6032", 0x6032u },
+        { "arm-io,t6031", 0x6031u },
+        { "arm-io,t6030", 0x6030u },
+        { "arm-io,t6022", 0x6022u },
+        { "arm-io,t6021", 0x6021u },
+        { "arm-io,t6020", 0x6020u },
+        { "arm-io,t6002", 0x6002u },
+        { "arm-io,t6001", 0x6001u },
+        { "arm-io,t6000", 0x6000u },
+    };
+
+    if (!buf || size < 64u)
+        return 0u;
+
+    uint32_t nProps = AppleAdtRd32(buf + 0u);
+    uint32_t nChildren = AppleAdtRd32(buf + 4u);
+    if (nProps == 0u || nProps >= 128u || nChildren == 0u || nChildren >= 128u)
+        return 0u;
+
+    uint32_t chosenChipId = 0u;
+    (void)AppleAdtWalkProps(buf, size, AppleAdtChipIdCallback, &chosenChipId);
+    if (chosenChipId != 0u)
+        return chosenChipId;
+
+    for (size_t i = 0; i < sizeof(kArmIoChips) / sizeof(kArmIoChips[0]); ++i) {
+        if (AppleAdtBufContainsStr(buf, size, kArmIoChips[i].Compat))
+            return kArmIoChips[i].ChipId;
+    }
+    return 0u;
 }
 
 typedef struct _APPLE_ADT_ARMIO_SEG_QUERY {
