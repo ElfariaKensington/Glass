@@ -554,17 +554,20 @@ struct agxw_g15_job_state {
 
     /* Per-context exact prior_vdm/prior_cdm ordinal lookup (maps context command
      * ordinals to exact VM draw_ordinal / compute_ordinal so prior != 0 avoids
-     * false cross-engine BarrierType::Hold stalls on unrelated previous submits). */
+     * false cross-engine BarrierType::Hold stalls on unrelated previous submits).
+     * Keyed on (vm_ttb0, ctx_key) where ctx_key packs (ContextGen << 32 | ContextId)
+     * so recycled ContextIds + VidMm root pages never inherit a destroyed context's
+     * ordinals and silently drop cross-submit barriers. */
+#define G15_CTX_ORDS_CAP 32u
     struct {
         uint64_t vm_ttb0;
-        uint32_t ctx_id;
-        uint32_t pad;
+        uint64_t ctx_key;
         uint64_t vdm_submitted;
         uint64_t cdm_submitted;
         uint32_t vdm_ring[256];
         uint32_t cdm_ring[256];
-    } ctx_ords[8];
-    uint32_t cur_ctx_id;
+    } ctx_ords[G15_CTX_ORDS_CAP];
+    uint64_t cur_ctx_key;
     uint32_t ctx_ord_evict;
     uint32_t cluster_ta_mode; /* 0=off, 1=0x200440 (G15), 2=0x280540 (M5) */
     uint32_t r_uma_pool_chunks;
@@ -1456,31 +1459,31 @@ static int compute_payload_is_rt(const void *payload, size_t bytes)
 }
 
 static int g15_find_ctx_ord_idx(struct agxw_g15_job_state *gs, uint64_t vm_ttb0,
-                                uint32_t ctx_id, int create)
+                                uint64_t ctx_key, int create)
 {
-    if (gs == NULL || vm_ttb0 == 0u || ctx_id == 0u)
+    if (gs == NULL || vm_ttb0 == 0u || ctx_key == 0u)
         return -1;
-    for (int i = 0; i < 8; i++)
+    for (uint32_t i = 0; i < G15_CTX_ORDS_CAP; i++)
     {
-        if (gs->ctx_ords[i].ctx_id == ctx_id && gs->ctx_ords[i].vm_ttb0 == vm_ttb0)
-            return i;
+        if (gs->ctx_ords[i].ctx_key == ctx_key && gs->ctx_ords[i].vm_ttb0 == vm_ttb0)
+            return (int)i;
     }
     if (!create)
         return -1;
-    for (int i = 0; i < 8; i++)
+    for (uint32_t i = 0; i < G15_CTX_ORDS_CAP; i++)
     {
-        if (gs->ctx_ords[i].ctx_id == 0u)
+        if (gs->ctx_ords[i].ctx_key == 0u)
         {
             memset(&gs->ctx_ords[i], 0, sizeof(gs->ctx_ords[i]));
             gs->ctx_ords[i].vm_ttb0 = vm_ttb0;
-            gs->ctx_ords[i].ctx_id = ctx_id;
-            return i;
+            gs->ctx_ords[i].ctx_key = ctx_key;
+            return (int)i;
         }
     }
-    int slot = (int)(gs->ctx_ord_evict++ & 7u);
+    int slot = (int)(gs->ctx_ord_evict++ & (G15_CTX_ORDS_CAP - 1u));
     memset(&gs->ctx_ords[slot], 0, sizeof(gs->ctx_ords[slot]));
     gs->ctx_ords[slot].vm_ttb0 = vm_ttb0;
-    gs->ctx_ords[slot].ctx_id = ctx_id;
+    gs->ctx_ords[slot].ctx_key = ctx_key;
     return slot;
 }
 
@@ -1493,7 +1496,7 @@ static uint32_t g15_resolve_barrier_ord(struct agxw_g15_job_state *gs, uint64_t 
     {
         if (prior == 0u)
             return 0u;
-        int idx = g15_find_ctx_ord_idx(gs, vm_ttb0, gs->cur_ctx_id, 0);
+        int idx = g15_find_ctx_ord_idx(gs, vm_ttb0, gs->cur_ctx_key, 0);
         if (idx >= 0)
         {
             uint64_t sub = is_cdm ? gs->ctx_ords[idx].cdm_submitted
@@ -1519,7 +1522,7 @@ static uint32_t g15_resolve_barrier_ord(struct agxw_g15_job_state *gs, uint64_t 
 static void g15_reset_barrier_tracking(struct agxw_g15_job_state *gs)
 {
     gs->cur_submit_fence = 0u;
-    gs->cur_ctx_id = 0u;
+    gs->cur_ctx_key = 0u;
     gs->submit_base_fs_ord = gs->draw_ordinal;
     gs->submit_base_cp_ord = gs->compute_ordinal;
     gs->submit_vdm_count = 0u;
@@ -1533,6 +1536,19 @@ static void g15_reset_barrier_tracking(struct agxw_g15_job_state *gs)
     gs->have_explicit_barriers = 0u;
 }
 
+void agxw_g15_job_forget_vm(struct agxw_g17_job *job, uint64_t vm_ttb0)
+{
+    struct agxw_g15_job_state *gs =
+        (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    if (gs == NULL || vm_ttb0 == 0u)
+        return;
+    for (uint32_t i = 0; i < G15_CTX_ORDS_CAP; i++)
+    {
+        if (gs->ctx_ords[i].vm_ttb0 == vm_ttb0)
+            memset(&gs->ctx_ords[i], 0, sizeof(gs->ctx_ords[i]));
+    }
+}
+
 void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode)
 {
     struct agxw_g15_job_state *gs =
@@ -1542,7 +1558,7 @@ void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode)
 }
 
 void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
-                                   uint32_t context_id,
+                                   uint64_t context_key,
                                    uint16_t vdm_barrier, uint16_t cdm_barrier)
 {
     struct agxw_g15_job_state *gs =
@@ -1557,7 +1573,7 @@ void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fen
         gs->submit_vdm_count = 0u;
         gs->submit_cdm_count = 0u;
     }
-    gs->cur_ctx_id = context_id;
+    gs->cur_ctx_key = context_key;
     gs->pending_vdm_barrier = vdm_barrier;
     gs->pending_cdm_barrier = cdm_barrier;
     gs->have_explicit_barriers = 1u;
@@ -3762,9 +3778,9 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     gs->draw_ordinal = next_draw;
     if (gs->submit_vdm_count < 128u)
         gs->submit_vdm_ords[gs->submit_vdm_count++] = next_draw;
-    if (gs->cur_ctx_id != 0u)
+    if (gs->cur_ctx_key != 0u)
     {
-        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_id, 1);
+        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_key, 1);
         if (cidx >= 0)
         {
             gs->ctx_ords[cidx].vdm_submitted++;
@@ -3997,9 +4013,9 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     gs->compute_ordinal = next_ord;
     if (gs->submit_cdm_count < 128u)
         gs->submit_cdm_ords[gs->submit_cdm_count++] = next_ord;
-    if (gs->cur_ctx_id != 0u)
+    if (gs->cur_ctx_key != 0u)
     {
-        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_id, 1);
+        int cidx = g15_find_ctx_ord_idx(gs, job->vm_ttb[0], gs->cur_ctx_key, 1);
         if (cidx >= 0)
         {
             gs->ctx_ords[cidx].cdm_submitted++;

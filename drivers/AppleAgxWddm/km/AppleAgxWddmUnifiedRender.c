@@ -115,6 +115,7 @@ typedef struct _AGXW_G17R_PENDING_SUBMIT {
      * (FAILURE-MODES-g17-compute.md F73). */
     struct ntasi_kmd_uapi_cmd_header Header;
     ULONG ContextId;
+    ULONG ContextGen;
     uint64_t UscExecBase;
     struct agxw_g17_compute_resource_plan ComputeResourcePlan;
     struct agxw_g17_render_resource_plan RenderResourcePlan;
@@ -3592,6 +3593,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
                 (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
                 AgxwG17rSyncOutstanding(st);
             }
+            if (st->Boot != NULL && st->Boot->config.is_g15c && st->SharedJob != NULL && vm->Ttb[0] != 0u)
+                agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
             RtlZeroMemory(vm, sizeof(*vm));
             return 0;
         }
@@ -3611,6 +3614,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
             AgxwG17rSyncOutstanding(st);
         }
+        if (st->Boot != NULL && st->Boot->config.is_g15c && st->SharedJob != NULL && vm->Ttb[0] != 0u)
+            agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
         RtlZeroMemory(vm, sizeof(*vm));
         return 0;
     }
@@ -3647,6 +3652,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
         AgxwG17rSyncOutstanding(st);
     }
+    if (st->Boot != NULL && st->Boot->config.is_g15c && st->SharedJob != NULL && vm->Ttb[0] != 0u)
+        agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
     AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS, where, 0);
     RtlZeroMemory(vm, sizeof(*vm));
     return 0;
@@ -6544,7 +6551,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                                 const void *Payload, uint32_t Bytes,
                                 const struct agxw_g17_compute_resource_plan *ComputeResourcePlan,
                                 const struct agxw_g17_render_resource_plan *RenderResourcePlan,
-                                UINT Fence, ULONG ContextId, uint64_t UscExecBase,
+                                UINT Fence, ULONG ContextId, ULONG ContextGen, uint64_t UscExecBase,
                                 AGXW_PRIMARY_WRITE_SET *PrimaryWrites,
                                 BOOLEAN SkipPrimaryRevalidate,
                                 BOOLEAN FinalInSubmit,
@@ -6725,8 +6732,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     else if (St->Boot != NULL && St->Boot->config.is_g15c && Header != NULL)
     {
-        agxw_g15_job_set_barriers_ctx(Vm->Job, Fence, ContextId, Header->vdm_barrier,
-                                      Header->cdm_barrier);
+        agxw_g15_job_set_barriers_ctx(Vm->Job, Fence,
+                                      ((uint64_t)ContextGen << 32) | (uint64_t)ContextId,
+                                      Header->vdm_barrier, Header->cdm_barrier);
     }
     else if (!compute && Header != NULL)
     {
@@ -7823,7 +7831,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 replayFirst ? 0u : pc->Header.size,
                 pc->Compute ? &pc->ComputeResourcePlan : NULL,
                 pc->Compute ? NULL : &pc->RenderResourcePlan,
-                SubmissionFenceId, Context->ContextId, uscExecBase, cmdPrimary,
+                SubmissionFenceId, Context->ContextId, Context->Generation, uscExecBase, cmdPrimary,
                 (!AgxwPrimaryWritesHasStandardPrimary(cmdPrimary) || allowStandardFinal),
                 isFinal, &lost);
             if (!NT_SUCCESS(status))
@@ -7934,6 +7942,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             p->Bytes = pc->Header.size;
             p->Header = pc->Header;
             p->ContextId = Context->ContextId;
+            p->ContextGen = Context->Generation;
             p->UscExecBase = uscExecBase;
             p->ComputeResourcePlan = pc->ComputeResourcePlan;
             p->RenderResourcePlan = pc->RenderResourcePlan;
@@ -8595,7 +8604,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
                                  pCompute ? &p->ComputeResourcePlan : NULL,
                                  pCompute ? NULL : &p->RenderResourcePlan,
-                                 p->Fence, p->ContextId, p->UscExecBase, primaryWrites,
+                                 p->Fence, p->ContextId, p->ContextGen, p->UscExecBase, primaryWrites,
                                  allowStandardFinal, pFinal, &lost);
         if (NT_SUCCESS(status))
         {
@@ -8727,7 +8736,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                                                                      : NULL,
                     p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? NULL
                                                                      : &p->RenderResourcePlan,
-                    p->Fence, p->ContextId, p->UscExecBase, primaryWrites,
+                    p->Fence, p->ContextId, p->ContextGen, p->UscExecBase, primaryWrites,
                     AgxwPrimaryWritesIsPublished(primaryWrites), pFinal, &lost);
         }
         if (NT_SUCCESS(status))
@@ -9155,7 +9164,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
             status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
                                      pCompute ? &p->ComputeResourcePlan : NULL,
                                      pCompute ? NULL : &p->RenderResourcePlan, p->Fence,
-                                     p->ContextId, p->UscExecBase, primaryWrites,
+                                     p->ContextId, p->ContextGen, p->UscExecBase, primaryWrites,
                                      AgxwPrimaryWritesIsPublished(primaryWrites), pFinal,
                                      &lost);
         if (NT_SUCCESS(status))
