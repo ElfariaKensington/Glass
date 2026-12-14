@@ -6,8 +6,15 @@
 #include <stdint.h>
 
 #define APPLE_BCM_WIFI_VENDOR_ID              0x14e4u
+#define APPLE_BCM4378_WIFI_DEVICE_ID           0x4425u
 #define APPLE_BCM4387_WIFI_DEVICE_ID           0x4433u
 #define APPLE_BCM4388_WIFI_DEVICE_ID           0x4434u
+
+#define APPLE_BCM_WIFI_4378_RAM_BASE           0x00352000u
+#define APPLE_BCM_WIFI_4387_RAM_BASE           0x00740000u
+#define APPLE_BCM_WIFI_4387_RAM_SIZE           0x001f9000u
+#define APPLE_BCM_WIFI_4388_RAM_BASE           0x00200000u
+#define APPLE_BCM_WIFI_4388_RAM_SIZE           0x002e0000u
 
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE      0x00010000u
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE      0x00800000u
@@ -1602,8 +1609,10 @@ int AppleBcmWifiParseWifiOtpPage(const uint8_t *Page, size_t PageSize,
 /* ChipCommon "chipid" register (chip in bits[15:0], revision in
  * bits[19:16]) -> B0/C0 family letter per the documented rev<=3/rev>=4
  * threshold. Returns 1 and fills *RevisionLetter ('B' or 'C') if the chip
- * field matches 0x4388, 0 otherwise. */
+ * field matches 0x4378, 0x4387 or 0x4388, 0 otherwise. */
 int AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter);
+uint32_t AppleBcmWifiRamBaseForChip(uint32_t ChipCommonId);
+uint32_t AppleBcmWifiRamSizePriorForChip(uint32_t ChipCommonId);
 /* Bluetooth OTP (BAR0 +0x415c, 0xe0 bytes) shares the same TLV/SYS_VENDOR
  * layout with chip tag 's' (stepping) and board tag 'V' (vendor). Exposed
  * here only for shared testing of the TLV parser; AppleBcmBluetooth.sys
