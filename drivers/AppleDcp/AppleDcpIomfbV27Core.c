@@ -417,7 +417,11 @@ int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
             s->src.width == 0 || s->src.height == 0 ||
             s->dst.width == 0 || s->dst.height == 0 ||
             (uint64_t)s->src.x + s->src.width > s->surface.width ||
-            (uint64_t)s->src.y + s->src.height > s->surface.height)
+            (uint64_t)s->src.y + s->src.height > s->surface.height ||
+            (uint64_t)s->src.width > (uint64_t)s->dst.width * 2u ||
+            (uint64_t)s->dst.width > (uint64_t)s->src.width * 4u ||
+            (uint64_t)s->src.height > (uint64_t)s->dst.height * 2u ||
+            (uint64_t)s->dst.height > (uint64_t)s->src.height * 4u)
             return ASI_DCP_V27_ERR_RANGE;
     }
 

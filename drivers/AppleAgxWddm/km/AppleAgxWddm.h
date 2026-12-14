@@ -4412,6 +4412,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ShadowCopyInSyncExplicitHits;
     volatile LONG64 ShadowCopyInBatchFallbacks;
     struct _AGXW_SHADOW_COPY_WORKERS *ShadowCopyWorkers;
+    /* 0.1.946.0: Allocation-targeted display eviction for UPDATE_PAGE_TABLE on
+     * a cached direct primary (mode switch / VidMm eviction). Appended at tail
+     * so all earlier crash-forensics offsets remain frozen. */
+    PVOID volatile DisplayRevokeAllocation;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -6364,6 +6368,9 @@ VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
 VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
 VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayRevokeAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+VOID AgxwDisplayEndAllocationRevoke(PAGXW_ADAPTER Adapter);
+HANDLE AgxwCanonicalAllocationHandle(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,

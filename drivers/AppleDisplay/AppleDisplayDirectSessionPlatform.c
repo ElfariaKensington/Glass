@@ -3,6 +3,7 @@
 #include "AppleDisplayDirectSessionCore.h"
 #include "AppleDisplayDirectScanoutCore.h"
 #include "AppleDisplayCursorCore.h"
+#include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 /*
@@ -1176,6 +1177,9 @@ typedef struct _DIRECT_SESSION_RUN {
     volatile LONG64 LastPrimaryD590Us;
     volatile LONG CursorGraceArmed;
     volatile LONG InRpcWait;
+    uint32_t ActiveSourceWidth;
+    uint32_t ActiveSourceHeight;
+    uint8_t ActiveScaling;
     J813S_CURSOR_STATE Cursor;
     /* Runtime IRQ & cursor telemetry (persisted to AppleDisplayDirectRuntimeStatsV1). */
     uint32_t D590IrqCount;
@@ -1693,7 +1697,8 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
     INT X, Y;
     BOOLEAN ShapeValid, SourceVisible, AdmissionOpen;
     BOOLEAN TargetVisible = FALSE, NeedCopy = FALSE;
-    uint32_t PanelW, PanelH;
+    uint32_t PanelW, PanelH, SrcW, SrcH;
+    struct asi_disp_rect PrimaryDst, CurInSrc, PanelCurDst;
 
     Cur->PendingNeedsSwap = FALSE;
     Cur->PendingValid = FALSE;
@@ -1719,12 +1724,31 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
 
     PanelW = Run->Session->client.dfb_width;
     PanelH = Run->Session->client.dfb_height;
+    SrcW = (Run->ActiveSourceWidth != 0u) ? Run->ActiveSourceWidth : PanelW;
+    SrcH = (Run->ActiveSourceHeight != 0u) ? Run->ActiveSourceHeight : PanelH;
+    PrimaryDst.x = 0u;
+    PrimaryDst.y = 0u;
+    PrimaryDst.width = PanelW;
+    PrimaryDst.height = PanelH;
+    if (SrcW != PanelW || SrcH != PanelH) {
+        if (asi_disp_compute_scaled_dst_rect(
+                SrcW, SrcH, PanelW, PanelH,
+                (enum asi_disp_scaling)Run->ActiveScaling,
+                &PrimaryDst) != ASI_DISP_OK) {
+            SrcW = PanelW;
+            SrcH = PanelH;
+            PrimaryDst.x = 0u;
+            PrimaryDst.y = 0u;
+            PrimaryDst.width = PanelW;
+            PrimaryDst.height = PanelH;
+        }
+    }
     RtlZeroMemory(&Rects, sizeof(Rects));
     if (AdmissionOpen &&
         asi_disp_cursor_visibility_target(&Vis, ShapeValid, SourceVisible,
                                           Run->Owner.panel_on != 0) &&
-        PanelW != 0u && PanelH != 0u) {
-        if (asi_disp_cursor_clip(&Shape, X, Y, PanelW, PanelH, &Rects) ==
+        SrcW != 0u && SrcH != 0u) {
+        if (asi_disp_cursor_clip(&Shape, X, Y, SrcW, SrcH, &Rects) ==
                 ASI_DISP_CURSOR_OK &&
             Rects.visible) {
             TargetVisible = TRUE;
@@ -1797,14 +1821,22 @@ static VOID J813sCursorPrepareForSwapLocked(PDIRECT_SESSION_RUN Run, BOOLEAN IsP
     Plane.surface.colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65;
     Plane.surface.format = ASI_DCP_H17G_FORMAT_BGRA8;
     Plane.surface.straight_alpha = 1u;
+    CurInSrc.x = Rects.dst_x;
+    CurInSrc.y = Rects.dst_y;
+    CurInSrc.width = Rects.width;
+    CurInSrc.height = Rects.height;
+    if (asi_disp_scale_cursor_rect(SrcW, SrcH, &PrimaryDst, &CurInSrc,
+                                   &PanelCurDst) != ASI_DISP_OK) {
+        PanelCurDst = CurInSrc;
+    }
     Plane.src.x = Rects.src_x;
     Plane.src.y = Rects.src_y;
     Plane.src.width = Rects.width;
     Plane.src.height = Rects.height;
-    Plane.dst.x = Rects.dst_x;
-    Plane.dst.y = Rects.dst_y;
-    Plane.dst.width = Rects.width;
-    Plane.dst.height = Rects.height;
+    Plane.dst.x = PanelCurDst.x;
+    Plane.dst.y = PanelCurDst.y;
+    Plane.dst.width = PanelCurDst.width;
+    Plane.dst.height = PanelCurDst.height;
     asi_direct_session_set_cursor_plane(Run->Session, Cur->Slot, &Plane);
 
     Cur->PendingValid = TRUE;
@@ -3775,6 +3807,50 @@ NTSTATUS AppleDisplayDirectScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         J813sExternalStatus(asi_direct_external_set_surface_color(
             &Run->External, (uint64_t)(ULONG_PTR)Handle,
             Colorspace, XferFunc, EdrHeadroomX1000));
+    J813sUnlock(Run);
+    return Status;
+}
+
+VOID AppleDisplayDirectOwnerSetActiveSourceMode(
+    uint32_t Width, uint32_t Height, uint8_t ScalingMode)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    KIRQL OldIrql;
+    BOOLEAN Wake = FALSE;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    J813sLock(Run);
+    if (!Run->Stopped) {
+        Run->ActiveSourceWidth = Width;
+        Run->ActiveSourceHeight = Height;
+        Run->ActiveScaling = ScalingMode;
+        if (Run->Session != NULL)
+            asi_direct_session_set_scaling(Run->Session, ScalingMode);
+        if (Run->Cursor.Ready && Run->Cursor.HwVisible) {
+            KeAcquireSpinLock(&Run->Cursor.Lock, &OldIrql);
+            Run->Cursor.DesiredGen++;
+            KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
+            Wake = TRUE;
+        }
+    }
+    J813sUnlock(Run);
+    if (Wake)
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+NTSTATUS AppleDisplayDirectScanoutReconfigure(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint32_t Width, uint32_t Height, uint32_t Stride)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    NTSTATUS Status;
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    J813sLock(Run);
+    Status = Run->Stopped ? STATUS_DEVICE_NOT_READY :
+        J813sExternalStatus(asi_direct_external_reconfigure(
+            &Run->External, (uint64_t)(ULONG_PTR)Handle,
+            Width, Height, Stride));
     J813sUnlock(Run);
     return Status;
 }

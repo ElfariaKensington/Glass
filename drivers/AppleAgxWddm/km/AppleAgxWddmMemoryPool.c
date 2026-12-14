@@ -1221,13 +1221,45 @@ static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
     return status;
 }
 
+/* Swap R and B bytes across 32-bit pixels (RGBA8 <-> BGRA8) using GPRs only
+ * so kernel-mode callers never touch FP/SIMD state. */
+static VOID AgxwCopySwizzleRb(
+    _Out_writes_bytes_(Bytes) PUCHAR Dst,
+    _In_reads_bytes_(Bytes) const UCHAR *Src,
+    _In_ SIZE_T Bytes)
+{
+    SIZE_T i = 0u;
+
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 7u) == 0u) {
+        SIZE_T pairs = Bytes >> 3;
+        uint64_t *d64 = (uint64_t *)Dst;
+        const uint64_t *s64 = (const uint64_t *)Src;
+        while (pairs-- != 0u) {
+            uint64_t v = *s64++;
+            *d64++ = (v & UINT64_C(0xFF00FF00FF00FF00)) |
+                     ((v & UINT64_C(0x00FF000000FF0000)) >> 16) |
+                     ((v & UINT64_C(0x000000FF000000FF)) << 16);
+        }
+        i = Bytes & ~(SIZE_T)7u;
+    }
+    for (; i + 4u <= Bytes; i += 4u) {
+        Dst[i + 0u] = Src[i + 2u];
+        Dst[i + 1u] = Src[i + 1u];
+        Dst[i + 2u] = Src[i + 0u];
+        Dst[i + 3u] = Src[i + 3u];
+    }
+    for (; i < Bytes; i++)
+        Dst[i] = Src[i];
+}
+
 VOID AgxwStandardSnapshotCopyRange(
     const AGXW_G17_PRIMARY_POOL *pool,
     const AGXW_STANDARD_SNAPSHOT *snapshot,
     const UCHAR *whole_bytes,
     SIZE_T piece_from,
     SIZE_T slice_from,
-    SIZE_T slice_to)
+    SIZE_T slice_to,
+    BOOLEAN swizzle_rb)
 {
     for (SIZE_T at = slice_from; at < slice_to; ) {
         SIZE_T page_idx = at / NTASI_AGX_BO_UAT_PAGE_SIZE;
@@ -1241,6 +1273,9 @@ VOID AgxwStandardSnapshotCopyRange(
         {
             PUCHAR dst_ptr = (PUCHAR)AgxwStandardSlotCpu(pool, snapshot, page_idx) + page_off;
             const UCHAR *src_ptr = whole_bytes + (at - piece_from);
+            if (swizzle_rb) {
+                AgxwCopySwizzleRb(dst_ptr, src_ptr, piece);
+            } else
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
             if ((((uintptr_t)dst_ptr | (uintptr_t)src_ptr) & 15u) == 0u && piece >= 128u) {
                 SIZE_T blocks = piece >> 7;
@@ -1309,7 +1344,7 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
             AgxwStandardSnapshotCopyRange(
                 pool, pool->SnapTarget, pool->SnapSrc,
                 pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
-                pool->SnapSliceTo[idx]);
+                pool->SnapSliceTo[idx], pool->SnapSwizzleRb);
         }
         if (InterlockedDecrement(&pool->SnapRemaining) == 0)
             (VOID)KeSetEvent(&pool->SnapDoneEvent, IO_NO_INCREMENT, FALSE);

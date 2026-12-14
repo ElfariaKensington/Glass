@@ -385,6 +385,7 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     const AGXW_STANDARD_SNAPSHOT *SnapTarget;
     const UCHAR *SnapSrc;
     SIZE_T SnapPieceFrom;
+    BOOLEAN SnapSwizzleRb;
     SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
     SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
 #endif
@@ -519,7 +520,8 @@ VOID AgxwStandardSnapshotCopyRange(
     const UCHAR *whole_bytes,
     SIZE_T piece_from,
     SIZE_T slice_from,
-    SIZE_T slice_to);
+    SIZE_T slice_to,
+    BOOLEAN swizzle_rb);
 NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages);
 BOOLEAN AgxwG17PrimaryPlanValid(const struct agxw_allocation_plan *Plan);
 BOOLEAN AgxwG17StandardPrimaryPlanValid(const struct agxw_allocation_plan *Plan);

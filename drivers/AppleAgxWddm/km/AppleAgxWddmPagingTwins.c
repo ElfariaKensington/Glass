@@ -4692,7 +4692,7 @@ static BOOLEAN AgxwApertureOwnerBusyLocked(
  * (its own wait for the switch is one frame) and remove the range from the
  * display's translation. That work is ours (class B): past this bound the
  * unmap does not complete. */
-#define AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS 1000u
+/* AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS is defined in AppleAgxWddmPagingInternal.h. */
 
 /* DeviceLock held on entry and on return (*LockHeld says so). A map or unmap
  * that is refused only because an owner is busy (ruling 2) or the display

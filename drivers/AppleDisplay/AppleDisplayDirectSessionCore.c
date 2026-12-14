@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayDirectSessionCore.h"
+#include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 #include <string.h>
@@ -1663,16 +1664,23 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
 {
     struct asi_dcp_h17g_swap swap;
     struct asi_dcp_h17g_plane *plane;
+    struct asi_disp_rect dst_rect;
     uint64_t bytes;
+    int dst_ok;
 
     if (session == NULL || fb == NULL || result == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     bytes = (uint64_t)fb->stride * fb->height;
-    /* Item 20: the DCP's own DFB size, a 64-byte stride of 4-byte pixels,
-     * inside the probe's run, inside the DVA window. */
-    if (fb->width == 0 || fb->height == 0 ||
-        fb->width != session->client.dfb_width ||
-        fb->height != session->client.dfb_height ||
+    /* Item 20: the DCP's own DFB size (or a scaled lower source mode within
+     * DCP's hardware scaler limits when a non-identity scaling mode is active),
+     * a 64-byte stride of 4-byte pixels, inside the probe's run and DVA window. */
+    dst_ok = (fb->width >= 32u && fb->height >= 32u &&
+              asi_disp_compute_scaled_dst_rect(
+                  fb->width, fb->height,
+                  session->client.dfb_width, session->client.dfb_height,
+                  (enum asi_disp_scaling)session->scaling_mode,
+                  &dst_rect) == ASI_DISP_OK);
+    if (!dst_ok ||
         fb->stride < fb->width * 4u || (fb->stride & 63u) != 0 ||
         bytes > fb->length || fb->iova < session->board->dva_base ||
         (fb->iova & (ASI_DIRECT_SESSION_PAGE_SIZE - 1u)) != 0 ||
@@ -1734,7 +1742,8 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
                                 : ASI_DCP_H17G_FORMAT_L10R;
     plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
-    plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
+    plane->dst = (struct asi_dcp_h17g_rect){
+        dst_rect.x, dst_rect.y, dst_rect.width, dst_rect.height};
     if (session->cursor_slot_valid &&
         session->cursor_slot < ASI_DCP_H17G_SURFACES &&
         session->cursor_slot != session->board->primary_slot) {
@@ -1759,6 +1768,14 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         swap.edr_peak_nits = session->board->panel_peak_nits;
     }
     return swap_run(session, result, &swap);
+}
+
+void asi_direct_session_set_scaling(struct asi_direct_session *session,
+                                    uint8_t scaling_mode)
+{
+    if (session == NULL)
+        return;
+    session->scaling_mode = scaling_mode;
 }
 
 void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,

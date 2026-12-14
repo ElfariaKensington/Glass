@@ -454,6 +454,7 @@ struct asi_direct_session {
     uint8_t cursor_slot_valid;
     uint8_t cursor_hw_visible;
     uint8_t cursor_clear_pending;
+    uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
 };
 
@@ -520,6 +521,8 @@ int asi_direct_session_map_cursor_pages(struct asi_direct_session *session,
 void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,
                                        uint32_t slot,
                                        const struct asi_dcp_h17g_plane *plane);
+void asi_direct_session_set_scaling(struct asi_direct_session *session,
+                                    uint8_t scaling_mode);
 
 /* Serve the mailbox until D590 names result->swap_id or timeout_us passes.
  * OK when it completed, ERR_STATE when it did not. */

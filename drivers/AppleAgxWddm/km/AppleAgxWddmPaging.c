@@ -2111,9 +2111,12 @@ static NTSTATUS AgxwUpdatePageTable(
             enum agxw_paging_update_detail detail =
                 use64k ? AGXW_UPDATE_DETAIL_LEAF_64K
                        : AGXW_UPDATE_DETAIL_LEAF_4K;
+            LONG cur_detail = InterlockedCompareExchange(
+                &Adapter->PagingFailureDetail, 0, 0);
 
-            if (!use64k && InterlockedCompareExchange(
-                    &Adapter->PagingFailureDetail, 0, 0) >= 161) {
+            if ((!use64k && cur_detail >= 161) ||
+                cur_detail == (LONG)AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE ||
+                cur_detail == (LONG)AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE) {
                 return status;
             }
             return AgxwUpdateRefuse(Adapter, detail, status);
@@ -4895,6 +4898,54 @@ NTSTATUS AgxwBuildPagingBuffer(
         }
         status = AgxwUpdatePageTable(
             adapter, &pBuildPagingBuffer->UpdatePageTable);
+        if (status == STATUS_DEVICE_BUSY &&
+            InterlockedCompareExchange(
+                &adapter->PagingFailureDetail, 0, 0) ==
+                (LONG)AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE &&
+            pBuildPagingBuffer->UpdatePageTable.hAllocation != NULL) {
+            /* A direct primary still sits in DisplayScanoutSurfaces[] (e.g.
+             * during a resolution/mode switch or VidMm eviction). Ask the
+             * display worker to hand off scanout to the driver-owned inherited
+             * buffer if currently displayed, unmap it from DCP DART, and
+             * release its display references, then retry UPDATE_PAGE_TABLE. */
+            const ULONGLONG display_deadline =
+                KeQueryInterruptTime() +
+                (ULONGLONG)AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS * 10000u;
+
+            AgxwDisplayRevokeAllocationLocked(
+                adapter, pBuildPagingBuffer->UpdatePageTable.hAllocation);
+            AgxwDisplayRequestApertureRemoval(adapter);
+            (VOID)InterlockedIncrement(&adapter->PagingDisplayRemovals);
+            while (status == STATUS_DEVICE_BUSY &&
+                   InterlockedCompareExchange(
+                       &adapter->PagingFailureDetail, 0, 0) ==
+                       (LONG)AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE) {
+                if (KeQueryInterruptTime() >= display_deadline ||
+                    AgxwDisplayApertureRemovalState(adapter) == 3) {
+                    break;
+                }
+                AgxwPagingUnlock(adapter);
+                paging_lock_held = FALSE;
+                AgxwDisplayWaitApertureRemoval(adapter, -10000ll);
+                AgxwPagingLock(adapter);
+                paging_lock_held = TRUE;
+                if (!AgxwPagingAdapterReady(adapter)) {
+                    status = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+                status = AgxwPagingWalkedIdleWaitLocked(
+                    adapter, pBuildPagingBuffer->UpdatePageTable.hProcess,
+                    FALSE, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                    &paging_lock_held);
+                if (!NT_SUCCESS(status)) {
+                    break;
+                }
+                skipped_walked_wait = FALSE;
+                status = AgxwUpdatePageTable(
+                    adapter, &pBuildPagingBuffer->UpdatePageTable);
+            }
+            AgxwDisplayEndAllocationRevoke(adapter);
+        }
         if (status == STATUS_DEVICE_BUSY &&
             InterlockedCompareExchange(
                 &adapter->PagingFailureDetail, 0, 0) ==

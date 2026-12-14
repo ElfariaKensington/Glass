@@ -670,8 +670,12 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     if (Adapter->G17PrimaryWriteContract && allocation != NULL &&
         !AgxwStandardPrimary(allocation) &&
         (InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0 ||
-         (record != NULL && InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0)))
+         (record != NULL && InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail,
+            AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE);
         return STATUS_DEVICE_BUSY;
+    }
     if (!Plan->WasBound)
         return STATUS_SUCCESS;
     if (record == NULL)
@@ -6207,6 +6211,10 @@ BOOLEAN AgxwReferenceDisplayAllocation(
             (volatile LONG *)&allocation->DestroyPending, 0, 0) != 0) {
         return FALSE;
     }
+    if (InterlockedCompareExchangePointer(
+            &Adapter->DisplayRevokeAllocation, NULL, NULL) == allocation) {
+        return FALSE;
+    }
     /* dxgkrnl owns allocation/DDI serialization and guarantees hAllocation
      * remains live for the duration of SetVidPnSourceAddress. Publish our
      * additional retirement reference before queuing deferred scanout work;
@@ -6237,6 +6245,15 @@ ULONG AgxwDisplayAllocationStride(
     if (allocation == NULL || allocation->Width == 0u)
         return 0u;
     return agxw_alloc_pitch(allocation->Width, allocation->Plan.flags);
+}
+
+_Use_decl_annotations_
+HANDLE AgxwCanonicalAllocationHandle(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return NULL;
+    return (HANDLE)AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
 }
 
 _Use_decl_annotations_
@@ -7060,7 +7077,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
         uint64_t pitch, bytes;
         if (agxw_standard_desc_unpack(private_data->reserved, &width, &height, &format) != 0 ||
             width == 0 || height == 0 ||
-            (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8))
+            (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8 &&
+             format != D3DDDIFMT_A8B8G8R8))
             return STATUS_INVALID_PARAMETER;
         pitch = agxw_alloc_pitch(width, plan.flags);
         bytes = pitch * height;

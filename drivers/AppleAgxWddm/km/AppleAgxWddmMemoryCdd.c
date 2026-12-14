@@ -546,7 +546,8 @@ NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
              &Allocation->DisplayReferenceCount, 0, 0) <= 0) ||
         Allocation->Width == 0u || Allocation->Height == 0u ||
         (Allocation->Format != D3DDDIFMT_A8R8G8B8 &&
-         Allocation->Format != D3DDDIFMT_X8R8G8B8) ||
+         Allocation->Format != D3DDDIFMT_X8R8G8B8 &&
+         Allocation->Format != D3DDDIFMT_A8B8G8R8) ||
         Allocation->Plan.allocation_size == 0u ||
         Allocation->Plan.allocation_size > (uint64_t)MAXSIZE_T ||
         (Allocation->Plan.allocation_size &
@@ -933,7 +934,8 @@ static NTSTATUS AgxwCddAllocationReadyLocked(
         (RequirePrimary && !Allocation->Plan.primary) ||
         Allocation->Width == 0u || Allocation->Height == 0u ||
         (Allocation->Format != D3DDDIFMT_A8R8G8B8 &&
-         Allocation->Format != D3DDDIFMT_X8R8G8B8)) {
+         Allocation->Format != D3DDDIFMT_X8R8G8B8 &&
+         Allocation->Format != D3DDDIFMT_A8B8G8R8)) {
         return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
     }
     pitch = (uint64_t)agxw_alloc_pitch(
@@ -1999,14 +2001,17 @@ static BOOLEAN AgxwCddRectInside(
 static BOOLEAN AgxwCddFormatsByteCompatible(
     D3DDDIFORMAT SourceFormat, D3DDDIFORMAT DestinationFormat)
 {
-    /* CDD may pair an X8 shadow with the A8 shared primary it updates.  Both
-     * standard allocations are created by this miniport as packed BGRA32;
-     * scanout ignores the alpha byte, so this is a byte copy rather than a
-     * format conversion.  Keep every other format pair fail-closed. */
-    return (SourceFormat == D3DDDIFMT_A8R8G8B8 ||
-            SourceFormat == D3DDDIFMT_X8R8G8B8) &&
-           (DestinationFormat == D3DDDIFMT_A8R8G8B8 ||
-            DestinationFormat == D3DDDIFMT_X8R8G8B8);
+    /* CDD may pair an X8 shadow with the A8 shared primary it updates (both
+     * packed BGRA32; scanout ignores alpha), or pair two A8B8G8R8 (RGBA32)
+     * surfaces directly. Keep cross-channel BGRA<->RGBA and every other pair
+     * fail-closed so a byte copy never swaps R and B. */
+    BOOLEAN src_bgra = (SourceFormat == D3DDDIFMT_A8R8G8B8 ||
+                        SourceFormat == D3DDDIFMT_X8R8G8B8);
+    BOOLEAN dst_bgra = (DestinationFormat == D3DDDIFMT_A8R8G8B8 ||
+                        DestinationFormat == D3DDDIFMT_X8R8G8B8);
+    return (src_bgra && dst_bgra) ||
+           (SourceFormat == D3DDDIFMT_A8B8G8R8 &&
+            DestinationFormat == D3DDDIFMT_A8B8G8R8);
 }
 
 /*
@@ -7127,6 +7132,7 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
     NTSTATUS status;
     SIZE_T from, to;
     BOOLEAN fell_back = FALSE;
+    BOOLEAN swizzle_rb = (Allocation->Format == D3DDDIFMT_A8B8G8R8);
     status = AgxwCddWholePagesValidLocked(Adapter, aperture, Length);
     if (!NT_SUCCESS(status))
         return status;
@@ -7156,6 +7162,7 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
                 pool->SnapTarget = snapshot;
                 pool->SnapSrc = whole.Bytes;
                 pool->SnapPieceFrom = from;
+                pool->SnapSwizzleRb = swizzle_rb;
                 for (ULONG i = 0u; i < n_helpers; i++) {
                     SIZE_T s_from = from + (SIZE_T)(i + 1u) * slice_bytes;
                     SIZE_T s_to = (i + 1u == n_helpers) ? to : (s_from + slice_bytes);
@@ -7168,13 +7175,13 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
                 KeMemoryBarrier();
                 for (ULONG i = 0u; i < n_helpers; i++)
                     (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
-                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, c_to);
+                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, c_to, swizzle_rb);
                 (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
                                             KernelMode, FALSE, NULL);
             } else
 #endif
             {
-                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, to);
+                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, to, swizzle_rb);
             }
             AgxwCddUnmapSpan(NULL, &whole);
             continue;
@@ -7198,7 +7205,18 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
                 SIZE_T offset = at % NTASI_AGX_BO_UAT_PAGE_SIZE;
                 SIZE_T n = NTASI_AGX_BO_UAT_PAGE_SIZE - offset;
                 if (n > span.ByteCount - used) n = span.ByteCount - used;
-                RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, index) + offset, span.Bytes + used, n);
+                if (swizzle_rb) {
+                    PUCHAR dst_p = (PUCHAR)AgxwStandardSlotCpu(pool, snapshot, index) + offset;
+                    const UCHAR *src_p = span.Bytes + used;
+                    for (SIZE_T k = 0u; k + 4u <= n; k += 4u) {
+                        dst_p[k + 0u] = src_p[k + 2u];
+                        dst_p[k + 1u] = src_p[k + 1u];
+                        dst_p[k + 2u] = src_p[k + 0u];
+                        dst_p[k + 3u] = src_p[k + 3u];
+                    }
+                } else {
+                    RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, index) + offset, span.Bytes + used, n);
+                }
                 used += n;
             }
             done += span.ByteCount;
