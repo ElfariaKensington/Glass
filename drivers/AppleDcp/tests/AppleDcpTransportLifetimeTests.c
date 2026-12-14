@@ -143,6 +143,8 @@ static const struct ntasi_asc_ops asc_ops = {
     NULL,
     NULL,
     NULL,
+    NULL,
+    NULL,
 };
 
 static int rtkit_allocate_pages(

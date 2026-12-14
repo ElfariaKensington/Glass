@@ -97,7 +97,10 @@ enum asi_dcp_dcpep_runtime_status {
 /* A pushed command must either receive its ACK or poison the live command
  * channel within a bounded time. The display worker arms its wake for this
  * exact deadline, so a lost interrupt cannot leave CTX=CMD owned forever. */
-#define ASI_DCP_DCPEP_ASYNC_TIMEOUT_US UINT64_C(500000)
+/* Steady-state pushed commands (A407/A408) share DCP with login bursts,
+ * brightness updates, and video composition. A 2 s deadline avoids false
+ * runtime teardowns during scheduling/DCP stalls while keeping faults bounded. */
+#define ASI_DCP_DCPEP_ASYNC_TIMEOUT_US UINT64_C(2000000)
 #define ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u
 
 /*
@@ -201,6 +204,8 @@ struct asi_dcp_dcpep_runtime {
      * absolute, not relative; zero disables it (the default -- the IBOOT
      * path never arms it, so its timing is untouched).
      *
+     * A boot swap also shares this deadline across pushed A407 and A408
+     * and the D589 wait. A push snapshots it before the caller restores it.
      * The IOMFB bring-up chain arms this ONCE for the WHOLE A401..A411 chain
      * before its first call and clears it after.  Every call -- outer or
      * nested -- checks it on every wait iteration, message or silence, so no
