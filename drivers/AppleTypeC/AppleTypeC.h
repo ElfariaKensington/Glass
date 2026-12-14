@@ -44,6 +44,8 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        LastAceDataStatus;
     uint32_t        ReconfigCount;
     uint32_t        LastError;
+    uint32_t        ModeRetryCooldown;
+    uint32_t        LastFailedDesiredMode;
 
     /* T8142 DP Alt Mode state */
     BOOLEAN         DpAuxOn;
@@ -52,6 +54,9 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint8_t         DpActivePairs;
     uint32_t        DpLinkRateMbps;
     uint32_t        DpXbarState;
+    uint32_t        DpRegPclkStatus;
+    uint32_t        DpRegAuxPwr;
+    uint32_t        DpRegAuxCtrl;
 
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
@@ -89,6 +94,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFINTERRUPT    Interrupts[2];
     ULONG           InterruptObjCount;
     WDFWAITLOCK     Lock;
+    WDFWAITLOCK     DpLock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;

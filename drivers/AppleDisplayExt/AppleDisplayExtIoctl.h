@@ -17,7 +17,7 @@
 #define APPLE_DISPEXT_WIN32_DEVICE_NAME   "\\\\.\\AppleDisplayExt"
 #define APPLE_DISPEXT_WIN32_DEVICE_NAME_W L"\\\\.\\AppleDisplayExt"
 
-#define APPLE_DISPEXT_MAX_MODES           32u
+#define APPLE_DISPEXT_MAX_MODES           128u
 
 /* Driver state machine values */
 #define APPLE_DISPEXT_STATE_INIT          0u
