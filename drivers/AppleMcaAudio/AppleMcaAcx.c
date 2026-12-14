@@ -662,6 +662,78 @@ static NTSTATUS AppleMcaEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circ
 
 /* ---------------------------------------------------------- the circuit -- */
 
+typedef struct _NTASI_MCA_JACK_CONTEXT {
+    PNTASI_MCA_ADAPTER Adapter;
+    BOOLEAN Headphones;
+} NTASI_MCA_JACK_CONTEXT, *PNTASI_MCA_JACK_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_MCA_JACK_CONTEXT, AppleMcaGetJackContext)
+
+static NTSTATUS AppleMcaEvtJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
+{
+    PNTASI_MCA_JACK_CONTEXT ctx = AppleMcaGetJackContext(Jack);
+    PNTASI_MCA_ADAPTER adapter = ctx->Adapter;
+
+    *IsConnected = (BOOLEAN)(adapter->JackReady &&
+        (ctx->Headphones ? adapter->JackTipState == NTASI_CS42L84_PLUG :
+                          adapter->JackHeadsetType == NTASI_CS42L84_HS_HEADSET));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
+                               BOOLEAN Headphones, PVOID *OutJack)
+{
+    ACX_JACK_CONFIG config;
+    ACX_JACK_CALLBACKS callbacks;
+    ACXJACK jack;
+    PNTASI_MCA_JACK_CONTEXT ctx;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    NTSTATUS status;
+
+    ACX_JACK_CALLBACKS_INIT(&callbacks);
+    callbacks.EvtAcxJackRetrievePresenceState = AppleMcaEvtJackPresence;
+    ACX_JACK_CONFIG_INIT(&config);
+    /* The headphone pin is the only safe render endpoint on this board.
+     * Keep it enumerated across unplug. The codec still requires a real
+     * tip and verified speaker shutdown before unmuting. Mic detection
+     * remains dynamic because the shared codec cannot capture and render
+     * simultaneously. */
+    if (Headphones && Adapter->J316s) {
+        config.Flags = AcxJackConfigNoFlags;
+    } else {
+        config.Flags = AcxJackConfigJackDetection;
+        config.Callbacks = &callbacks;
+    }
+    config.Description.ChannelMapping = Headphones ?
+        SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT : SPEAKER_FRONT_CENTER;
+    config.Description.ConnectionType = AcxConnType3Point5mm;
+    config.Description.GeoLocation = AcxGeoLocLeft;
+    config.Description.GenLocation = AcxGenLocPrimaryBox;
+    config.Description.PortConnection = AcxPortConnJack;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_MCA_JACK_CONTEXT);
+    attributes.ParentObject = (ACXPIN)Pin;
+    status = AcxJackCreate((ACXPIN)Pin, &attributes, &config, &jack);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    ctx = AppleMcaGetJackContext(jack);
+    ctx->Adapter = Adapter;
+    ctx->Headphones = Headphones;
+    status = AcxPinAddJacks((ACXPIN)Pin, &jack, 1u);
+    if (NT_SUCCESS(status))
+        *OutJack = jack;
+    return status;
+}
+
+VOID AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (!Adapter->J316s && Adapter->AcxHeadphoneJack != NULL)
+        AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadphoneJack);
+    if (Adapter->AcxHeadsetMicJack != NULL)
+        AcxJackChangeStateNotification((ACXJACK)Adapter->AcxHeadsetMicJack);
+}
+
 NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter)
 {
     WDFDEVICE device = Adapter->Device;
@@ -737,6 +809,11 @@ NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter)
     status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[1]);
     if (!NT_SUCCESS(status))
         return status;
+    if (Adapter->J316s) {
+        status = AppleMcaAcxCreateJack(Adapter, pins[1], FALSE, &Adapter->AcxHeadsetMicJack);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     status = AcxCircuitAddPins(circuit, pins, NTASI_MCA_PIN_COUNT);
     if (!NT_SUCCESS(status))
