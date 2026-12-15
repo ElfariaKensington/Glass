@@ -204,6 +204,11 @@ struct asi_direct_session_ops {
      * sid_scanout (e.g. J313 where both dart-dcp and dart-disp0 use SID 0).
      * When NULL, the session falls back to invalidate(opaque, sid). */
     int (*invalidate_stream)(void *opaque, uint32_t stream, uint32_t sid);
+    /* Optional S2R hooks (NULL on non-S2R builds/boards). */
+    void (*cpu_write32)(void *opaque, uint32_t offset, uint32_t value);
+    int (*s2r_disp_dart_streams)(void *opaque, uint32_t on);
+    int (*s2r_power_down)(void *opaque);
+    int (*s2r_power_up)(void *opaque);
 };
 
 struct asi_direct_session_config {
@@ -337,6 +342,22 @@ struct asi_direct_session {
     uint8_t crashed;
     uint8_t serviceable; /* RTKit is up: service() may run */
     uint8_t stopped_early; /* config.last_step reached */
+    /* S2R DCP power-off / warm-restart state machine (T8142 / Linux PR 1941). */
+    enum asi_direct_s2r_state {
+        ASI_DIRECT_S2R_RUNNING = 0,      /* DCP CPU running, domains powered */
+        ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
+        ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
+        ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+    } s2r_state;
+    uint8_t s2r_d572_seen;
+    uint32_t s2r_d572_on;
+    uint32_t s2r_last_step;
+    int32_t s2r_last_status;
+    uint32_t s2r_suspends;
+    uint32_t s2r_resumes;
+    int32_t s2r_last_dcpep_status;
+    uint8_t s2r_534_failed; /* A534 OOB failed during resume, use in-band fallback */
+    uint32_t s2r_last_call_idx;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit
      * is up IS the crash (boots 77, 83, 85: last rx 0x116100070c4000, then
@@ -493,6 +514,11 @@ int asi_direct_session_service(struct asi_direct_session *session,
  * with status 0; the completion is waited for separately. */
 int asi_direct_session_blank(struct asi_direct_session *session,
                            struct asi_direct_swap_result *result);
+
+/* Full DCP S2R power-off and warm-restart (Linux PR 1941 dcp_s2r_suspend /
+ * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
+int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
+int asi_direct_session_s2r_resume(struct asi_direct_session *session);
 
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
