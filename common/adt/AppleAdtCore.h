@@ -83,6 +83,8 @@ typedef struct _APPLE_ADT_INFO {
     uint8_t Pad0;
     uint8_t WifiMac[6];
     uint8_t Pad1[2];
+
+    char TargetType[16];
 } APPLE_ADT_INFO;
 
 static __inline uint32_t
@@ -488,6 +490,21 @@ AppleAdtInfoCallback(
                      (AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp") ||
                       AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp0")));
 
+    if (depth == 0u && AppleAdtStrEq(pName, 32u, "target-type") && pSize > 0u &&
+        info->TargetType[0] == '\0') {
+        uint32_t out = 0u;
+        for (uint32_t i = 0u; i < pSize && out + 1u < sizeof(info->TargetType); ++i) {
+            uint8_t ch = val[i];
+            if (ch == 0u)
+                break;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (uint8_t)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                ch == '-' || ch == '_')
+                info->TargetType[out++] = (char)ch;
+        }
+        info->TargetType[out] = '\0';
+    }
     if (isChosen && pSize == 6u && (rawSize & 0x80000000u) == 0u) {
         uint8_t allZero = (uint8_t)(val[0] | val[1] | val[2] | val[3] | val[4] | val[5]);
         uint8_t allFf   = (uint8_t)(val[0] & val[1] & val[2] & val[3] & val[4] & val[5]);

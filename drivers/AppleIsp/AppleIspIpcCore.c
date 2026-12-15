@@ -394,7 +394,8 @@ void ntasi_isp_sm_classify(const struct ntasi_isp_message *req,
     out->want_mapping = out->is_log || out->is_buffer_return;
 }
 
-void ntasi_isp_sm_reply_allocated(struct ntasi_isp_message *rsp, uint64_t iova)
+void ntasi_isp_sm_reply_allocated_id(struct ntasi_isp_message *rsp, uint64_t iova,
+                                     uint32_t surface_id)
 {
     uint32_t i;
 
@@ -405,7 +406,12 @@ void ntasi_isp_sm_reply_allocated(struct ntasi_isp_message *rsp, uint64_t iova)
         rsp->arg[i] = 0u;
 
     rsp->arg[0] = iova | NTASI_ISP_IPC_FLAG_ACK;
-    /* arg2 is where macOS indexes surfaces; the reference leaves it zero. */
+    rsp->arg[2] = surface_id;
+}
+
+void ntasi_isp_sm_reply_allocated(struct ntasi_isp_message *rsp, uint64_t iova)
+{
+    ntasi_isp_sm_reply_allocated_id(rsp, iova, 0u);
 }
 
 void ntasi_isp_sm_reply_ack(struct ntasi_isp_message *rsp, uint64_t req_arg0)

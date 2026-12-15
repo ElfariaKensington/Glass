@@ -837,6 +837,7 @@ static NTSTATUS AppleIspDeviceAdd(_In_ PKSDEVICE Device)
     KeInitializeMutex(&device->CommandLock, 0);
     KeInitializeSpinLock(&device->StateLock);
     KeInitializeDpc(&device->Dpc, AppleIspDpc, device);
+    AppleIspAneInit(device);
 
     Device->Context = device;
     return STATUS_SUCCESS;
@@ -874,6 +875,8 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return status;
     }
     AppleIspAdvancePhase(device, NtasiIspPhaseResourcesMapped);
+
+    AppleIspAneReadPolicy(device, Device->PhysicalDeviceObject);
 
     if (device->Gsiv != 0) {
         RtlZeroMemory(&connect, sizeof(connect));
@@ -1052,6 +1055,7 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
         return;
 
     AppleIspTeardownRuntime(device);
+    AppleIspAneRelease(device);
 
     if (device->InterruptConnected) {
         RtlZeroMemory(&disconnect, sizeof(disconnect));
@@ -1478,6 +1482,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
             status = AppleIspDirectCommandSend(device, (ULONG)length, 0u);
             if (!NT_SUCCESS(status)) {
                 AppleIspDirectStreamHalt(device);
+                AppleIspAneStreamFailed(device);
                 AppleIspRecordFailure(device, status);
                 break;
             }
@@ -1488,10 +1493,12 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                 if (!NT_SUCCESS(status)) {
                     device->Streaming = TRUE;
                     AppleIspDirectStreamHalt(device);
+                    AppleIspAneStreamFailed(device);
                     AppleIspRecordFailure(device, status);
                     break;
                 }
             }
+            AppleIspAneStreamStarted(device);
         } else {
             status = AppleIspStreamSubmit(device);
             if (!NT_SUCCESS(status)) {
