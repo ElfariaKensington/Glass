@@ -59,6 +59,7 @@ typedef struct _APPLE_PEP_DOMAIN {
     ULONG MaxState;
     volatile LONG ThermalMaxState;
     ULONG LpmMaxState;              /* Energy Saver ceiling (MaxState = none) */
+    volatile LONG PowerCapState;    /* Closed-loop LPM package power budget cap */
     ULONG LastDesiredState;
     ULONG Members;
     volatile LONG CurrentState;
@@ -96,16 +97,19 @@ static HANDLE gEntryTrace = NULL;
 static HANDLE gLpmKey = NULL;   /* service key, kept open for the LowPower* values (gEntryTrace closes at DriverEntry's end) */
 
 /*
- * Low Power Mode = Windows Energy Saver. The ceiling is the machine's own CLPC
- * low-power frequency (ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max, MHz),
- * applied like macOS does: to the fastest cluster only. Combined with the
- * thermal cap (the lower one wins).
+ * Low Power Mode = Windows Energy Saver or Power Mode ("Best power efficiency").
+ * The static ceiling comes from ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max
+ * (applied to the fastest cluster only), and when pkg-lpm-power-target is present
+ * (e.g. 5000 mW on T8142), a closed-loop SMC package-power limiter dynamically
+ * trims P-cluster then E-cluster ceilings to stay within budget.
  */
 static volatile LONG gLowPowerActive = 0;
-static volatile LONG gLowPowerSource[2] = { 0, 0 };  /* [0] legacy, [1] energy saver */
+static volatile LONG gLowPowerSource[3] = { 0, 0, 0 };  /* [0] legacy, [1] energy saver, [2] power scheme */
 static volatile LONG gLowPowerToggles = 0;
 static ULONG gLowPowerCeilingMhz = 0;
-static PVOID gPowerSettingHandle[2] = { NULL, NULL };
+static ULONG gLowPowerTargetMw = 0;
+static volatile LONG gLowPowerPkgMw = 0;
+static PVOID gPowerSettingHandle[3] = { NULL, NULL, NULL };
 
 /*
  * Standby wake pacing. While the console display is off (Modern Standby, or the display idle
@@ -129,6 +133,13 @@ static const GUID kPowerSavingStatus = {
 };
 static const GUID kEnergySaverStatus = {
     0x550e8400u, 0xe29bu, 0x41d4u, { 0xa7u, 0x16u, 0x44u, 0x66u, 0x55u, 0x44u, 0x00u, 0x00u }
+};
+/* wdm.h GUID_POWERSCHEME_PERSONALITY & GUID_MAX_POWER_SAVINGS */
+static const GUID kPowerSchemePersonality = {
+    0x245d8541u, 0x3943u, 0x4422u, { 0xb0u, 0x25u, 0x13u, 0xa7u, 0x84u, 0xf6u, 0x79u, 0xb7u }
+};
+static const GUID kMaxPowerSavings = {
+    0xa1841308u, 0x3541u, 0x4fabu, { 0xbcu, 0x81u, 0xf7u, 0x15u, 0x56u, 0xf2u, 0x0bu, 0x4au }
 };
 
 static ULONGLONG
@@ -242,6 +253,9 @@ DetectSocProfileFromAdt(VOID)
 
 typedef struct _LPM_ADT_QUERY {
     uint32_t Mhz;
+    uint32_t TargetMw;
+    BOOLEAN  FoundMhz;
+    BOOLEAN  FoundTarget;
 } LPM_ADT_QUERY;
 
 static int
@@ -253,33 +267,45 @@ LpmAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
 
     UNREFERENCED_PARAMETER(PropRawSize);
     if (Depth == 3u && PropSize >= 4u &&
-        AppleAdtStrEq(PropName, 32u, "cpu-low-power-frequency-max") &&
         AppleAdtStrEq(Path[1], PathLen[1], "arm-io") &&
         AppleAdtStrEq(Path[2], PathLen[2], "pmgr") &&
         AppleAdtStrEq(Path[3], PathLen[3], "clpc")) {
-        q->Mhz = AppleAdtRd32(PropVal);
-        return 0;
+        if (AppleAdtStrEq(PropName, 32u, "cpu-low-power-frequency-max")) {
+            q->Mhz = AppleAdtRd32(PropVal);
+            q->FoundMhz = TRUE;
+        } else if (AppleAdtStrEq(PropName, 32u, "pkg-lpm-power-target")) {
+            q->TargetMw = AppleAdtRd32(PropVal);
+            q->FoundTarget = TRUE;
+        }
+        if (q->FoundMhz && q->FoundTarget)
+            return 0;
     }
     return 1;
 }
 
-/* 0 when the machine has no low-power ceiling (Energy Saver then changes nothing here). */
-static ULONG
-ReadLowPowerCeilingMhzFromAdt(VOID)
+/* Read machine CLPC LPM parameters from the live ADT. */
+static VOID
+ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
 {
     PHYSICAL_ADDRESS pa;
     const uint8_t *adt;
     uint32_t bytes;
-    LPM_ADT_QUERY q = { 0u };
+    LPM_ADT_QUERY q;
 
+    RtlZeroMemory(&q, sizeof(q));
+    *OutMhz = 0u;
+    *OutTargetMw = 0u;
     bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
     pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
     adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
     if (adt == NULL)
-        return 0u;
+        return;
     (VOID)AppleAdtWalkProps(adt, bytes, LpmAdtCallback, &q);
     MmUnmapIoSpace((PVOID)adt, bytes);
-    return (q.Mhz >= 300u && q.Mhz < 100000u) ? (ULONG)q.Mhz : 0u;
+    if (q.Mhz >= 300u && q.Mhz < 100000u)
+        *OutMhz = (ULONG)q.Mhz;
+    if (q.TargetMw >= 1000u && q.TargetMw <= 100000u)
+        *OutTargetMw = (ULONG)q.TargetMw;
 }
 
 static ULONGLONG
@@ -412,7 +438,7 @@ ReadDomainCurrentState(ULONG DomainIndex)
     return (ULONG)InterlockedCompareExchange(&d->CurrentState, 0, 0);
 }
 
-/* The state ceiling in force: thermal cap, and the Energy Saver ceiling while it is on. */
+/* The state ceiling in force: thermal cap, static LPM ceiling, and dynamic LPM power budget cap. */
 static ULONG
 DomainCapState(ULONG DomainIndex)
 {
@@ -421,9 +447,13 @@ DomainCapState(ULONG DomainIndex)
 
     if (cap < d->MinState || cap > d->MaxState)
         cap = d->MaxState;
-    if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0 &&
-        d->LpmMaxState >= d->MinState && d->LpmMaxState < cap)
-        cap = d->LpmMaxState;
+    if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0) {
+        ULONG pcap = (ULONG)InterlockedCompareExchange(&d->PowerCapState, 0, 0);
+        if (d->LpmMaxState >= d->MinState && d->LpmMaxState < cap)
+            cap = d->LpmMaxState;
+        if (pcap >= d->MinState && pcap <= d->MaxState && pcap < cap)
+            cap = pcap;
+    }
     return cap;
 }
 
@@ -890,6 +920,24 @@ SmcReadTempDeciC(
     return AppleCpuFreqSmcFloatBitsToDeciC(bits, OutDeciC) ? TRUE : FALSE;
 }
 
+/* Read an IEEE-754 float Watt SMC key (e.g. PSTR/PPSM) as integer milliwatts. */
+static BOOLEAN
+SmcReadPowerMw(
+    PFILE_OBJECT FileObj,
+    PDEVICE_OBJECT DevObj,
+    const char Key[4],
+    ULONG *OutMw)
+{
+    int32_t deciWatts = 0;
+
+    if (!SmcReadTempDeciC(FileObj, DevObj, Key, &deciWatts))
+        return FALSE;
+    if (deciWatts < 0)
+        deciWatts = 0;
+    *OutMw = (ULONG)deciWatts * 100u;
+    return TRUE;
+}
+
 static VOID
 ThermalMonitorThread(PVOID Context)
 {
@@ -992,14 +1040,75 @@ ThermalMonitorThread(PVOID Context)
                                         (LONG)gThermal.MaxState[i]);
                     ReapplyDomainCap(i, prevCap);
                 }
+
+                /* Closed-loop LPM package power limiter (matches Linux CLPC 5 W loop). */
+                {
+                    ULONG pkgMw = 0u;
+                    BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
+                    if (SmcReadPowerMw(smcFile, smcDev, "PPSM", &pkgMw) ||
+                        SmcReadPowerMw(smcFile, smcDev, "PSTR", &pkgMw)) {
+                        InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
+                    }
+                    if (lpmOn && gLowPowerTargetMw > 0u && pkgMw > 0u) {
+                        ULONG loThresh = (gLowPowerTargetMw * 90u) / 100u;
+                        ULONG hiDom = (gProfile->DomainCount > 1u) ? (gProfile->DomainCount - 1u) : 0u;
+                        if (pkgMw > gLowPowerTargetMw) {
+                            /* Step down P-cluster first, then E-cluster if P is already at MinState. */
+                            ULONG dIdx = hiDom;
+                            ULONG curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
+                            if (curCap <= gDomains[dIdx].MinState && dIdx > 0u) {
+                                dIdx = 0u;
+                                curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
+                            }
+                            if (curCap > gDomains[dIdx].MinState) {
+                                ULONG prevCap = DomainCapState(dIdx);
+                                ULONG nextCap = curCap - 1u;
+                                while (nextCap > gDomains[dIdx].MinState &&
+                                       (gProfile->Domains[dIdx].SkipStateMask & (1u << nextCap)) != 0u)
+                                    nextCap--;
+                                InterlockedExchange(&gDomains[dIdx].PowerCapState, (LONG)nextCap);
+                                ReapplyDomainCap(dIdx, prevCap);
+                            }
+                        } else if (pkgMw < loThresh) {
+                            /* Recover E-cluster first, then P-cluster back up to LpmMaxState. */
+                            ULONG dIdx = 0u;
+                            ULONG ceiling = gDomains[0].LpmMaxState;
+                            ULONG curCap = (ULONG)InterlockedCompareExchange(&gDomains[0].PowerCapState, 0, 0);
+                            if (curCap >= ceiling && hiDom > 0u) {
+                                dIdx = hiDom;
+                                ceiling = gDomains[dIdx].LpmMaxState;
+                                curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
+                            }
+                            if (curCap < ceiling) {
+                                ULONG prevCap = DomainCapState(dIdx);
+                                ULONG nextCap = curCap + 1u;
+                                while (nextCap < ceiling &&
+                                       (gProfile->Domains[dIdx].SkipStateMask & (1u << nextCap)) != 0u)
+                                    nextCap++;
+                                InterlockedExchange(&gDomains[dIdx].PowerCapState, (LONG)nextCap);
+                                ReapplyDomainCap(dIdx, prevCap);
+                            }
+                        }
+                    } else if (!lpmOn) {
+                        for (i = 0; i < gProfile->DomainCount; i++) {
+                            ULONG curCap = (ULONG)InterlockedCompareExchange(&gDomains[i].PowerCapState, 0, 0);
+                            if (curCap != gDomains[i].MaxState) {
+                                ULONG prevCap = DomainCapState(i);
+                                InterlockedExchange(&gDomains[i].PowerCapState, (LONG)gDomains[i].MaxState);
+                                ReapplyDomainCap(i, prevCap);
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        /* Poll every 250 ms while die is warm or throttled to react before HW
-         * emergency thermal clamping; stay at 1 s cadence when cool/idle. */
-        delay.QuadPart = (gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
-                             ? (-250LL * 10000LL)
-                             : (-1000LL * 10000LL);
+        /* Poll every 200-250 ms while LPM power budget or thermal clamp is active; 1 s when idle. */
+        delay.QuadPart = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0 && gLowPowerTargetMw > 0u)
+                             ? (-200LL * 10000LL)
+                             : ((gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
+                                    ? (-250LL * 10000LL)
+                                    : (-1000LL * 10000LL));
         (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive, KernelMode,
                                     FALSE, &delay);
     }
@@ -1125,6 +1234,12 @@ LowPowerTrace(VOID)
     }
     RtlInitUnicodeString(&name, L"LowPowerCapMhz");   /* the capped cluster's ceiling in force now */
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = gLowPowerTargetMw;
+    RtlInitUnicodeString(&name, L"LowPowerTargetMw");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (ULONG)InterlockedCompareExchange(&gLowPowerPkgMw, 0, 0);
+    RtlInitUnicodeString(&name, L"LowPowerPkgMw");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
 }
 
 /* PASSIVE_LEVEL; called once at registration with the current value, then on every change. */
@@ -1138,13 +1253,18 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     ULONG i;
 
     UNREFERENCED_PARAMETER(SettingGuid);
-    if (src > 1u)
+    if (src > 2u)
         return STATUS_SUCCESS;
-    if (Value != NULL && ValueLength >= sizeof(ULONG))
+    if (src == 2u) {
+        if (Value != NULL && ValueLength >= sizeof(GUID))
+            on = (RtlCompareMemory(Value, &kMaxPowerSavings, sizeof(GUID)) == sizeof(GUID)) ? 1u : 0u;
+    } else if (Value != NULL && ValueLength >= sizeof(ULONG)) {
         on = (*(const ULONG *)Value != 0u) ? 1u : 0u;   /* ENERGY_SAVER_STANDARD/HIGH_SAVINGS or legacy 1 */
+    }
     InterlockedExchange(&gLowPowerSource[src], (LONG)on);
     active = (InterlockedCompareExchange(&gLowPowerSource[0], 0, 0) |
-              InterlockedCompareExchange(&gLowPowerSource[1], 0, 0)) ? 1 : 0;
+              InterlockedCompareExchange(&gLowPowerSource[1], 0, 0) |
+              InterlockedCompareExchange(&gLowPowerSource[2], 0, 0)) ? 1 : 0;
     if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) == active) {
         LowPowerTrace();
         return STATUS_SUCCESS;
@@ -1152,6 +1272,13 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     for (i = 0; i < gProfile->DomainCount; i++)
         prevCap[i] = DomainCapState(i);
     InterlockedExchange(&gLowPowerActive, active);
+    if (active == 0) {
+        for (i = 0; i < gProfile->DomainCount; i++)
+            InterlockedExchange(&gDomains[i].PowerCapState, (LONG)gDomains[i].MaxState);
+    } else {
+        for (i = 0; i < gProfile->DomainCount; i++)
+            InterlockedExchange(&gDomains[i].PowerCapState, (LONG)gDomains[i].LpmMaxState);
+    }
     InterlockedIncrement(&gLowPowerToggles);
     for (i = 0; i < gProfile->DomainCount; i++)
         ReapplyDomainCap(i, prevCap[i]);
@@ -1252,7 +1379,7 @@ SetupLowPowerCeiling(VOID)
             fastest = i;
         }
     }
-    gLowPowerCeilingMhz = ReadLowPowerCeilingMhzFromAdt();
+    ReadLowPowerParamsFromAdt(&gLowPowerCeilingMhz, &gLowPowerTargetMw);
     if (gLowPowerCeilingMhz == 0u || gLowPowerCeilingMhz >= fastestMhz)
         return;
     for (s = gDomains[fastest].MaxState; s > gDomains[fastest].MinState; s--) {
@@ -1280,6 +1407,9 @@ RegisterEnergySaver(PDEVICE_OBJECT DevObj)
     (VOID)PoRegisterPowerSettingCallback(DevObj, &kEnergySaverStatus,
                                          EnergySaverCallback, (PVOID)(ULONG_PTR)1u,
                                          &gPowerSettingHandle[1]);
+    (VOID)PoRegisterPowerSettingCallback(DevObj, &kPowerSchemePersonality,
+                                         EnergySaverCallback, (PVOID)(ULONG_PTR)2u,
+                                         &gPowerSettingHandle[2]);
     LowPowerTrace();
 }
 
@@ -1342,6 +1472,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         gDomains[i].MaxState = desc->MaxState;
         gDomains[i].ThermalMaxState = (LONG)desc->MaxState;
         gDomains[i].LpmMaxState = desc->MaxState;
+        gDomains[i].PowerCapState = (LONG)desc->MaxState;
         gDomains[i].Members = desc->Members;
         gDomains[i].Faulted = 0;
         gDomains[i].LastStatus = STATUS_SUCCESS;
