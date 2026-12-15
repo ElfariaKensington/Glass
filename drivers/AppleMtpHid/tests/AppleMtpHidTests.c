@@ -1249,12 +1249,44 @@ TestKeyboardFnTranslation(void)
     assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
            APPLE_KBD_CONS_VOL_DEC);
 
-    /* Rollover error report passes through verbatim. */
+    /* Rollover error report passes through verbatim while tracking Fn/Globe edges. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
     memset(r, 0, sizeof(r));
     r[0] = 0x01U;
     memset(&r[3], 0x01U, 6U);
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
     assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 1U);
+
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
+
+    /* Releasing a previously held Fn during rollover emits Globe release immediately. */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[1] == 1U);
+    memset(&r[3], 0x01U, 6U);
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
 }
 
 static void

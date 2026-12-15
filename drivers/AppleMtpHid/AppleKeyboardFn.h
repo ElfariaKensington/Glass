@@ -17,8 +17,10 @@
 
 #define APPLE_KBD_FN_REPORT_ID_KEYBOARD     0x01U
 #define APPLE_KBD_FN_REPORT_ID_CONSUMER     0x53U
+#define APPLE_KBD_FN_REPORT_ID_GLOBE        0x54U
 #define APPLE_KBD_FN_KEYBOARD_REPORT_LEN    10U
 #define APPLE_KBD_FN_CONSUMER_REPORT_LEN    3U
+#define APPLE_KBD_FN_GLOBE_REPORT_LEN       2U
 #define APPLE_KBD_FN_BYTE_MASK              0x02U
 
 #define APPLE_KBD_FN_FKEY_COUNT             12U
@@ -52,6 +54,7 @@ typedef struct _APPLE_KBD_FN_STATE {
     uint16_t LastConsumerMask;
     uint8_t KblDownHeld;
     uint8_t KblUpHeld;
+    uint8_t LastFnHeld;
 } APPLE_KBD_FN_STATE;
 
 typedef struct _APPLE_KBD_FN_OUTPUT {
@@ -59,6 +62,8 @@ typedef struct _APPLE_KBD_FN_OUTPUT {
     size_t KeyboardReportLength;
     int EmitConsumer;
     uint8_t ConsumerReport[APPLE_KBD_FN_CONSUMER_REPORT_LEN];
+    int EmitGlobe;
+    uint8_t GlobeReport[APPLE_KBD_FN_GLOBE_REPORT_LEN];
     int KblStepDelta;   /* -1 on F5 press edge, +1 on F6 press edge, else 0 */
     int KblRepeatDir;   /* -1 while F5 held, +1 while F6 held, else 0 */
 } APPLE_KBD_FN_OUTPUT;
