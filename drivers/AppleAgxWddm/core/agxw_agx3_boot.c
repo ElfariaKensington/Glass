@@ -156,7 +156,9 @@ static uint32_t layout_class(const struct agxw_g17_boot *b)
 #define COMMON26(b) (agxw_g17_profile_is_common26((b)->profile))
 #define M5_GRAPH(b) (agxw_g17_profile_is_m5_graph((b)->profile))
 #define IS_26B123_FAMILY(b) (COMMON26(b) || M5_GRAPH(b))
-#define HAS_FW_LOG(b) ((b)->profile == AGXW_G17_PROFILE_26B123 || (b)->profile == AGXW_G17_PROFILE_J704_26B123)
+#define HAS_FW_LOG(b)                                                                              \
+    ((b)->profile == AGXW_G17_PROFILE_26B123 || (b)->profile == AGXW_G17_PROFILE_J704_26B123 ||    \
+     (b)->profile == AGXW_G17_PROFILE_26C62 || (b)->profile == AGXW_G17_PROFILE_J704_26C62)
 
 static const uint32_t counter_offsets_by_layout[3][AGXW_G17_ROLES][3] = {
     {{0x300u, 0x310u, 0x320u}, {0x1773c0u, 0x1773d0u, 0x1773e0u}}, /* 25G76 */
@@ -889,13 +891,15 @@ static int admit(struct agxw_g17_boot *b)
         AGXW_G17_DATA_SIZE_GFX, AGXW_G17_DATA_SIZE_GFX1};
 
     /* Select board / firmware layout profile from config flags and DATA sizes.
-     * J813 keeps exact 25G76 / 26B123 DATA size gating; J700 (T8140 G17P),
+     * J813 keeps exact 25G76 / 26B123 / 26C62 DATA size gating; J700 (T8140 G17P),
      * J704 (T8142 13-OPP), and T6050 (M5 Pro/Max/Ultra M5_GRAPH) admit their
-     * 26B123 layouts. */
+     * 26B123 (27.2) and 26C62 (27.3) layouts. */
     b->profile = AGXW_G17_PROFILE_25G76;
     if (b->config.g17p_regs != 0u)
     {
-        b->profile = AGXW_G17_PROFILE_J700_26B123;
+        int is_27_3 = (b->config.fw_v27_3 != 0u) ||
+                      (g[AGXW_G17_REGION_DATA_GFX].size == AGXW_G17_DATA_SIZE_J700_GFX_26C62);
+        b->profile = is_27_3 ? AGXW_G17_PROFILE_J700_26C62 : AGXW_G17_PROFILE_J700_26B123;
         if (g[AGXW_G17_REGION_DATA_GFX].size >= PAGE &&
             g[AGXW_G17_REGION_DATA_GFX1].size >= PAGE)
         {
@@ -905,12 +909,13 @@ static int admit(struct agxw_g17_boot *b)
     }
     else if (b->config.m5_graph != 0u)
     {
+        int is_27_3 = b->config.fw_v27_3 != 0u;
         if (b->config.chip_variant == 'D' || b->config.chip_variant == 6u)
-            b->profile = AGXW_G17_PROFILE_J775D_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J775D_26C62 : AGXW_G17_PROFILE_J775D_26B123;
         else if (b->config.chip_variant == 'C' || b->config.chip_variant == 4u)
-            b->profile = AGXW_G17_PROFILE_J716C_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J716C_26C62 : AGXW_G17_PROFILE_J716C_26B123;
         else
-            b->profile = AGXW_G17_PROFILE_J714_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J714_26C62 : AGXW_G17_PROFILE_J714_26B123;
         if (g[AGXW_G17_REGION_DATA_GFX].size >= PAGE &&
             g[AGXW_G17_REGION_DATA_GFX1].size >= PAGE)
         {
@@ -918,11 +923,22 @@ static int admit(struct agxw_g17_boot *b)
             minimum[AGXW_G17_REGION_DATA_GFX1] = g[AGXW_G17_REGION_DATA_GFX1].size;
         }
     }
+    else if (g[AGXW_G17_REGION_DATA_GFX].size == AGXW_G17_DATA_SIZE_GFX_26C62 &&
+             g[AGXW_G17_REGION_DATA_GFX1].size == AGXW_G17_DATA_SIZE_GFX1_26C62)
+    {
+        b->profile = b->config.board_j704 != 0u ? AGXW_G17_PROFILE_J704_26C62
+                                                : AGXW_G17_PROFILE_26C62;
+        minimum[AGXW_G17_REGION_DATA_GFX] = AGXW_G17_DATA_SIZE_GFX_26C62;
+        minimum[AGXW_G17_REGION_DATA_GFX1] = AGXW_G17_DATA_SIZE_GFX1_26C62;
+    }
     else if (g[AGXW_G17_REGION_DATA_GFX].size == AGXW_G17_DATA_SIZE_GFX_26B123 &&
              g[AGXW_G17_REGION_DATA_GFX1].size == AGXW_G17_DATA_SIZE_GFX1_26B123)
     {
-        b->profile = b->config.board_j704 != 0u ? AGXW_G17_PROFILE_J704_26B123
-                                                : AGXW_G17_PROFILE_26B123;
+        b->profile = b->config.board_j704 != 0u
+                         ? (b->config.fw_v27_3 != 0u ? AGXW_G17_PROFILE_J704_26C62
+                                                     : AGXW_G17_PROFILE_J704_26B123)
+                         : (b->config.fw_v27_3 != 0u ? AGXW_G17_PROFILE_26C62
+                                                     : AGXW_G17_PROFILE_26B123);
         minimum[AGXW_G17_REGION_DATA_GFX] = AGXW_G17_DATA_SIZE_GFX_26B123;
         minimum[AGXW_G17_REGION_DATA_GFX1] = AGXW_G17_DATA_SIZE_GFX1_26B123;
     }
@@ -1114,12 +1130,13 @@ static int identity(struct agxw_g17_boot *b)
     {
         if (family != 0x0bu || cores != 10u)
             return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)version << 32) | counts);
+        int is_27_3 = agxw_g17_profile_is_26c62(b->profile);
         if (variant == 0x03u && dies == 1u && clusters == 2u && total >= 1u && total <= 20u)
-            b->profile = AGXW_G17_PROFILE_J714_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J714_26C62 : AGXW_G17_PROFILE_J714_26B123;
         else if (variant == 0x04u && dies == 1u && clusters == 4u && total >= 1u && total <= 40u)
-            b->profile = AGXW_G17_PROFILE_J716C_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J716C_26C62 : AGXW_G17_PROFILE_J716C_26B123;
         else if (variant == 0x06u && dies == 2u && clusters == 8u && total >= 1u && total <= 80u)
-            b->profile = AGXW_G17_PROFILE_J775D_26B123;
+            b->profile = is_27_3 ? AGXW_G17_PROFILE_J775D_26C62 : AGXW_G17_PROFILE_J775D_26B123;
         else
             return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)version << 32) | counts);
     }

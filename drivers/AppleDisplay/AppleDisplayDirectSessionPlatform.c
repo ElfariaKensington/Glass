@@ -174,6 +174,14 @@ static uint64_t J813sNowUsAnyIrql(VOID)
     }
 }
 
+static volatile LONG J813sProtoOverride = ASI_DCP_PROTO_OVERRIDE_NONE;
+
+VOID AppleDisplayDirectSetFirmwareProtoOverride(_In_ uint32_t ProtoOverride)
+{
+    if (ProtoOverride <= ASI_DCP_PROTO_OVERRIDE_V27_3)
+        (VOID)InterlockedExchange(&J813sProtoOverride, (LONG)ProtoOverride);
+}
+
 static ULONG J813sIrqRingDepth(VOID)
 {
     ULONG head = (ULONG)InterlockedCompareExchange(&J813sIrq.Head, 0, 0);
@@ -2781,6 +2789,8 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             (Probe->fb_status == ASI_DIRECT_OK && Probe->fb_length != 0)
                 ? Probe->fb_length
                 : (uint64_t)Board->panel_stride * Board->panel_height;
+        Config.proto_override =
+            (uint32_t)InterlockedCompareExchange(&J813sProtoOverride, 0, 0);
         Config.poll_limit = J813S_POLL_LIMIT;
         Config.last_step = Arm == ASI_DIRECT_GATE_ARM_B ? ASI_DIRECT_STEP_POWER : 0;
         struct asi_direct_session_ops SessionOps = J813sOps;
@@ -4202,7 +4212,9 @@ NTSTATUS AppleDisplayDirectScanoutCaps(struct apple_display_scanout_caps_v3 *Cap
     Caps->format = APPLE_DISPLAY_FMT_BGRA8888;
     Caps->dart_page_size = J813S_PAGE;
     Caps->supports_surface_switch = 1;
-    if (Run->C.Board != NULL && Run->C.Board->proto == ASI_DCP_PROTO_V27_2) {
+    if (Run->Session != NULL &&
+        (Run->Session->proto == ASI_DCP_PROTO_V27_2 ||
+         Run->Session->proto == ASI_DCP_PROTO_V27_3)) {
         Caps->completion_source = AppleDisplayDirectIrqActive()
                                       ? APPLE_DISPLAY_COMPLETION_V27_D594_IRQ
                                       : APPLE_DISPLAY_COMPLETION_V27_D594_POLLED;

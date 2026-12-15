@@ -68,10 +68,14 @@ extern "C" {
 #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
 #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
 #define AGXW_G17_CRASH_LOG_OFFSET UINT64_C(0xa0000)
-/* GPU firmware 26B123 (common26, macOS 27.2 layout), measured by the loader
- * and gated by the UEFI before it publishes these DATA sizes. */
+/* GPU firmware 26B123 (common26, macOS 27.2 layout) and 26C60/26C62 (macOS 27.3
+ * layout, where GFX1 __DATA grew by 1 page to 0xb8000 and J700 G17P GFX __DATA
+ * grew by 1 page to 0xc4000), measured by the loader and gated by UEFI. */
 #define AGXW_G17_DATA_SIZE_GFX_26B123 UINT64_C(0xc0000)
 #define AGXW_G17_DATA_SIZE_GFX1_26B123 UINT64_C(0xb4000)
+#define AGXW_G17_DATA_SIZE_GFX_26C62 UINT64_C(0xc0000)
+#define AGXW_G17_DATA_SIZE_GFX1_26C62 UINT64_C(0xb8000)
+#define AGXW_G17_DATA_SIZE_J700_GFX_26C62 UINT64_C(0xc4000)
 #define AGXW_G17_CRASH_LOG_SIZE UINT64_C(0x8000)
 
 /* Minimum region sizes (mmu.rs). */
@@ -269,7 +273,57 @@ struct agxw_g17_boot_config {
     uint32_t g17p_regs;
     uint32_t m5_graph;
     uint32_t board_j704;
+    /* Nonzero selects macOS 27.3 (26C60/26C62, RTKit-3514.60.8+) firmware InitData
+     * ABI (bumped ROOT ver_info + 4-byte forced-idle timeout slot in HwDataA).
+     * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
+     * DATA segment sizes on G17G/G17P/G18G. */
+    uint32_t fw_v27_3;
 };
+
+/* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
+ * image-info header in any Apple AGX firmware __TEXT carveout. Returns 1 for
+ * 27.3+, 0 otherwise. WDK-free and strict-alignment safe. */
+static inline uint32_t agxw_g17_fw_text_is_v27_3(const uint8_t *text, uint64_t size)
+{
+    uint32_t magic, ver, rtk_off;
+    uint64_t max_scan, i;
+
+    if (text == NULL || size < 0x210u)
+        return 0u;
+    magic = (uint32_t)text[0x204] | ((uint32_t)text[0x205] << 8) |
+            ((uint32_t)text[0x206] << 16) | ((uint32_t)text[0x207] << 24);
+    ver = (uint32_t)text[0x208] | ((uint32_t)text[0x209] << 8) |
+          ((uint32_t)text[0x20a] << 16) | ((uint32_t)text[0x20b] << 24);
+    rtk_off = (uint32_t)text[0x20c] | ((uint32_t)text[0x20d] << 8) |
+              ((uint32_t)text[0x20e] << 16) | ((uint32_t)text[0x20f] << 24);
+    if (magic != UINT32_C(0x64697575) || ver != 5u || (uint64_t)rtk_off >= size)
+        return 0u;
+
+    max_scan = size - (uint64_t)rtk_off;
+    if (max_scan > 128u)
+        max_scan = 128u;
+    for (i = 0u; i + 7u < max_scan && text[rtk_off + i] != 0u; i++) {
+        if (text[rtk_off + i] == (uint8_t)'-' &&
+            text[rtk_off + i + 1u] == (uint8_t)'3' &&
+            text[rtk_off + i + 2u] == (uint8_t)'5' &&
+            text[rtk_off + i + 3u] == (uint8_t)'1' &&
+            text[rtk_off + i + 4u] == (uint8_t)'4' &&
+            text[rtk_off + i + 5u] == (uint8_t)'.') {
+            uint32_t minor = 0u;
+            uint64_t j = i + 6u;
+            if (j >= max_scan || text[rtk_off + j] < (uint8_t)'0' ||
+                text[rtk_off + j] > (uint8_t)'9')
+                return 0u;
+            while (j < max_scan && text[rtk_off + j] >= (uint8_t)'0' &&
+                   text[rtk_off + j] <= (uint8_t)'9') {
+                minor = minor * 10u + (uint32_t)(text[rtk_off + j] - (uint8_t)'0');
+                j++;
+            }
+            return minor >= 60u ? 1u : 0u;
+        }
+    }
+    return 0u;
+}
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
  * ops.counter from each wait's own origin; the iteration backstop (100 times

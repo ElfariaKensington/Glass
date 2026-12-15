@@ -154,7 +154,8 @@ struct asi_dcp_h17g_client {
     uint64_t clock_hz;
     uint64_t clocks_hz[2];
     uint32_t clock_count;
-    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2 (27.2) */
+    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2/V27.3 (27.x) */
+    uint8_t proto_v27_3; /* 1 = V27.3 (26C60/26C62: A521..A542 shifted +1) */
     uint8_t dfb_compression_valid;
     uint8_t dfb_format_valid;
     uint32_t dfb_compression;
@@ -232,6 +233,16 @@ int asi_dcp_h17g_client_init(
  * tags, v27 callback numbering (D120/D586/D594/D451 0x14/D452-453 lifecycle),
  * indexed provider clocks, explicit D411 reg_count and D003 bw_scratch. */
 int asi_dcp_h17g_client_init_v27_2(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size);
+
+/* Firmware 27.3 (26C60/26C62): same v27 callback numbering as 27.2, with
+ * A521..A542 shifted +1 (A526/A529/A534/A535/A536/A538/A540). */
+int asi_dcp_h17g_client_init_v27_3(
     struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
     void *opaque,
     const struct asi_dcp_h17g_window *regs, uint32_t reg_count,

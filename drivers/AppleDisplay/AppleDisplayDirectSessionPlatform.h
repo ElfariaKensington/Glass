@@ -76,6 +76,11 @@ NTSTATUS AppleDisplayDirectCrashlogDumpEx(
     _In_ const struct asi_dcp_board_config *Board,
     _In_ const struct asi_direct_probe_result *Probe);
 
+/* Optional DCP firmware protocol override set by unified GPU startup once it
+ * classifies the booted macOS stub (enum asi_dcp_proto_override: 0 = board
+ * default, 2 = v27.2, 3 = v27.3). */
+VOID AppleDisplayDirectSetFirmwareProtoOverride(_In_ uint32_t ProtoOverride);
+
 NTSTATUS AppleDisplayDirectOwnerStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
     _In_ const struct asi_direct_probe_result *Probe);

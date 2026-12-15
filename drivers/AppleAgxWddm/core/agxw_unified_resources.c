@@ -116,10 +116,14 @@ int agxw_unified_resources_with_pool(
     memset(&result, 0, sizeof(result));
     memset(&local_pool, 0, sizeof(local_pool));
     /* The DATA pair names the firmware layout, as in the G17 boot admission
-     * (agxw_agx3_boot.c admit): 25G76, or 26B123 when both DATA windows have
-     * that build's exact sizes. Any other pair is refused below. */
-    if (memory[7].length == AGXW_G17_DATA_SIZE_GFX_26B123 &&
-        memory[8].length == AGXW_G17_DATA_SIZE_GFX1_26B123) {
+     * (agxw_agx3_boot.c admit): 25G76, 26B123 (27.2), or 26C62 (27.3) when both
+     * DATA windows match a known build's exact sizes. Any other pair is refused. */
+    if (memory[7].length == AGXW_G17_DATA_SIZE_GFX_26C62 &&
+        memory[8].length == AGXW_G17_DATA_SIZE_GFX1_26C62) {
+        minimum[4] = AGXW_G17_DATA_SIZE_GFX_26C62;
+        minimum[5] = AGXW_G17_DATA_SIZE_GFX1_26C62;
+    } else if (memory[7].length == AGXW_G17_DATA_SIZE_GFX_26B123 &&
+               memory[8].length == AGXW_G17_DATA_SIZE_GFX1_26B123) {
         minimum[4] = AGXW_G17_DATA_SIZE_GFX_26B123;
         minimum[5] = AGXW_G17_DATA_SIZE_GFX1_26B123;
     }

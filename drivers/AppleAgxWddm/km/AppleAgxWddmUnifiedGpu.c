@@ -1496,6 +1496,23 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         P->config.g15c_shared_ro.cpu = (uint8_t *)MmMapIoSpaceEx(
             pa, (SIZE_T)P->config.g15c_shared_ro.size, PAGE_READONLY | PAGE_NOCACHE);
     }
+    /* macOS 27.2 vs 27.3 detection: briefly map gfx-text read-only whenever
+     * supplied to inspect the +0x200 image-info header RTKit version
+     * (3514.41 vs 3514.60+). */
+    if (P->config.g15c_text.physical != 0u &&
+        P->config.g15c_text.size >= 0x210u && P->config.g15c_text.size <= (16u << 20))
+    {
+        uint8_t *text_view;
+        pa.QuadPart = (LONGLONG)P->config.g15c_text.physical;
+        text_view = (uint8_t *)MmMapIoSpaceEx(
+            pa, (SIZE_T)P->config.g15c_text.size, PAGE_READONLY | PAGE_NOCACHE);
+        if (text_view != NULL)
+        {
+            P->config.fw_v27_3 =
+                agxw_g17_fw_text_is_v27_3(text_view, P->config.g15c_text.size);
+            MmUnmapIoSpace(text_view, (SIZE_T)P->config.g15c_text.size);
+        }
+    }
     if (P->config.is_g15c == 0u && P->config.is_g14_v27_2 == 0u &&
         P->config.is_g16x == 0u && P->config.is_g18g == 0u &&
         (P->config.chip_id == 0u || P->config.chip_id == 0x8142u) &&
@@ -2240,6 +2257,36 @@ static int AgxwG17ServicedPause(struct agxw_g17_platform *P, ULONG Ms)
 /* AGXW_START_MODE_G17_RENDER (checkpoint 2): the probe's admission, mapping
  * and startup, but the session is kept on the adapter for the WDDM paths.
  * Nothing is freed after the first firmware-visible allocation. */
+#if APPLE_DISPLAY_DIRECT_SESSION
+uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p;
+
+    if (Adapter == NULL || Adapter->G17Session == NULL)
+        return ASI_DCP_PROTO_OVERRIDE_NONE;
+    p = Adapter->G17Session;
+    if (p->config.fw_v27_3 != 0u)
+        return ASI_DCP_PROTO_OVERRIDE_V27_3;
+    if (p->config.is_g18g != 0u)
+    {
+        if (p->config.regions[AGXW_G17_REGION_DATA_GFX].size ==
+            AGXW_G18_DATA_SIZE_GFX_26C62)
+            return ASI_DCP_PROTO_OVERRIDE_V27_3;
+        return ASI_DCP_PROTO_OVERRIDE_NONE;
+    }
+    if (p->config.is_g15c == 0u && p->config.is_g14_v27_2 == 0u &&
+        p->config.is_g16x == 0u)
+    {
+        if (agxw_g17_profile_is_26c62(p->boot.profile))
+            return ASI_DCP_PROTO_OVERRIDE_V27_3;
+        if (p->boot.profile == AGXW_G17_PROFILE_26B123 ||
+            p->boot.profile == AGXW_G17_PROFILE_J704_26B123)
+            return ASI_DCP_PROTO_OVERRIDE_V27_2;
+    }
+    return ASI_DCP_PROTO_OVERRIDE_NONE;
+}
+#endif
+
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
 {
     static const struct agxw_g17_boot_ops ops = {
