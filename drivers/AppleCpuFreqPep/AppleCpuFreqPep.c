@@ -34,10 +34,17 @@ static const GUID kAppleSmcInterfaceGuid = {
     { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
 };
 
+#define APPLE_PEP_DPM_LOW_POWER_EPOCH 0x18u
+typedef struct _APPLE_PEP_LOW_POWER_EPOCH {
+    BOOLEAN LowPowerEpoch;
+} APPLE_PEP_LOW_POWER_EPOCH;
+
 typedef struct _APPLE_PEP_CPU {
     BOOLEAN Registered;
     ULONG Domain;
     POHANDLE KernelHandle;
+    volatile LONG DesiredState;
+    volatile LONG IsIdle;
 } APPLE_PEP_CPU;
 
 typedef struct _APPLE_PEP_DOMAIN {
@@ -76,6 +83,8 @@ static volatile LONG gSkinDeciC = 0;
 static volatile LONG gSmcPolls = 0;
 static volatile LONG gSmcConnected = 0;
 static volatile LONG gThermalThrottleEvents = 0;
+static volatile LONG gLowPowerEpoch = 0;
+static KEVENT gThermalWakeEvent;
 
 static HANDLE gEntryTrace = NULL;
 
@@ -342,12 +351,40 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
         }
         gCpus[uid].Domain = domain;
         gCpus[uid].KernelHandle = p->KernelHandle;
+        gCpus[uid].DesiredState = 0;
+        gCpus[uid].IsIdle = 0;
         if (!gCpus[uid].Registered) {
             gCpus[uid].Registered = TRUE;
             InterlockedIncrement(&gRegisteredProcessors);
         }
         p->DeviceHandle = (PEPHANDLE)&gCpus[uid];
         p->DeviceAccepted = PepDeviceAccepted;
+        return TRUE;
+    }
+    if (Notification == APPLE_PEP_DPM_LOW_POWER_EPOCH) {
+        const APPLE_PEP_LOW_POWER_EPOCH *p =
+            (const APPLE_PEP_LOW_POWER_EPOCH *)Data;
+        LONG entering = p->LowPowerEpoch ? 1 : 0;
+        ULONG i;
+
+        InterlockedExchange(&gLowPowerEpoch, entering);
+        if (entering) {
+            /* Clamp all CPU clusters to minimum P-state during Modern Standby. */
+            for (i = 0; i < gProfile->DomainCount; i++) {
+                APPLE_PEP_DOMAIN *dom = &gDomains[i];
+                KIRQL oldIrql;
+
+                if (dom->Base == NULL ||
+                    InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
+                    continue;
+                KeAcquireSpinLock(&dom->Lock, &oldIrql);
+                (VOID)ApplyDomainPStateLocked(i, dom->MinState);
+                KeReleaseSpinLock(&dom->Lock, oldIrql);
+            }
+        } else {
+            /* Wake thermal monitor from indefinite standby wait. */
+            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
         return TRUE;
     }
     if (Notification == PEP_DPM_WORK) {
@@ -485,14 +522,18 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
         if (p->ProcessorState == 0u &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            InterlockedExchange(&cpu->IsIdle, 1);
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+            InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
         if (gDeepWfiSupported && p->ProcessorState == 1u &&
             p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            InterlockedExchange(&cpu->IsIdle, 1);
             ExecuteAuraDeepWfi();
+            InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -590,17 +631,38 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         if (desiredState > d->MaxState)
             desiredState = d->MaxState;
 
+        InterlockedExchange(&cpu->DesiredState, (LONG)desiredState);
+        InterlockedExchange(&cpu->IsIdle, 0);
+
         {
             KIRQL oldIrql;
             ULONG thermalCap;
+            ULONG aggState = desiredState;
             ULONG targetState;
+            ULONG i;
 
             KeAcquireSpinLock(&d->Lock, &oldIrql);
-            d->LastDesiredState = desiredState;
+            /* SW_ANY cluster aggregation: never let an idle or low-load sibling
+             * core slam a shared clock domain down while another active core in
+             * the same cluster still wants a higher P-state (e.g. dwm.exe on
+             * one P-core while the other 3 P-cores are idle at 1308 MHz). */
+            for (i = 0u; i < gProfile->MaxCpus && i < APPLE_CPUFREQ_CORE_MAX_CPUS; i++) {
+                if (gCpus[i].Registered && gCpus[i].Domain == cpu->Domain &&
+                    &gCpus[i] != cpu &&
+                    InterlockedCompareExchange(&gCpus[i].IsIdle, 0, 0) == 0) {
+                    ULONG siblingState =
+                        (ULONG)InterlockedCompareExchange(&gCpus[i].DesiredState, 0, 0);
+                    if (siblingState > aggState && siblingState <= d->MaxState)
+                        aggState = siblingState;
+                }
+            }
+            d->LastDesiredState = aggState;
             thermalCap = (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
             if (thermalCap < d->MinState || thermalCap > d->MaxState)
                 thermalCap = d->MaxState;
-            targetState = (desiredState < thermalCap) ? desiredState : thermalCap;
+            targetState = (aggState < thermalCap) ? aggState : thermalCap;
+            if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0)
+                targetState = d->MinState;
             st = ApplyDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
             d->Requests++;
@@ -695,6 +757,15 @@ ThermalMonitorThread(PVOID Context)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     for (;;) {
+        if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
+            /* Zero 1 Hz SMC wakeups only while Modern Standby (LowPowerEpoch)
+             * is active and P-states are clamped to MinState; keep thermal
+             * monitoring running whenever gLowPowerEpoch == 0 even if the
+             * display is off under active CPU load. */
+            (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive,
+                                        KernelMode, FALSE, NULL);
+            continue;
+        }
         if (smcHandle == NULL) {
             PZZWSTR links = NULL;
             if (NT_SUCCESS(IoGetDeviceInterfaces(
@@ -808,7 +879,8 @@ ThermalMonitorThread(PVOID Context)
         delay.QuadPart = (gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
                              ? (-250LL * 10000LL)
                              : (-1000LL * 10000LL);
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive, KernelMode,
+                                    FALSE, &delay);
     }
 }
 
@@ -926,6 +998,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ULONG i;
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    KeInitializeEvent(&gThermalWakeEvent, SynchronizationEvent, FALSE);
 
     InitializeObjectAttributes(
         &oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,

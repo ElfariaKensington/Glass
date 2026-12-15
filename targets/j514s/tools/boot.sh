@@ -21,6 +21,7 @@ Options:
   --no-usb                 Disable non-proxy USB-C passthrough (fallback)
   --no-pcie                Disable PCIe / Wi-Fi / Bluetooth / SD handoff (fallback)
   --no-cpufreq             Leave the CPU clusters at their iBoot state (no boot DVFS)
+  --no-unified-display     Disable J514s unified GPU+DCP display handoff (fallback to BasicDisplay)
   --no-reboot              Stay in Aura proxy on Windows shutdown/reboot instead of hardware rebooting
   --validate-only          Generate & validate profile JSON without touching hardware
   --kit-dir PATH           Path to kit root (default: parent of scripts/)
@@ -40,6 +41,7 @@ enable_mtp=1
 enable_usb=1
 enable_pcie=1
 enable_cpufreq=1
+enable_unified_display=1
 reboot_on_exit=1
 validate_only=0
 out_dir=""
@@ -52,11 +54,12 @@ while (($# > 0)); do
         --guest-serial)  guest_serial=${2:?missing --guest-serial}; shift 2 ;;
         --serial)        serial_mode=${2:?missing --serial}; shift 2 ;;
         --no-chainload)  do_chainload=0; shift ;;
-        --no-mtp)        enable_mtp=0; shift ;;
-        --no-usb)        enable_usb=0; shift ;;
-        --no-pcie)       enable_pcie=0; shift ;;
-        --no-cpufreq)    enable_cpufreq=0; shift ;;
-        --no-reboot)     reboot_on_exit=0; shift ;;
+        --no-mtp)             enable_mtp=0; shift ;;
+        --no-usb)             enable_usb=0; shift ;;
+        --no-pcie)            enable_pcie=0; shift ;;
+        --no-cpufreq)         enable_cpufreq=0; shift ;;
+        --no-unified-display) enable_unified_display=0; shift ;;
+        --no-reboot)          reboot_on_exit=0; shift ;;
         --validate-only) validate_only=1; shift ;;
         --kit-dir)       kit_dir=${2:?missing --kit-dir}; shift 2 ;;
         --out)           out_dir=${2:?missing --out}; shift 2 ;;
@@ -138,11 +141,11 @@ fi
 profile_file=$(mktemp "${TMPDIR:-/tmp}/j514s-profile.XXXXXX")
 trap 'rm -f "$profile_file"' EXIT
 
-python3 - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_mtp" "$enable_usb" "$enable_pcie" "$enable_cpufreq" "$reboot_on_exit" <<'PY'
+python3 - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_mtp" "$enable_usb" "$enable_pcie" "$enable_cpufreq" "$enable_unified_display" "$reboot_on_exit" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
-out_path, mode, mu_fd, winpe_img, serial_mode, enable_mtp, enable_usb, enable_pcie, enable_cpufreq, reboot_on_exit = sys.argv[1:]
+out_path, mode, mu_fd, winpe_img, serial_mode, enable_mtp, enable_usb, enable_pcie, enable_cpufreq, enable_unified_display, reboot_on_exit = sys.argv[1:]
 
 def sha256(p: Path) -> str:
     h = hashlib.sha256()
@@ -166,6 +169,7 @@ profile = {
         "entry_offset": "0x0",
     },
     "framebuffer": "bgra-shadow",
+    "unified_display": "j514s-v1" if enable_unified_display == "1" else "disabled",
     "usb": "j514s-v1" if enable_usb == "1" else "disabled",
     "mtp": "j514s-v1" if enable_mtp == "1" else "disabled",
     "pcie": "j514s-v1" if enable_pcie == "1" else "disabled",

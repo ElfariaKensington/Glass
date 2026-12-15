@@ -26,7 +26,9 @@
     "pcie": "j514s-v1",
     "tso": true,
     "cpufreq": "boot-dvfs",
-    "framebuffer": "bgra-shadow"
+    "framebuffer": "bgra-shadow",
+    "unified_display": "j514s-v1",
+    "nested_el2": true
   },
   "mu": {
     "device_slug": "j514s",
@@ -45,7 +47,20 @@
     "AppleKbdBacklight",
     "AppleMtpHid",
     "AppleAopSensors",
-    "AppleTso"
+    "AppleTso",
+    "AppleCpuFreqPep",
+    "AppleAgxWddm",
+    "AppleMcaAudio",
+    "AppleBcmWifi",
+    "AppleBcmBluetooth",
+    "AppleTypeC",
+    "AppleAvd",
+    "AppleAve",
+    "AppleUsb4",
+    "AppleUsb4Net",
+    "AppleIsp",
+    "AppleAne",
+    "AppleSdHost"
   ],
   "inbox_drivers": [
     "USBXHCI (XHC0/XHC1/XHC2 gated by live guest ADT)",

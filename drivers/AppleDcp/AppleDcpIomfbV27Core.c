@@ -293,7 +293,7 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
      * so A=0 pixels scan out cleanly; straight-alpha cursor planes set
      * straight_alpha=1 so DCP blends anti-aliased edges by coverage without
      * additive halos. */
-    p[2] = s->straight_alpha ? 0u : 1u; /* is_premultiplied */
+    p[2] = (uint8_t)(s->straight_alpha ? 0u : 1u); /* is_premultiplied */
     put32(p + 3, 1);          /* plane_cnt */
     put32(p + 7, 1);          /* plane_cnt2 */
     put32(p + 11, fourcc);    /* format */
@@ -417,7 +417,11 @@ int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
             s->src.width == 0 || s->src.height == 0 ||
             s->dst.width == 0 || s->dst.height == 0 ||
             (uint64_t)s->src.x + s->src.width > s->surface.width ||
-            (uint64_t)s->src.y + s->src.height > s->surface.height)
+            (uint64_t)s->src.y + s->src.height > s->surface.height ||
+            (uint64_t)s->src.width > (uint64_t)s->dst.width * 2u ||
+            (uint64_t)s->dst.width > (uint64_t)s->src.width * 4u ||
+            (uint64_t)s->src.height > (uint64_t)s->dst.height * 2u ||
+            (uint64_t)s->dst.height > (uint64_t)s->src.height * 4u)
             return ASI_DCP_V27_ERR_RANGE;
     }
 

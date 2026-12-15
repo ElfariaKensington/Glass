@@ -1756,8 +1756,11 @@ int AppleBcmWifiManifestVerifyRole(
 #define APPLE_BCM_WIFI_WSEC_SWFLAG 0x0008u
 
 #define APPLE_BCM_WIFI_WPA_AUTH_DISABLED 0x0000u
+#define APPLE_BCM_WIFI_WPA_AUTH_UNSPECIFIED 0x0002u
 #define APPLE_BCM_WIFI_WPA_AUTH_PSK 0x0004u
+#define APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED 0x0040u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK 0x0080u
+#define APPLE_BCM_WIFI_WPA2_AUTH_1X_SHA256 0x1000u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK_SHA256 0x8000u
 #define APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK 0x40000u
 
@@ -1872,7 +1875,21 @@ enum apple_bcm_wifi_security {
      * AppleBcmWifiBuildAddCipherKeyOp().
      */
     APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST,
+    /*
+     * 802.1X Enterprise with the Windows host supplicant (WPA2-Enterprise and
+     * WPA3-Enterprise 128-bit): Windows runs EAP + 4-way handshake over 0x888E
+     * EAPOL and pushes PTK/GTK/IGTK via WDI_SET_ADD_CIPHER_KEYS.
+     *   - WPA2_ENTERPRISE_HOST:        wpa_auth = 0x0040 (AKM 00-0F-AC:01)
+     *   - WPA2_ENTERPRISE_SHA256_HOST: wpa_auth = 0x1000 (AKM 00-0F-AC:05)
+     */
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST,
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST,
 };
+
+#define APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN(s) \
+    ((s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST)
 
 /* One IOVAR/FIL command ready to submit over the msgbuf IOCTL channel:
  * Command is a BRCMF_C_* id (SET_VAR for a named iovar, or a direct
@@ -1978,9 +1995,11 @@ int AppleBcmWifiBuildJoinFallbackOp(const uint8_t *Ssid, size_t SsidLength,
 struct apple_bcm_wifi_connect_options {
     uint8_t join_version;
     uint8_t vendor;
-    uint8_t mfp_hint;
+    uint8_t mfp_hint; /* 0 = none, 1 = CAPABLE, 2 = REQUIRED */
     const uint8_t *ie;
     size_t ie_length;
+    uint8_t have_bip_suite;
+    uint8_t bip_suite[4];
 };
 
 /* Worst case the versioned builder can emit: wpaie, infra, auth, wsec, mfp,
@@ -2172,6 +2191,11 @@ int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
                                     const uint8_t PeerMac[6],
                                     const uint8_t *Rsc, size_t RscLength,
                                     struct apple_bcm_wifi_iovar_op *Op);
+
+int AppleBcmWifiBuildDeleteCipherKeyOp(uint32_t KeyIndex,
+                                       enum apple_bcm_wifi_key_kind Kind,
+                                       const uint8_t PeerMac[6],
+                                       struct apple_bcm_wifi_iovar_op *Op);
 
 
 

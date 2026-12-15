@@ -298,6 +298,16 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
 
+/* Live-measured T8152/J804/J873 layout from /arm-io/pmgr-child (ps-group[0]
+ * base 0x300700000). ANS (+0x8a0) and APCIE_ST0 (+0xea0) lie in page 0;
+ * APCIE_SYS_ST0 (+0x1280 -> page 0x300701000 + 0x280) lies in page 1. */
+#define NTASI_ANS_T8152_ASC_BASE                     UINT64_C(0x321600000)
+#define NTASI_ANS_PMGR_T8152_BASE                    UINT64_C(0x300700000)
+#define NTASI_ANS_PMGR_T8152_SYS_ST0_PAGE            UINT64_C(0x300701000)
+#define NTASI_ANS_PMGR_T8152_OFFSET_ANS              UINT64_C(0x8a0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_ST0        UINT64_C(0xea0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_SYS_ST0    UINT64_C(0x280)
+
 enum ntasi_ans_pmgr_domain_policy {
     NTASI_ANS_PMGR_POLICY_ABSENT = 0,
     NTASI_ANS_PMGR_POLICY_ADVISORY = 1,
@@ -443,21 +453,30 @@ struct ntasi_ans_hw {
     bool linear_sq_ctrl_present;
     bool prp_null_check_ctrl_present;
     bool max_pend_cmds_ctrl_present;
-    /* Newer ASC wrapper v6 parts admit I/O queues through the split secure
-     * NVMe controller BAR rather than the legacy ANS2 controls. */
+    /* Newer ASC wrapper v6/v8 parts admit I/O queues through secure queue
+     * registers rather than the legacy ANS2 controls. */
     bool secure_io_queue_registers;
+    /* Split NVMe controller BAR (reg[9], M4/M5) vs single reg[3] window. */
+    bool split_nvme_bar;
+    /* T8152 `nvme-secure-reg-layout`: AQA/ASQ/ACQ and secure I/O queue regs
+     * shift by +0x4000 inside reg[3], and LINEAR_SQ_CTRL moves to +0x2813c. */
+    uint32_t queue_reg_shift;
+    uint32_t linear_sq_ctrl_offset;
 };
 
 /* Secure I/O queue registration window.  IOQA deliberately reuses the
  * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */
-#define NTASI_ANS_REG_SECURE_IOSQ_ADDR 0x1200u
-#define NTASI_ANS_REG_SECURE_IOCQ_ADDR 0x1208u
-#define NTASI_ANS_REG_SECURE_IOQA      0x1210u
+#define NTASI_ANS_REG_SECURE_IOSQ_ADDR      0x1200u
+#define NTASI_ANS_REG_SECURE_IOCQ_ADDR      0x1208u
+#define NTASI_ANS_REG_SECURE_IOQA           0x1210u
+#define NTASI_ANS_REG_SECURE_QREG_SHIFT     0x4000u
+#define NTASI_ANS_REG_SECURE_LINEAR_SQ_CTRL 0x2813cu
 
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8015;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8103;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t603x;
 extern const struct ntasi_ans_hw ntasi_ans_hw_secure_bar;
+extern const struct ntasi_ans_hw ntasi_ans_hw_t8152;
 
 /* ------------------------------------------------------------------ */
 /* Queue entry layouts (nvme.c:68-106, 119-121)                        */

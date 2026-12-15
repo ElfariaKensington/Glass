@@ -204,6 +204,17 @@ struct asi_direct_session_ops {
      * sid_scanout (e.g. J313 where both dart-dcp and dart-disp0 use SID 0).
      * When NULL, the session falls back to invalidate(opaque, sid). */
     int (*invalidate_stream)(void *opaque, uint32_t stream, uint32_t sid);
+    /* Optional S2R hooks (NULL on non-S2R builds/boards). */
+    void (*cpu_write32)(void *opaque, uint32_t offset, uint32_t value);
+    int (*s2r_disp_dart_streams)(void *opaque, uint32_t on);
+    int (*s2r_power_down)(void *opaque);
+    int (*s2r_power_up)(void *opaque);
+    /* Optional. Atomic 128-bit mailbox accessors required for ASCWrap v8
+     * post-office mailboxes (J804 / T8152). */
+    void (*mailbox_read_pair)(void *opaque, uint32_t offset, uint64_t *lo,
+                              uint64_t *hi);
+    void (*mailbox_write_pair)(void *opaque, uint32_t offset, uint64_t lo,
+                               uint64_t hi);
 };
 
 struct asi_direct_session_config {
@@ -337,6 +348,22 @@ struct asi_direct_session {
     uint8_t crashed;
     uint8_t serviceable; /* RTKit is up: service() may run */
     uint8_t stopped_early; /* config.last_step reached */
+    /* S2R DCP power-off / warm-restart state machine (T8142 / Linux PR 1941). */
+    enum asi_direct_s2r_state {
+        ASI_DIRECT_S2R_RUNNING = 0,      /* DCP CPU running, domains powered */
+        ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
+        ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
+        ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+    } s2r_state;
+    uint8_t s2r_d572_seen;
+    uint32_t s2r_d572_on;
+    uint32_t s2r_last_step;
+    int32_t s2r_last_status;
+    uint32_t s2r_suspends;
+    uint32_t s2r_resumes;
+    int32_t s2r_last_dcpep_status;
+    uint8_t s2r_534_failed; /* A534 OOB failed during resume, use in-band fallback */
+    uint32_t s2r_last_call_idx;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit
      * is up IS the crash (boots 77, 83, 85: last rx 0x116100070c4000, then
@@ -454,6 +481,7 @@ struct asi_direct_session {
     uint8_t cursor_slot_valid;
     uint8_t cursor_hw_visible;
     uint8_t cursor_clear_pending;
+    uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
 };
 
@@ -493,6 +521,11 @@ int asi_direct_session_service(struct asi_direct_session *session,
 int asi_direct_session_blank(struct asi_direct_session *session,
                            struct asi_direct_swap_result *result);
 
+/* Full DCP S2R power-off and warm-restart (Linux PR 1941 dcp_s2r_suspend /
+ * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
+int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
+int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
  * `nits` (1..500). */
@@ -520,6 +553,8 @@ int asi_direct_session_map_cursor_pages(struct asi_direct_session *session,
 void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,
                                        uint32_t slot,
                                        const struct asi_dcp_h17g_plane *plane);
+void asi_direct_session_set_scaling(struct asi_direct_session *session,
+                                    uint8_t scaling_mode);
 
 /* Serve the mailbox until D590 names result->swap_id or timeout_us passes.
  * OK when it completed, ERR_STATE when it did not. */

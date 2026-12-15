@@ -327,6 +327,16 @@ int asi_dcp_dcpep_runtime_call(
     uint8_t *output, size_t output_capacity);
 
 /*
+ * Top-level synchronous call on the out-of-band command channel (OOBCMD).
+ * Used for firmware 27.2 / H17P display S2R wake set_power_state(1).
+ * Must be called at depth zero (no pending CMD call, not inside a callback).
+ */
+int asi_dcp_dcpep_runtime_call_oob(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    const void *input, uint32_t input_len, uint32_t output_len,
+    uint8_t *output, size_t output_capacity);
+
+/*
  * ASYNCHRONOUS CALLS -- Asahi's model, and the one this transport should have
  * had from the start.
  *

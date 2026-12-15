@@ -27,7 +27,7 @@ includes=(
     /I "$shim" /I "$wdf_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
     /I "$sdk_include/shared" /I "$sdk_include/ucrt"
-    /I "$driver" /I "$project_dir/drivers/AppleDisplay" /I "$project_dir/drivers/AppleDart"
+    /I "$driver" /I "$project_dir/common/adt" /I "$project_dir/drivers/AppleDisplay" /I "$project_dir/drivers/AppleDart"
     /I "$project_dir/drivers/AppleRtkit" /I "$project_dir/drivers/AppleDcp" /I "$project_dir/drivers/AppleTypeC"
 )
 flags=(
@@ -64,7 +64,73 @@ for source in $sources; do
     objects+=("$object")
 done
 
-"$linker" /nologo /machine:ARM64 /driver /subsystem:native,10.00 /entry:FxDriverEntry /debug \
+"$linker" /nologo /machine:ARM64 /driver /subsystem:native,10.00 /osversion:10.0 \
+    /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no /integritycheck \
+    /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text \
+    /merge:memset_=.text /merge:strlen_=.text \
+    /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata \
+    /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP \
+    /entry:FxDriverEntry /debug \
     "/out:$out/AppleDisplayExt.sys" $objects \
-    "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib"
+    "$wdf_lib/wdfdriverentry.lib" "$wdf_lib/wdfldr.lib" "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" \
+    "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 cp "$driver/AppleDisplayExt.inx" "$out/AppleDisplayExt.inf"
+
+# Build dispext_ctl.exe (ARM64 Windows user-mode diagnostic & root-device CLI, zero CRT deps)
+"$compiler" --target=aarch64-pc-windows-msvc /nologo /c /O2 /GS- /Zl /W3 \
+    /clang:-fno-builtin \
+    /D_ARM64_ /DARM64 /D_WIN64 /D_WIN32_WINNT=0x0A00 \
+    -imsvc "$sdk_include/um" -imsvc "$sdk_include/shared" -imsvc "$wdk_include/km/crt" \
+    /I "$driver" /I "$project_dir/drivers/AppleTypeC" \
+    "/Fo$out/dispext_ctl.obj" -- "$driver/dispext_ctl.c"
+
+dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
+cat > "$out/ctl_kernel32.def" <<'DEF'
+LIBRARY kernel32.dll
+EXPORTS
+CreateFileA
+DeviceIoControl
+CloseHandle
+GetLastError
+GetStdHandle
+WriteFile
+GetCommandLineA
+ExitProcess
+MultiByteToWideChar
+DEF
+cat > "$out/ctl_user32.def" <<'DEF'
+LIBRARY user32.dll
+EXPORTS
+wvsprintfA
+DEF
+cat > "$out/ctl_setupapi.def" <<'DEF'
+LIBRARY setupapi.dll
+EXPORTS
+SetupDiGetINFClassW
+SetupDiCreateDeviceInfoList
+SetupDiCreateDeviceInfoW
+SetupDiSetDeviceRegistryPropertyW
+SetupDiCallClassInstaller
+SetupDiDestroyDeviceInfoList
+DEF
+cat > "$out/ctl_newdev.def" <<'DEF'
+LIBRARY newdev.dll
+EXPORTS
+UpdateDriverForPlugAndPlayDevicesW
+DEF
+cat > "$out/ctl_ntdll.def" <<'DEF'
+LIBRARY ntdll.dll
+EXPORTS
+strcmp
+atoi
+wcslen
+DEF
+for mod in kernel32 user32 setupapi newdev ntdll; do
+    "$dlltool" -m arm64 -d "$out/ctl_${mod}.def" -l "$out/ctl_${mod}.lib"
+done
+
+"$linker" /nologo /machine:ARM64 /subsystem:console /osversion:10.0 /nodefaultlib \
+    /entry:mainCRTStartup /timestamp:0 /dynamicbase /nxcompat \
+    "/out:$out/dispext_ctl.exe" "$out/dispext_ctl.obj" \
+    "$out/ctl_kernel32.lib" "$out/ctl_user32.lib" "$out/ctl_setupapi.lib" \
+    "$out/ctl_newdev.lib" "$out/ctl_ntdll.lib"

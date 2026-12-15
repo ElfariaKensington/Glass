@@ -92,6 +92,10 @@ uint32_t AppleDisplayDirectOwnerTimingFps16_16(VOID);
 BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID);
 NTSTATUS AppleDisplayDirectScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     uint8_t Colorspace, uint8_t XferFunc, uint32_t EdrHeadroomX1000);
+VOID AppleDisplayDirectOwnerSetActiveSourceMode(
+    uint32_t Width, uint32_t Height, uint8_t ScalingMode);
+NTSTATUS AppleDisplayDirectScanoutReconfigure(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint32_t Width, uint32_t Height, uint32_t Stride);
 /* Selected remains true after stop, so v3 handles never fall through to a
  * different backend. All functions below require PASSIVE_LEVEL. */
 BOOLEAN AppleDisplayDirectScanoutSelected(VOID);
