@@ -422,6 +422,7 @@ typedef struct _NTASI_ISP_DEVICE {
     PKSPIN CapturePin;
     ULONG ActiveModeIndex;
     BOOLEAN Streaming;
+    BOOLEAN OutputRgb32;
 
     /* ------------------------------------------------------- the frame loop */
 
