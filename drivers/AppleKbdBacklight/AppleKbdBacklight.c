@@ -700,6 +700,9 @@ AppleKblEvtIoDeviceControl(
         }
         KeAcquireSpinLock(&context->StateLock, &irql);
         context->AutonomousBrightness = payload->Brightness;
+        /* Explicit manual control (F5/F6 or AuroraControl) reclaims autonomous
+         * ownership so Dynamic Lighting cannot silently swallow manual steps. */
+        context->LampArray.Autonomous = true;
         status = AppleKblRefreshLocked(context);
         KeReleaseSpinLock(&context->StateLock, irql);
         break;
