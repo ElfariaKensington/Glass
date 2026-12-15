@@ -7746,7 +7746,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     struct agxw_g17_job *deferJob = NULL;
     if (cmdCount > 1u && vm->Job != NULL && !vm->Job->defer_doorbell &&
         st->Boot != NULL && !st->Boot->config.is_g15c && !st->Boot->config.is_g14_v27_2 &&
-        !st->Boot->config.is_g16x)
+        !st->Boot->config.is_g16x && !st->Boot->config.is_g18g)
     {
         deferJob = vm->Job;
         deferJob->defer_doorbell = 1u;
@@ -8591,7 +8591,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         return 0;
     if (!vm->Job->defer_doorbell &&
         St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
-        !St->Boot->config.is_g16x && St->PendingCount > 1u)
+        !St->Boot->config.is_g16x && !St->Boot->config.is_g18g && St->PendingCount > 1u)
     {
         deferJob = vm->Job;
         deferJob->defer_doorbell = 1u;
@@ -8752,7 +8752,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                 p->Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
                 nextVm->Job != NULL && !nextVm->Job->defer_doorbell &&
                 St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
-                !St->Boot->config.is_g16x)
+                !St->Boot->config.is_g16x && !St->Boot->config.is_g18g)
             {
                 deferJob = nextVm->Job;
                 deferJob->defer_doorbell = 1u;

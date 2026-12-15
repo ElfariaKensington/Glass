@@ -164,14 +164,14 @@ AppleMtpParseMessage(
     uint16_t payloadLength;
     size_t paddedLength;
     size_t requiredLength;
+    size_t timestampLength;
     size_t index;
-
-    size_t timestampLength =
-        Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT ?
-            APPLE_DOCKCHANNEL_SCM_TIMESTAMP_SIZE : 0U;
 
     if (Packet == NULL || View == NULL || Packet->Body == NULL)
         return AppleMtpInvalidArgument;
+    timestampLength =
+        Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT ?
+            APPLE_DOCKCHANNEL_SCM_TIMESTAMP_SIZE : 0U;
     memset(View, 0, sizeof(*View));
     if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE + timestampLength)
         return AppleMtpInvalidLength;
