@@ -372,9 +372,12 @@ const struct asi_dcp_board_config *asi_dcp_board_refine_from_fb_length(
         return NULL;
     j815_min = (uint64_t)asi_dcp_board_j815.panel_stride *
                (uint64_t)asi_dcp_board_j815.panel_height;
-    /* J815 native framebuffer is ~21.5 MiB (j815_min); J813 bgra-shadow maps 0x3F70000 (~66.5 MiB). */
+    /* J815 native framebuffer is ~21.5 MiB (j815_min) and its BGRA-shadow alias
+     * maps 0x04FA8000 (~79.6 MiB); J813 native is ~16.2 MiB and its BGRA-shadow
+     * maps 0x03F70000 (~66.5 MiB). */
     if (board->board_id == ASI_DCP_BOARD_J813 &&
-        fb_length >= j815_min && fb_length < UINT64_C(0x2000000))
+        ((fb_length >= j815_min && fb_length < UINT64_C(0x2000000)) ||
+         fb_length >= UINT64_C(0x4000000)))
         return &asi_dcp_board_j815;
     return board;
 }
