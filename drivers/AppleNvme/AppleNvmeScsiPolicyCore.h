@@ -18,7 +18,7 @@ enum ntasi_apple_nvme_scsi_action {
     NTASI_APPLE_NVME_SCSI_COMPLETE_NOOP,
 };
 
-#define NTASI_APPLE_NVME_MAX_LBA_RANGES 4u
+#define NTASI_APPLE_NVME_MAX_LBA_RANGES 8u
 
 struct ntasi_apple_nvme_lba_range {
     uint64_t first_lba;
