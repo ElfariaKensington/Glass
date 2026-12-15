@@ -794,6 +794,13 @@ build_and_run agxw-g17-pipeline \
     "$root/core/agxw_agx3_job.c" \
     "$root/core/agxw_g15_job.c" \
     "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_job.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_job.c" \
+    "$root/core/agxw_g18_boot.c" \
+    "$root/core/agxw_g18_uma.c" \
+    "$root/core/agxw_g18_render.c" \
+    "$root/core/agxw_g18_compute.c" \
     "$root/core/agxw_g14_v27_2_job.c" \
     "$root/core/agxw_g14_v27_2_boot.c" \
     "$root/core/agxw_agx3_bundle.c" \
@@ -810,6 +817,8 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/core/agxw_agx3_boot.c" \
     "$root/core/agxw_agx3_graph.c" \
     "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_boot.c" \
     "$root/core/agxw_g14_v27_2_boot.c" \
     "$root/core/agxw_kernel_uat.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
@@ -1093,6 +1102,13 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_job.c" \
         "$root/core/agxw_g15_job.c" \
         "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_job.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_job.c" \
+        "$root/core/agxw_g18_boot.c" \
+        "$root/core/agxw_g18_uma.c" \
+        "$root/core/agxw_g18_render.c" \
+        "$root/core/agxw_g18_compute.c" \
         "$root/core/agxw_g14_v27_2_job.c" \
         "$root/core/agxw_g14_v27_2_boot.c" \
         "$root/core/agxw_agx3_bundle.c" \
@@ -1110,6 +1126,8 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_boot.c" \
         "$root/core/agxw_agx3_graph.c" \
         "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_boot.c" \
         "$root/core/agxw_g14_v27_2_boot.c" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \

@@ -2569,7 +2569,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     s->shadow_upper = shadow_upper;
 
     {
-        const struct ntasi_agx_uat_params geom = {G14V27_UAT_IAS, s->chip->uat_oas};
+        const struct ntasi_agx_uat_params geom = {G14V27_UAT_IAS, (uint8_t)s->chip->uat_oas};
         int32_t urc;
         agxw_kernel_uat_init(&b->mapper, &config->uat_ops);
         urc = agxw_kernel_uat_configure_geometry(&b->mapper, &config->lower_root, &shadow_upper,
