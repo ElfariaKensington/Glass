@@ -16,6 +16,7 @@
  * Every mailbox word is written to a transcript (argv[1] directory, if given)
  * so a run is a repeatable artifact.
  */
+#include "../AppleDisplayModeCore.h"
 #include "../AppleDisplayDirectSessionCore.h"
 #include "../AppleDisplayDirectScanoutCore.h"
 #include "../../AppleDart/AppleDartT8110HandoffMmioCore.h"
@@ -4289,7 +4290,7 @@ static void run_external_scanout(const char *dir, unsigned fault)
     /* Invalid map releases an empty exclusive lease, mutates no DART. */
     before = sim.range_calls;
     CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
-              FB_W - 1u, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
+              FB_W + 1u, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888,
               &a, &dva) != 0 && !a && !b.active && sim.range_calls == before);
     CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
     if (fault == 3u) sim.range_stuck_at = sim.range_calls + 2u;
@@ -4953,6 +4954,99 @@ static void run_j313_t8020_contract(void)
     }
 }
 
+static void run_scaled_external_scanout(void)
+{
+    static uint64_t r_dcp[2048], r_pio[2048], r_scan[2048];
+    static struct asi_direct_session s;
+    static struct j313_dart_mock mock;
+    static struct asi_direct_external ext;
+    struct asi_direct_session_ops ops;
+    struct asi_direct_session_config cfg;
+    uint64_t pages[16];
+    uint64_t token = 0u, dva = 0u;
+    struct asi_disp_rect dst;
+    uint32_t i;
+
+    memset(r_dcp, 0, sizeof(r_dcp));
+    memset(r_pio, 0, sizeof(r_pio));
+    memset(r_scan, 0, sizeof(r_scan));
+    memset(&mock, 0, sizeof(mock));
+    mock.table_pa[0] = UINT64_C(0x802000000);
+    mock.table_pa[1] = UINT64_C(0x802004000);
+    mock.table_pa[2] = UINT64_C(0x802008000);
+
+    memset(&ops, 0, sizeof(ops));
+    ops.cpu_read32 = j313_dummy_r32;
+    ops.mailbox_read32 = j313_dummy_r32;
+    ops.mailbox_read64 = j313_dummy_r64;
+    ops.mailbox_write64 = j313_dummy_w64;
+    ops.dma_read_barrier = j313_barrier;
+    ops.dma_write_barrier = j313_barrier;
+    ops.allocate_pages = j313_dummy_alloc_pages;
+    ops.release_pages = j313_dummy_rel_pages;
+    ops.allocate_table = j313_alloc_table;
+    ops.release_table = j313_rel_table;
+    ops.publish_barrier = j313_barrier;
+    ops.invalidate = j313_dummy_inv;
+    ops.invalidate_stream = j313_inv_stream;
+    ops.dart_errors = j313_dummy_dart_errors;
+    ops.pump = j313_dummy_pump;
+    ops.now_us = j313_dummy_now;
+    ops.wall_clock_ms = j313_dummy_now;
+    ops.prop_alloc = j313_dummy_prop_alloc;
+    ops.prop_free = j313_dummy_prop_free;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.board = &asi_dcp_board_j313;
+    cfg.roots[ASI_DIRECT_STREAM_DCP] = r_dcp;
+    cfg.roots[ASI_DIRECT_STREAM_PIODMA] = r_pio;
+    cfg.roots[ASI_DIRECT_STREAM_SCANOUT] = r_scan;
+    cfg.clock_hz = ASI_J313_CLOCK0_HZ;
+    cfg.poll_limit = 16u;
+
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    (void)asi_direct_session_start(&s);
+    s.started = 1;
+
+    /* Test scaling rect calculation in session layer directly. */
+    asi_direct_session_set_scaling(&s, ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX);
+    CHECK(s.scaling_mode == ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX);
+    CHECK(asi_disp_compute_scaled_dst_rect(
+              1920u, 1080u, 2560u, 1600u,
+              (enum asi_disp_scaling)s.scaling_mode, &dst) == ASI_DISP_OK);
+    CHECK(dst.x == 0u && dst.y == 80u && dst.width == 2560u && dst.height == 1440u);
+
+    /* External scanout accepts scaled map and in-place reconfigure while retired,
+     * and rejects >4x upscale or busy reconfigure. */
+    for (i = 0u; i < 16u; i++)
+        pages[i] = UINT64_C(0x881000000) + (uint64_t)i * 16384u;
+    memset(&ext, 0, sizeof(ext));
+    ext.session = &s;
+    ext.active = 1u;
+    ext.next_token = 1u;
+    ext.inherited.width = 256u;
+    ext.inherited.height = 192u;
+    ext.inherited.stride = 256u * 4u;
+    /* Map full native size first (12 pages = 196608 B = 256*192*4). */
+    CHECK(asi_direct_external_map(&ext, pages, 12u, 256u, 192u, 256u * 4u,
+                                  APPLE_DISPLAY_FMT_BGRA8888, &token, &dva) == 0);
+    CHECK(token == 1u);
+    /* Reconfigure retired surface down to 128x96 (stride 512), then back to 256x192. */
+    CHECK(asi_direct_external_reconfigure(&ext, token, 128u, 96u, 512u) == 0);
+    CHECK(ext.surfaces[0].fb.width == 128u &&
+          ext.surfaces[0].fb.height == 96u &&
+          ext.surfaces[0].fb.stride == 512u);
+    /* Reject >4x upscale (48x48 on 256x192 => 256 > 48*4). */
+    CHECK(asi_direct_external_reconfigure(&ext, token, 48u, 48u, 192u) ==
+          ASI_DIRECT_SESSION_ERR_ARGUMENT);
+    /* Reject unretired surface reconfigure. */
+    ext.surfaces[0].retired = 0u;
+    CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    ext.surfaces[0].retired = 1u;
+    CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) == 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -4988,6 +5082,7 @@ int main(int argc, char **argv)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
     run_j313_t8020_contract();
+    run_scaled_external_scanout();
     sim_reset(&linux_0x40);
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "

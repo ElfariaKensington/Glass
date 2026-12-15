@@ -747,7 +747,10 @@ PollTelemetry(void)
         }
     }
 
-    gSnap.SmcOk = SmcReadFloat("TVD0", &gSnap.TDie);
+    {
+        static const char *kDieKeys[4] = { "TVD0", "Tf04", "Tp0b", "Tp01" };
+        gSnap.SmcOk = SmcReadFloatAny(kDieKeys, 4, &gSnap.TDie);
+    }
     if (gSnap.SmcOk) {
         (void)SmcReadFloatAny(kPcoreKeys, 4, &gSnap.TPcore);
         (void)SmcReadFloatAny(kEcoreKeys, 4, &gSnap.TEcore);

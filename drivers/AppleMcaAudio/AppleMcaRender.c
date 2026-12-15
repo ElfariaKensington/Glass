@@ -714,7 +714,23 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
     Adapter->Telemetry.RenderFramesWritten += ren->MixBufferFrames;
     AppleMcaRenderCaptureLocked(Adapter);
 
-    RtlCopyMemory((PUCHAR)ren->BufferVa + Offset, ren->MixBuffer, period_bytes);
+    /*
+     * Windows 24-in-32 WAVEFORMATEXTENSIBLE samples arrive left-justified in
+     * bits [31:8], whereas Apple MCA's DMA_ADAPTER_TX_LSB_PAD=8 (matching ALSA
+     * S24_LE, right-justified in bits [23:0]) shifts each 32-bit DMA word left
+     * by 8 bits onto the TDM wire.  Arithmetic right-shift by 8 when copying
+     * into the DMA ring so TX_LSB_PAD=8 restores the exact 24-bit signed sample
+     * in bits [31:8] without overflowing/wrapping the top 8 bits.
+     */
+    {
+        int32_t *dst = (int32_t *)((PUCHAR)ren->BufferVa + Offset);
+        ULONG samples = NTASI_MCA_RENDER_PERIOD_FRAMES * ren->Desc->channels;
+        ULONG s;
+
+        for (s = 0; s < samples; s++) {
+            dst[s] = ren->MixBuffer[s] >> 8;
+        }
+    }
 }
 
 /*

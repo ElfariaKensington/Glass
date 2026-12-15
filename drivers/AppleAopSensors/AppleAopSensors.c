@@ -1394,17 +1394,13 @@ static void AopBrokerClose(PAOP_DEVICE_CONTEXT Dev)
     Dev->BrokerOpen = FALSE;
 }
 
-static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
+static NTSTATUS AopBrokerOpenByName(PAOP_DEVICE_CONTEXT Dev, PCUNICODE_STRING DeviceName)
 {
-    DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
-    if (Dev->BrokerOpen)
-        return STATUS_SUCCESS;
-
-    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&devName,
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)DeviceName,
                                OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     RtlZeroMemory(&iosb, sizeof(iosb));
 
@@ -1415,11 +1411,41 @@ static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
                           FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(status)) {
         Dev->BrokerHandle = NULL;
+        return status;
+    }
+    Dev->BrokerOpen = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
+{
+    DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
+    PZZWSTR ifaceList = NULL;
+    NTSTATUS status;
+
+    if (Dev->BrokerOpen)
+        return STATUS_SUCCESS;
+
+    /* Prefer the canonical device interface published by AppleAopAudio across
+     * AOP Macs; fall back to the named control device when no interface link
+     * has arrived yet. */
+    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_AOP_AUDIO, NULL, 0u, &ifaceList);
+    if (NT_SUCCESS(status) && ifaceList != NULL && ifaceList[0] != L'\0') {
+        UNICODE_STRING ifaceName;
+        RtlInitUnicodeString(&ifaceName, ifaceList);
+        status = AopBrokerOpenByName(Dev, &ifaceName);
+        ExFreePool(ifaceList);
+        if (NT_SUCCESS(status))
+            return STATUS_SUCCESS;
+    } else if (ifaceList != NULL) {
+        ExFreePool(ifaceList);
+    }
+
+    status = AopBrokerOpenByName(Dev, &devName);
+    if (!NT_SUCCESS(status)) {
         Dev->Live.LastError = (uint32_t)status;
         return status;
     }
-
-    Dev->BrokerOpen = TRUE;
     return STATUS_SUCCESS;
 }
 

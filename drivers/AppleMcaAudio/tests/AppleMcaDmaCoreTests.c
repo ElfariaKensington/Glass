@@ -66,17 +66,21 @@ static void test_ttbr_encoding(void)
     uint32_t ttbr = 0;
 
     /*
-     * The field holds (paddr >> 12) << 2 in bits [29:2], so it can express
-     * physical addresses below 2^40.  T8110 reports pa_width 42, and an
-     * address above the field's reach must be rejected rather than truncated
-     * into a plausible-looking table pointer somewhere else in RAM.
+     * On T8110 DART, the TTBR field holds (paddr >> 14) << 2 in bits [29:2],
+     * covering the full 42-bit physical address space [0, 2^42), including
+     * Apple Silicon DRAM above 0x100_0000_0000.  Addresses at or above 2^42
+     * must be rejected rather than truncated.
      */
     check(ntasi_mca_dart_encode_ttbr(0x0000040000000000ull, &ttbr) ==
           NTASI_MCA_DMA_ERR_RANGE);
+    check(ntasi_mca_dart_encode_ttbr(0x0000010000000000ull, &ttbr) == NTASI_MCA_DMA_OK);
+    check((ttbr & NTASI_MCA_DART_TTBR_VALID) != 0u);
+    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) ==
+          (uint32_t)((0x0000010000000000ull >> 14) << 2));
     check(ntasi_mca_dart_encode_ttbr(0x0000000800000000ull, &ttbr) == NTASI_MCA_DMA_OK);
     check(ntasi_mca_dart_encode_ttbr(0x800000ull, &ttbr) == NTASI_MCA_DMA_OK);
     check((ttbr & NTASI_MCA_DART_TTBR_VALID) != 0u);
-    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) == ((0x800000u >> 12) << 2));
+    check((ttbr & NTASI_MCA_DART_TTBR_ADDRESS_MASK) == ((0x800000u >> 14) << 2));
 
     /* Misalignment is refused, not rounded: a table pointer that is off by a
      * page points at somebody else's memory. */

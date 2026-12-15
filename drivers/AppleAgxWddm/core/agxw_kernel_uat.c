@@ -29,15 +29,19 @@ static int agxw_kernel_uat_page_valid(
            (page->physical_address >> 48) == 0u && page->cpu_cookie != 0u;
 }
 
-/* G14 compatibility is unchanged; J813/J516c require 42/42; J313 requires 39/40. */
+/* Supported UAT geometries: legacy G14 (39/0), AGX3+ (42/42),
+ * T8103/T8112 single-die G13G/G14G (39/40), and T6000-T6022 G13X/G14X (39/42). */
 static int agxw_kernel_uat_geometry_valid(const struct ntasi_agx_uat_params *p) {
     return p != NULL &&
            ((p->l0_bit == 39u && p->oas == 0u) ||
             (p->l0_bit == 42u && p->oas == 42u) ||
-            (p->l0_bit == 39u && p->oas == 40u));
+            (p->l0_bit == 39u && p->oas == 40u) ||
+            (p->l0_bit == 39u && p->oas == 42u));
 }
 static int agxw_kernel_uat_strict(const struct agxw_kernel_uat_mapper *mapper) {
-    return mapper != NULL && (mapper->geometry_id == 1u || mapper->geometry_id == 2u);
+    return mapper != NULL &&
+           (mapper->geometry_id == 1u || mapper->geometry_id == 2u ||
+            mapper->geometry_id == 3u);
 }
 static struct ntasi_agx_uat_params agxw_kernel_uat_params_for(
     const struct agxw_kernel_uat_mapper *mapper) {
@@ -53,6 +57,9 @@ static struct ntasi_agx_uat_params agxw_kernel_uat_params_for(
     } else if (mapper->geometry_id == 2u) {
         p.l0_bit = 39u;
         p.oas = 40u;
+    } else if (mapper->geometry_id == 3u) {
+        p.l0_bit = 39u;
+        p.oas = 42u;
     }
     return p;
 }
@@ -61,7 +68,7 @@ static int agxw_kernel_uat_physical_valid(const struct agxw_kernel_uat_mapper *m
     unsigned bits;
     if (mapper->geometry_id == 0u)
         bits = 48u;
-    else if (mapper->geometry_id == 1u)
+    else if (mapper->geometry_id == 1u || mapper->geometry_id == 3u)
         bits = 42u;
     else if (mapper->geometry_id == 2u)
         bits = 40u;
@@ -77,7 +84,7 @@ static int agxw_kernel_uat_canonical(const struct agxw_kernel_uat_mapper *mapper
         return 1;
     if (mapper->geometry_id == 1u)
         limit = UINT64_C(1) << 42;
-    else if (mapper->geometry_id == 2u)
+    else if (mapper->geometry_id == 2u || mapper->geometry_id == 3u)
         limit = UINT64_C(1) << 39;
     else
         return 0;
@@ -306,6 +313,8 @@ int agxw_kernel_uat_configure_geometry(struct agxw_kernel_uat_mapper *mapper,
         mapper->geometry_id = 1u;
     else if (geometry->oas == 40u)
         mapper->geometry_id = 2u;
+    else if (geometry->oas == 42u)
+        mapper->geometry_id = 3u;
     else
         mapper->geometry_id = 0u;
     result = agxw_kernel_uat_add_root(mapper, ttbr0_root);

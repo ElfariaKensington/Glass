@@ -10,6 +10,7 @@
 #include "AppleMtpBootstrap.h"
 #include "AppleMtpHid.h"
 #include "AppleMtpPrebootHandoff.h"
+#include "AppleMtpScmTransport.h"
 #include "AppleMtpStream.h"
 #include "AppleTrackpadHaptics.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
@@ -62,6 +63,11 @@ typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
 #define APPLE_MTP_HID_FIRMWARE_PATH_DEFAULT \
     L"\\SystemRoot\\System32\\drivers\\tpmtfw.bin"
 #define APPLE_MTP_HID_FIRMWARE_PATH_CHARS   260U
+
+typedef enum _APPLE_MTP_TRANSPORT_KIND {
+    AppleMtpTransportDockChannel = 0,
+    AppleMtpTransportScmRtkit = 1
+} APPLE_MTP_TRANSPORT_KIND;
 
 typedef struct _APPLE_MTP_MMIO {
     PUCHAR Base;
@@ -138,10 +144,24 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
     WDFTIMER OperationTimer;
+    APPLE_MTP_TRANSPORT_KIND TransportKind;
     APPLE_MTP_MMIO Irq;
     APPLE_MTP_MMIO Config;
     APPLE_MTP_MMIO Data;
     APPLE_MTP_MMIO FirmwareStaging;
+    /* T8152 (M6) SCM-over-RTKit transport windows (_CRS ranges 0..4 when
+     * 5 memory resources are present: mailbox, TX ring, RX ring, staging,
+     * wake ring). */
+    APPLE_MTP_MMIO ScmMailbox;
+    PUCHAR ScmMailboxRegs;
+    APPLE_MTP_MMIO ScmTxRingMmio;
+    APPLE_MTP_MMIO ScmRxRingMmio;
+    APPLE_MTP_MMIO ScmWakeRingMmio;
+    APPLE_MTP_SCM_RING ScmTxRing;
+    APPLE_MTP_SCM_RING ScmRxRing;
+    UCHAR ScmRxFrame[APPLE_MTP_STREAM_MAX_PACKET_SIZE];
+    volatile LONG ScmRxDraining;
+    volatile LONG ScmRxDrainPending;
     APPLE_MTP_GPIO_CONNECTION
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];

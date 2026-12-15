@@ -5,7 +5,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = AppleDisplayExt.cat
-DriverVer   = 12/10/2026,0.1.21.0
+DriverVer   = 12/14/2026,0.1.22.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -50,5 +50,5 @@ KmdfLibraryVersion = 1.33
 SPSVCINST_ASSOCSERVICE     = 0x00000002
 ManufacturerName           = "Aurora Silicon"
 DiskName                   = "Apple External Display Driver Disk"
-AppleDisplayExt.DeviceDesc = "Apple External DisplayPort Controller (dcpext1)"
+AppleDisplayExt.DeviceDesc = "Apple External DisplayPort Controller (dcpext)"
 AppleDisplayExt.SVCDESC    = "Apple External DisplayPort Service"

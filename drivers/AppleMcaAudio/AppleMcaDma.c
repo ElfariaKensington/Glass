@@ -865,6 +865,23 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
                          plan[i].value);
     }
 
+    /*
+     * On MacBook Pro 14" (J314/J414/J514), the six amplifiers are split across
+     * MCA port 0 (left 3 amps on i2c1) and MCA port 1 (right 3 amps on i2c3),
+     * with complementary sdout_zero_mask masks so mca0 RXA ORs both ports' I/V
+     * sense streams onto a single 12-slot TDM bus (mca_fe_get_portmask).
+     */
+    if (!Adapter->J316s && !Adapter->IsT8103 && Cap == &Adapter->Sense &&
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        ULONG port_mask =
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) |
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        AppleMcaWrite32(clusters,
+                        cl_off + ntasi_mca_capture_serdes_offset(Cap->Desc) +
+                            NTASI_MCA_REG_RX_SERDES_PORT,
+                        port_mask);
+    }
+
     if (ntasi_mca_capture_dma_adapter(Cap->Desc, &adapter_offset, &adapter_value) !=
         NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -1290,6 +1307,13 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
     }
+    /* Match mca_fe_set_fmt(I2S | IB_IF): clear BCLK_POL and LSB_FIRST. */
+    AppleMcaModify32(clusters,
+                     cl_off + ntasi_mca_render_serdes_offset(ren->Desc) +
+                         NTASI_MCA_REG_TX_SERDES_CONF,
+                     NTASI_MCA_SERDES_CONF_BCLK_POL |
+                         NTASI_MCA_SERDES_CONF_LSB_FIRST,
+                     0u);
 
     if (Adapter->J316s) {
         if (ren->Desc != &ntasi_mca_j316s_headphone_render ||
@@ -1463,6 +1487,14 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
             AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                              plan[i].value);
         }
+        if (!Adapter->J316s && NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+            ULONG right_off =
+                ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+            for (i = 0; i < count; i++) {
+                AppleMcaModify32(clusters, right_off + plan[i].offset, plan[i].mask,
+                                 plan[i].value);
+            }
+        }
 
         if (ntasi_mca_render_serdes_enable(Auth, ren->Desc, &enable) !=
             NTASI_MCA_RENDER_OK) {
@@ -1587,6 +1619,14 @@ NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
     if (Adapter->J316s &&
         (AppleMcaRead32(clusters, offset) & connect.mask) != connect.value)
         return STATUS_DEVICE_HARDWARE_ERROR;
+    if (!Adapter->J316s && !Adapter->IsT8103 &&
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        AppleMcaModify32(
+            clusters,
+            ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                connect.offset,
+            connect.mask, connect.value);
+    }
     Adapter->Telemetry.RenderPortConnected = TRUE;
     return STATUS_SUCCESS;
 }
@@ -1629,6 +1669,13 @@ VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
             ntasi_mca_render_build_port_disable(ren->Desc, &disable);
             AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
                              disable.value);
+            if (!Adapter->J316s && NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+                AppleMcaModify32(
+                    clusters,
+                    ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                        disable.offset,
+                    disable.mask, disable.value);
+            }
             Adapter->Telemetry.RenderPortConnected = FALSE;
         }
 

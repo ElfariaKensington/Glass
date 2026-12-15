@@ -78,8 +78,9 @@ typedef struct _NTASI_MCA_STREAM_CONTEXT {
     PNTASI_MCA_ADAPTER Adapter;
     ACXSTREAM          Stream;
     PACX_RTPACKET      Packets;
-    WDFMEMORY         *PacketMemory;
-    PUCHAR             Buffer;      /* PacketCount * PacketSize, non-paged */
+    PMDL              *PacketMdls;
+    PUCHAR            *PacketBuffers;
+    BOOLEAN            SingleBuffer;
     ULONG              PacketCount;
     ULONG              PacketSize;
     ULONG              WriteOffset; /* byte cursor inside Buffer */
@@ -210,7 +211,8 @@ VOID AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
     const UCHAR *source = (const UCHAR *)Frames;
     ULONG remaining;
 
-    if (ctx == NULL || !ctx->Running || ctx->Buffer == NULL || ctx->PacketSize == 0u) {
+    if (ctx == NULL || !ctx->Running || ctx->PacketBuffers == NULL ||
+        ctx->PacketSize == 0u) {
         return;
     }
 
@@ -229,7 +231,7 @@ VOID AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
             return;
         }
 
-        RtlCopyMemory(ctx->Buffer + ctx->WriteOffset, source, chunk);
+        RtlCopyMemory(ctx->PacketBuffers[packet_index] + in_packet, source, chunk);
         source += chunk;
         remaining -= chunk;
         ctx->WriteOffset += chunk;
@@ -339,22 +341,28 @@ static VOID AppleMcaFreePacketArray(PNTASI_MCA_STREAM_CONTEXT Context)
 {
     ULONG index;
 
-    if (Context->PacketMemory != NULL) {
+    if (Context->PacketMdls != NULL) {
         for (index = 0; index < Context->PacketCount; index++) {
-            if (Context->PacketMemory[index] != NULL)
-                WdfObjectDelete(Context->PacketMemory[index]);
+            if (Context->PacketMdls[index] != NULL) {
+                PVOID raw = MmGetMdlVirtualAddress(Context->PacketMdls[index]);
+
+                IoFreeMdl(Context->PacketMdls[index]);
+                if (raw != NULL)
+                    ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            }
         }
-        ExFreePoolWithTag(Context->PacketMemory, NTASI_MCA_POOL_TAG);
-        Context->PacketMemory = NULL;
+        ExFreePoolWithTag(Context->PacketMdls, NTASI_MCA_POOL_TAG);
+        Context->PacketMdls = NULL;
+    }
+    if (Context->PacketBuffers != NULL) {
+        ExFreePoolWithTag(Context->PacketBuffers, NTASI_MCA_POOL_TAG);
+        Context->PacketBuffers = NULL;
     }
     if (Context->Packets != NULL) {
         ExFreePoolWithTag(Context->Packets, NTASI_MCA_POOL_TAG);
         Context->Packets = NULL;
     }
-    if (Context->Buffer != NULL) {
-        ExFreePoolWithTag(Context->Buffer, NTASI_MCA_POOL_TAG);
-        Context->Buffer = NULL;
-    }
+    Context->SingleBuffer = FALSE;
     Context->PacketCount = 0;
     Context->PacketSize = 0;
     Context->WriteOffset = 0;
@@ -366,8 +374,10 @@ static NTSTATUS AppleMcaEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packe
 {
     PNTASI_MCA_STREAM_CONTEXT ctx = AppleMcaGetStreamContext(Stream);
     PACX_RTPACKET packets = NULL;
-    WDFMEMORY *memory = NULL;
-    PUCHAR buffer = NULL;
+    PMDL *mdls = NULL;
+    PUCHAR *buffers = NULL;
+    ULONG allocBytes;
+    ULONG firstPacketOffset;
     NTSTATUS status;
     ULONG index;
     ULONG frame_bytes =
@@ -389,39 +399,52 @@ static NTSTATUS AppleMcaEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packe
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                              sizeof(ACX_RTPACKET) * PacketCount,
                                              NTASI_MCA_POOL_TAG);
-    memory = (WDFMEMORY *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                          sizeof(WDFMEMORY) * PacketCount,
-                                          NTASI_MCA_POOL_TAG);
-    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     (SIZE_T)PacketCount * PacketSize,
-                                     NTASI_MCA_POOL_TAG);
-    if (packets == NULL || memory == NULL || buffer == NULL) {
+    mdls = (PMDL *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                   sizeof(PMDL) * PacketCount,
+                                   NTASI_MCA_POOL_TAG);
+    buffers = (PUCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                        sizeof(PUCHAR) * PacketCount,
+                                        NTASI_MCA_POOL_TAG);
+    if (packets == NULL || mdls == NULL || buffers == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
 
-    for (index = 0; index < PacketCount; index++) {
-        WDF_OBJECT_ATTRIBUTES attributes;
-        PUCHAR slice = buffer + (SIZE_T)index * PacketSize;
+    allocBytes = (ULONG)ROUND_TO_PAGES((SIZE_T)PacketSize);
+    firstPacketOffset = allocBytes - PacketSize;
 
-        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-        attributes.ParentObject = Stream;
-        status = WdfMemoryCreatePreallocated(&attributes, slice, PacketSize,
-                                             &memory[index]);
-        if (!NT_SUCCESS(status))
+    for (index = 0; index < PacketCount; index++) {
+        PUCHAR raw = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, allocBytes,
+                                             NTASI_MCA_POOL_TAG);
+        ULONG offset = (index == 0u) ? firstPacketOffset : 0u;
+        PMDL mdl;
+
+        if (raw == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
+        }
+        mdl = IoAllocateMdl(raw, allocBytes, FALSE, FALSE, NULL);
+        if (mdl == NULL) {
+            ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+        MmBuildMdlForNonPagedPool(mdl);
+        mdls[index] = mdl;
+        buffers[index] = raw + offset;
 
         ACX_RTPACKET_INIT(&packets[index]);
-        WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&packets[index].RtPacketBuffer, memory[index],
-                                          NULL);
-        packets[index].RtPacketOffset = 0;
+        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[index].RtPacketBuffer, mdl,
+                                       allocBytes);
+        packets[index].RtPacketOffset = offset;
         packets[index].RtPacketSize = PacketSize;
     }
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Packets = packets;
-    ctx->PacketMemory = memory;
-    ctx->Buffer = buffer;
+    ctx->PacketMdls = mdls;
+    ctx->PacketBuffers = buffers;
+    ctx->SingleBuffer = FALSE;
     ctx->PacketCount = PacketCount;
     ctx->PacketSize = PacketSize;
     ctx->WriteOffset = 0;
@@ -431,17 +454,22 @@ static NTSTATUS AppleMcaEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packe
     return STATUS_SUCCESS;
 
 fail:
-    if (memory != NULL) {
+    if (mdls != NULL) {
         for (index = 0; index < PacketCount; index++) {
-            if (memory[index] != NULL)
-                WdfObjectDelete(memory[index]);
+            if (mdls[index] != NULL) {
+                PVOID raw = MmGetMdlVirtualAddress(mdls[index]);
+
+                IoFreeMdl(mdls[index]);
+                if (raw != NULL)
+                    ExFreePoolWithTag(raw, NTASI_MCA_POOL_TAG);
+            }
         }
-        ExFreePoolWithTag(memory, NTASI_MCA_POOL_TAG);
+        ExFreePoolWithTag(mdls, NTASI_MCA_POOL_TAG);
     }
+    if (buffers != NULL)
+        ExFreePoolWithTag(buffers, NTASI_MCA_POOL_TAG);
     if (packets != NULL)
         ExFreePoolWithTag(packets, NTASI_MCA_POOL_TAG);
-    if (buffer != NULL)
-        ExFreePoolWithTag(buffer, NTASI_MCA_POOL_TAG);
     return status;
 }
 

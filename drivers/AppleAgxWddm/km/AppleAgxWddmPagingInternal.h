@@ -71,6 +71,8 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 /* The portable contract owns the complete 64-KiB Honeykrisp zero anchor.
  * Keep the VA-interlock triage census on that same span. */
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+#define AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE 187u
+#define AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS 1000u
 /* Part 4: a request past a class A bound whose GPU off was not confirmed
  * (nothing applied; the request fails). Boot 2 (item 21): 198, no longer
  * 197, which core/agxw_paging.h gives AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT
@@ -266,6 +268,8 @@ static __inline ULONGLONG AgxwPagingOwnerWait100nsLocked(PAGXW_ADAPTER Adapter)
 }
 
 /* Internal cross-TU paging prototypes */
+#define AGXW_SHADOW_REVOKE_BATCH_CAP 64u
+
 VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index);
 uint64_t AgxwUatEntryFrame(uint64_t Entry);

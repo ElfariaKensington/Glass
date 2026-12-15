@@ -78,6 +78,42 @@ struct agxw_g15_recover_diag {
 };
 
 /*
+ * Per-fault ring & non-flag event census, persisted as REG_BINARY AgxwG15FaultLog
+ * ('G15F'). Entries [0..3] preserve the first 4 faults of the boot (never overwritten);
+ * entries [4..7] roll over the latest 4 faults. event_kind_counts[0..15] counts every
+ * firmware event words[0] drained (e.g., 0=FAULT, 1=FLAG, 4=TIMEOUT, 6/7=GROW/ERR, 8=CHERR).
+ */
+#define AGXW_G15_FAULT_LOG_MAGIC UINT32_C(0x46353147) /* 'G15F' */
+#define AGXW_G15_FAULT_LOG_VERSION 1u
+#define AGXW_G15_FAULT_LOG_ENTRIES 8u
+struct agxw_g15_fault_log_entry {
+    uint32_t seq;
+    uint32_t pid;
+    uint32_t gen;
+    int32_t result;
+    uint32_t words[4];
+    uint32_t elapsed_us;
+    uint32_t width_height;
+    uint32_t render_flags;
+    uint32_t extra_flags;
+    uint64_t ta_start;
+    uint64_t ta_end;
+    uint64_t frag_start;
+    uint64_t frag_end;
+    uint64_t gmmu_info;
+    uint64_t gmmu_addr;
+};
+struct agxw_g15_fault_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t total_faults;
+    uint32_t event_kind_counts[16];
+    uint32_t last_other_words[8];
+    struct agxw_g15_fault_log_entry entries[AGXW_G15_FAULT_LOG_ENTRIES];
+};
+
+/*
  * Process-teardown and hang evidence, persisted as registry REG_BINARY
  * AgxwG15HangDiag ('G15H') with the DDI journal (at most once a second while
  * anything changed, at once on an urgent event, and as a heartbeat while a
@@ -217,7 +253,62 @@ enum agxw_g15_init_id {
 
 #define AGXW_G15_RING_SLOTS 256u
 #define AGXW_G15_DOORBELL_BASE UINT64_C(0x0083000000000000)
+#define AGXW_G15_DEVCTL_INIT_DOORBELL UINT64_C(0x0083000000000011)
 #define AGXW_G15_DEVCTL_DOORBELL UINT64_C(0x0084000000000011)
+#define AGXW_G15_RECEIVE_DOORBELL UINT64_C(0x0083000000000010)
+#define AGXW_G15S_RECEIVE_DOORBELL UINT64_C(0x0087000000000010)
+
+enum agxw_g15_work_abi {
+    AGXW_G15_WORK_ABI_T6031 = 0, /* J516c T6031 G15C 4-cluster 26B123 (bit-for-bit preserved) */
+    AGXW_G15_WORK_ABI_G15S  = 1, /* T8122 (G15G) / T6030 (G15S) V26B123_G15S */
+    AGXW_G15_WORK_ABI_G16G  = 2  /* T8132 (G16G) V26B123 HAL200 */
+};
+
+struct agxw_g15_chip_spec {
+    uint32_t chip_id;
+    uint32_t gpu_generation;       /* 15 or 16 */
+    uint32_t gpu_hal_generation;   /* 0 or 200 */
+    uint32_t num_clusters;         /* 1, 2, or 4 */
+    uint32_t cores_per_cluster;    /* 10 */
+    uint32_t id_ver_val;
+    uint32_t id_ver_mask;
+    uint32_t id_cnt_val;
+    uint32_t id_cnt_mask;
+    uint32_t pmgr_afr;             /* 0 to skip */
+    uint32_t pmgr_gfx;
+    uint32_t fault_banks;          /* 1, 2, 8, or 16 */
+    uint64_t min_text_size;
+    uint64_t min_data_size;
+    uint64_t root_magic;
+    uint64_t empty_loader_modes;
+    uint32_t globals_size;
+    uint32_t main_size;
+    uint32_t power_perf_size;
+    uint32_t globals_soft_fault_off; /* 0x1235, 0xe2d, or 0xe2c */
+    uint32_t globals_cmd_sub_off;    /* 0x74 (T6031) or 0x7c */
+    uint32_t globals_extra_off;      /* 0 or 0xe31 (T6030) */
+    uint32_t power_temp_ptr_off;     /* 0x4bb0 (T6031) or 0x3b98 */
+    uint32_t power_state_bound_off;  /* 0 or 0x62b4 (T8122) */
+    uint32_t main_core_slots;        /* 0 or 20 (T6030) */
+    uint32_t devctl_op_import_globals; /* 0x30 (T6031) or 0x35 */
+    uint32_t devctl_op_nop;            /* 0 (T6031) or 0x19 */
+    uint32_t dvfs_count;               /* 9 or 10 */
+    uint32_t top_state;                /* 8 or 9 */
+    uint32_t work_abi;                 /* enum agxw_g15_work_abi */
+    uint8_t axi2af;
+    uint8_t tx_ring_header;            /* 1 for T6030 RingHeader, 0 for StateBlock */
+    uint8_t host_block_ready;          /* 1 for T6031/T8122/T8132, 0 for T6030 */
+    uint8_t is_g15g_power_policy;      /* 1 for T8122 (+0x2f34=1, +0x6ac8=1) */
+    uint8_t is_g15s_main_policy;       /* 1 for T6031/T6030 (0x275c/0x2786/0x278a=1); 0 -> 0x277e=1 */
+    uint8_t is_t6031_legacy;           /* 1 for T6031 exact legacy path */
+    uint8_t pad[2];
+    uint32_t freq_a[11];
+    uint32_t freq_b[11];
+    uint32_t core_mv[11];
+    uint32_t sram_mv[11];
+};
+
+const struct agxw_g15_chip_spec *agxw_g15_chip_lookup(uint32_t chip_id);
 
 /* Firmware-side object handle allocated in host window [0xfffffc2000000000..0xfffffc2ff8000000). */
 struct agxw_g15_fw_obj {
@@ -282,6 +373,9 @@ struct agxw_g15_boot_state {
     /* Same-boot recovery evidence (AgxwG15RecoverDiag): which step of the
      * newest agxw_g15_job_recover attempt ended it, and the queue state then. */
     struct agxw_g15_recover_diag recover_diag;
+    /* Persistent multi-fault & non-flag event history (AgxwG15FaultLog). */
+    struct agxw_g15_fault_log fault_log;
+    const struct agxw_g15_chip_spec *chip;
 };
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
@@ -327,6 +421,7 @@ int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
                           void (*on_phase1)(void *ctx), void *ctx);
 /* NULL unless b is a G15C session; the record lives in the boot state. */
 struct agxw_g15_recover_diag *agxw_g15_boot_recover_diag(struct agxw_g17_boot *b);
+struct agxw_g15_fault_log *agxw_g15_boot_fault_log(struct agxw_g17_boot *b);
 
 /* Protection classes for agxw_g15_boot_map_fw() */
 #define AGXW_G15_PROT_FW 0u            /* 0x00c000000000044b */

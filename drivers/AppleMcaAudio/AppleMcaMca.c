@@ -58,10 +58,14 @@ NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 R
     if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
         return STATUS_INVALID_PARAMETER;
 
-    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables,
-                                     Adapter->IsT8103 ? NTASI_NCO_T8103_REF_HZ
-                                                      : NTASI_NCO_J414S_REF_HZ,
-                                     Rate, &regs);
+    {
+        ULONG64 ref_hz = Adapter->IsT8103
+                             ? NTASI_NCO_T8103_REF_HZ
+                             : ((Adapter->NcoRefHz != 0u) ? Adapter->NcoRefHz
+                                                          : NTASI_NCO_J414S_REF_HZ);
+
+        rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, ref_hz, Rate, &regs);
+    }
     if (rc != NTASI_NCO_OK)
         return STATUS_NOT_SUPPORTED;
 
@@ -121,6 +125,14 @@ static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
     }
     if (Adapter->J316s)
         return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
+    if (Adapter->IsT6030) {
+        switch (Cluster) {
+        case 0: return NTASI_MCA_T6030_PS_MCA0;
+        case 1: return NTASI_MCA_T6030_PS_MCA1;
+        case 2: return NTASI_MCA_T6030_PS_MCA2;
+        default: return 0;
+        }
+    }
     switch (Cluster) {
     case 0: return NTASI_MCA_PS_MCA0;
     case 1: return NTASI_MCA_PS_MCA1;
@@ -341,9 +353,19 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
          * bit clock (mca0a carries internal-bclk-loopback) and needs it from
          * device start, and clocks alone carry no audio.
          */
-        if (ntasi_mca_port_data_sel_txa(cl, &data_sel) != NTASI_MCA_OK ||
-            ntasi_mca_port_clock_sel(cl, &clock_sel) != NTASI_MCA_OK)
-            return STATUS_INVALID_PARAMETER;
+        /*
+         * Port routing (mca_be_startup): on T8103 (J313), use cluster `cl`
+         * directly (`NTASI_MCA_T8103_SPEAKER_CLUSTER`). On MacBook Pro 14"
+         * (J314/J414/J514), frontend cluster 0 (mca0 TXA0/RXA0) drives BOTH
+         * backend ports (port 0 left 3 amps, port 1 right 3 amps).
+         */
+        {
+            ULONG fe_cl = Adapter->IsT8103 ? cl : NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT;
+
+            if (ntasi_mca_port_data_sel_txa(fe_cl, &data_sel) != NTASI_MCA_OK ||
+                ntasi_mca_port_clock_sel(fe_cl, &clock_sel) != NTASI_MCA_OK)
+                return STATUS_INVALID_PARAMETER;
+        }
 
         {
             ntasi_mca_render_write disconnect;

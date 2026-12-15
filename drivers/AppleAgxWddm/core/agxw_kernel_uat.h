@@ -126,7 +126,7 @@ struct agxw_kernel_uat_mapper {
      * recorded with owned=0 and must not be freed without external recovery. */
     uint8_t recovery_required;
     /* Consumes existing tail padding; embedded adapter offsets stay stable. */
-    uint8_t geometry_id; /* 0 = legacy G14, 1 = J813/J516c 42/42, 2 = J313 39/40 */
+    uint8_t geometry_id; /* 0 = legacy G14, 1 = 42/42, 2 = 39/40, 3 = 39/42 */
 };
 
 void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
