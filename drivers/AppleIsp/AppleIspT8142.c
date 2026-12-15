@@ -66,22 +66,30 @@ static VOID T8142SetfileFixup(_Inout_updates_bytes_(Len) uint8_t *Buf, _In_ ULON
 
 
 /*
- * Optional IMX958 ISP calibration setfile extracted from the user's own macOS
- * installation (not redistributed in source control). Search order prefers
- * Aurora's canonical staged vendorfw tree before manual fallback paths:
- *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
- *   2. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
- *   3. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
+ * IMX958 module tuning (setfile) from the user's own macOS installation (not
+ * redistributed in source control). Search order prefers J815's 2226_02 tuning
+ * before the 2224_01 fallback:
+ *   1. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2226_02XX.dat
+ *   2. C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat
+ *   3. C:\Windows\System32\drivers\apple\isp_2224_01XX.dat
+ *   4. C:\Windows\System32\drivers\apple-isp-imx958-setfile.bin
  *
- * Raw aurora-installer/macOS setfiles (magic 0x22240106 BE) receive the
- * idempotent clean-room H17 lens-shading stride fixup in-driver before
- * CH_SET_FILE_LOAD.
+ * Raw 2224 files (magic 0x22240106 BE) receive the idempotent clean-room H17
+ * lens-shading stride fixup in-driver before CH_SET_FILE_LOAD; 2226 files are
+ * already in H17 form and pass through unchanged.
  */
-static const PCWSTR g_T8142Imx958SetfilePaths[3] = {
+static const PCWSTR g_T8142Imx958SetfilePaths[4] = {
+    L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2226_02XX.dat",
     L"\\SystemRoot\\System32\\drivers\\aurora-firmware\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple\\isp_2224_01XX.dat",
     L"\\SystemRoot\\System32\\drivers\\apple-isp-imx958-setfile.bin",
 };
+
+/*
+ * Image circle of the J813/J815 ultra-wide lens, per mille of the binned input
+ * width about its centre (matching Linux t8142-j813-isp.dtsi apple,lens-circle = <470>).
+ */
+#define NTASI_ISP_T8142_LENS_CIRCLE 470u
 
 
 /* ----------------------------------------------------- Hardware Definitions */
@@ -1095,6 +1103,15 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         /* 4:3 (1920x1440, 1280x960, 640x480) -> preset1 */
         cropX = 40u; cropY = 180u; cropW = 1440u; cropH = 1080u;
     }
+    {
+        uint32_t fx = cropX, fy = cropY, fw = cropW, fh = cropH;
+        if (ntasi_isp_crop_fit_circle(NTASI_ISP_T8142_BASE_INPUT_W,
+                                      NTASI_ISP_T8142_BASE_INPUT_H,
+                                      NTASI_ISP_T8142_LENS_CIRCLE,
+                                      &fx, &fy, &fw, &fh)) {
+            cropX = fx; cropY = fy; cropW = fw; cropH = fh;
+        }
+    }
     if (useMlvnr) {
         uint32_t mlX = 0u, mlY = 0u, mlW = 0u, mlH = 0u;
         if (ntasi_isp_mlvnr_scale_crop(NTASI_ISP_T8142_BASE_INPUT_W,
@@ -1124,6 +1141,11 @@ static NTSTATUS AppleIspT8142ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
         ULONG setfileSize = 0u;
         st = AppleIspDirectReadSetfileFromDisk(Device, g_T8142Imx958SetfilePaths, RTL_NUMBER_OF(g_T8142Imx958SetfilePaths), T8142SetfileValidate, T8142SetfileFixup, &setfileSize);
         if (NT_SUCCESS(st) && setfileSize >= NTASI_ISP_SETFILE_MIN_SIZE) {
+            /* Load the section chain, not the page padding after it (as Linux). */
+            uint32_t chainEnd = ntasi_isp_setfile_chain_end(
+                (const uint8_t *)Device->DataSurface.Virtual, setfileSize);
+            if (chainEnd >= NTASI_ISP_SETFILE_MIN_SIZE && chainEnd < setfileSize)
+                setfileSize = chainEnd;
             __dsb(_ARM64_BARRIER_SY);
             RtlZeroMemory(blk, 0x18u);
             AppleIspPut64(blk + 0x00u, ntasi_isp_cisp_opcode(NTASI_ISP_CMD_CH_SET_FILE_LOAD));

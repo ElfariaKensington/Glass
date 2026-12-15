@@ -282,6 +282,10 @@ bool ntasi_isp_mlvnr_scale_crop(uint32_t base_w, uint32_t base_h,
                                 uint32_t *out_x, uint32_t *out_y,
                                 uint32_t *out_w, uint32_t *out_h);
 
+bool ntasi_isp_crop_fit_circle(uint32_t in_w, uint32_t in_h, uint32_t circle_permille,
+                               uint32_t *crop_x, uint32_t *crop_y,
+                               uint32_t *crop_w, uint32_t *crop_h);
+
 size_t ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(uint8_t *buf, size_t len,
                                                     uint32_t chan, uint32_t mode,
                                                     uint32_t enter_gain,

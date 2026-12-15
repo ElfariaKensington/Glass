@@ -567,6 +567,59 @@ bool ntasi_isp_mlvnr_scale_crop(uint32_t base_w, uint32_t base_h,
     return true;
 }
 
+/*
+ * The J813/J815 ultra-wide lens draws an image circle smaller than the sensor,
+ * dark outside it. Scale each crop about its centre, keeping aspect ratio,
+ * until its corners fit inside a circle of radius circle_permille/1000 of the
+ * input width about the input centre (matching Linux apple,lens-circle).
+ */
+static bool isp_crop_in_circle(int64_t ox, int64_t oy, uint64_t w, uint64_t h, int64_t r)
+{
+    int64_t dx = (ox < 0 ? -ox : ox) + (int64_t)(w / 2u);
+    int64_t dy = (oy < 0 ? -oy : oy) + (int64_t)(h / 2u);
+
+    return dx * dx + dy * dy <= r * r;
+}
+
+bool ntasi_isp_crop_fit_circle(uint32_t in_w, uint32_t in_h, uint32_t circle_permille,
+                               uint32_t *crop_x, uint32_t *crop_y,
+                               uint32_t *crop_w, uint32_t *crop_h)
+{
+    uint32_t w, h, lo = 0u, hi = 1024u, nw, nh;
+    int64_t r, ox, oy;
+
+    if (!crop_x || !crop_y || !crop_w || !crop_h || circle_permille == 0u ||
+        in_w == 0u || in_h == 0u || in_w > 16384u || in_h > 16384u)
+        return false;
+    w = *crop_w;
+    h = *crop_h;
+    if (w == 0u || h == 0u || *crop_x > in_w || *crop_y > in_h ||
+        w > in_w - *crop_x || h > in_h - *crop_y)
+        return false;
+
+    r = (int64_t)circle_permille * (int64_t)in_w / 1000;
+    ox = 2 * (int64_t)*crop_x + (int64_t)w - (int64_t)in_w;
+    oy = 2 * (int64_t)*crop_y + (int64_t)h - (int64_t)in_h;
+    if (isp_crop_in_circle(ox, oy, 2ull * w, 2ull * h, 2 * r))
+        return false;
+    while (hi - lo > 1u) {
+        uint32_t s = (lo + hi) / 2u;
+        if (isp_crop_in_circle(ox, oy, 2ull * w * s / 1024u, 2ull * h * s / 1024u, 2 * r))
+            lo = s;
+        else
+            hi = s;
+    }
+    nw = (uint32_t)((uint64_t)w * lo / 1024u) & ~1u;
+    nh = (uint32_t)((uint64_t)h * lo / 1024u) & ~1u;
+    if (nw < 64u || nh < 64u)
+        return false;
+    *crop_x = (*crop_x + (w - nw) / 2u) & ~1u;
+    *crop_y = (*crop_y + (h - nh) / 2u) & ~1u;
+    *crop_w = nw;
+    *crop_h = nh;
+    return true;
+}
+
 size_t ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(uint8_t *buf, size_t len,
                                                     uint32_t chan, uint32_t mode,
                                                     uint32_t enter_gain,

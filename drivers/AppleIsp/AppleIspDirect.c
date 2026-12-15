@@ -910,6 +910,15 @@ VOID AppleIspDirectServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
 
     (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
 
+    /*
+     * While the firmware is down (cold restart or teardown) isp_sys is gated
+     * and the IPC rings are freed: a late wake must touch neither.
+     */
+    if (!s->PmgrSysUp || Device->IpcSurface.Virtual == NULL) {
+        (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+        return;
+    }
+
     if (s->Mbox && s->Mbox2 && (!b->RequirePmgrSubUpForMbox || s->PmgrSubUp)) {
         ULONG pending = AppleIspRd32(s->Mbox, b->MboxIrqIntOff);
         if (pending != 0u)
