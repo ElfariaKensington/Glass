@@ -778,22 +778,33 @@ static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Valu
     RtlCopyMemory(Buffer + *Used + 4, Value, Length); *Used = (USHORT)(*Used + 4 + Length);
     return TRUE;
 }
+/* The join's RSN element, MLD TLV, and profile-27 TLV-0x104 scan layout follow
+ * the firmware build, not the chip: Rev 92 and later (the macOS 27 N1 images,
+ * e.g. J815's Rev 92.4.10) use the 14-byte TLV 376 join and profile-27 channel
+ * list scan (Linux t6050/centauri_wifi.c scan_profile27()); earlier images
+ * (25G76, J813 bring-up) use the legacy 18-byte RSN join and 3-chunk scan.
+ * T8152 only ever ran the later ones. */
+#define WIFI_JOIN_V2_MIN_REVISION (92u << 16)
+static BOOLEAN WifiJoinV2(const WIFI_DEVICE *W) {
+    return W->Bus.Platform.ChipId == 0x8152u ||
+           CEN_PLATFORM_FIRMWARE_REVISION(&W->Bus.Platform) >= WIFI_JOIN_V2_MIN_REVISION;
+}
 static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
-    /* Keep passive dwell non-zero (T8152 N1 firmware rejects zero passive dwell
-     * in scan command 65551) while keeping a full scan under ~2.2 s so
-     * Windows' 4000 ms WDI_TASK_SCAN MaximumScanTime does not abort before
-     * CONNECT. */
-    UCHAR scan[128] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 35, 0, 55, 0, 35, 0};
+    /* Match Linux t6050/centauri_wifi.c scan_profile27(): 40 ms active dwell,
+     * 40 ms active-probe dwell, and 110 ms passive dwell so 102.4 ms beacons on
+     * DFS/UNII-2e channels (e.g. ch 52-144) are reliably heard within Windows'
+     * 4000 ms WDI_TASK_SCAN budget. */
+    UCHAR scan[128] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 40, 0, 40, 0, 110, 0};
     CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
     USHORT used = 14;
     scan[0] = (UCHAR)(s->Chunk + 1);
     s->ChunkChannels = 8u;
-    if (W->Bus.Platform.ChipId == 0x8152u) {
-        /* T8152 (0x8152) N1 firmware requires non-zero passive dwell plus
-         * TLV 0x104 (channel list, up to 13 entries/chunk) and TLV 0x165
-         * (OCE flags). Byte 2 of each TLV 0x104 entry carries band bits 0-1
-         * plus firmware CHANNEL_PASSIVE (bit 4) / CHANNEL_RADAR (bit 6),
-         * matching Linux t6050/centauri_wifi.c scan_profile27(). */
+    if (WifiJoinV2(W) && W->ScanChannelCount > 0u) {
+        /* Profile-27 N1 firmware (T8152 and T8142 Rev 92+) takes TLV 0x104
+         * (channel list, up to 13 entries/chunk) and TLV 0x165 (OCE flags).
+         * Byte 2 of each TLV 0x104 entry carries band bits 0-1 plus firmware
+         * CHANNEL_PASSIVE (bit 4) / CHANNEL_RADAR (bit 6), matching Linux
+         * t6050/centauri_wifi.c scan_profile27(). */
         static const UCHAR oce[5] = {0, 0, 1, 0, 0};
         UCHAR list[1 + 4 * 13] = {0};
         ULONG total = W->ScanChannelCount;
@@ -832,7 +843,7 @@ NTSTATUS WifiScanBegin(WIFI_DEVICE *W, ULONG BudgetMs) {
     AppleWifiCountryVotesReset(&W->CountryVotes);
     RtlZeroMemory(&W->ScanState, sizeof(W->ScanState));
     W->Scan.Version = CEN_WIFI_ABI; W->Scan.Count = 0;
-    W->ScanState.ChunkCount = W->Bus.Platform.ChipId == 0x8152u
+    W->ScanState.ChunkCount = (WifiJoinV2(W) && W->ScanChannelCount > 0u)
         ? ((W->ScanChannelCount + 12u) / 13u)
         : 3u;
     if (!W->ScanState.ChunkCount) W->ScanState.ChunkCount = 1u;
@@ -886,7 +897,7 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
     }
     if (s->Cancelled ||
         W->ChannelsSeen - s->ChannelsBase >=
-            (s->ChunkChannels ? s->ChunkChannels : (W->Bus.Platform.ChipId == 0x8152u ? 13u : 8u))) {
+            (s->ChunkChannels ? s->ChunkChannels : (WifiJoinV2(W) ? 13u : 8u))) {
         s->AckValid = FALSE; s->AckStatus = 0;
         status = WifiCommandStart(W, 65537, NULL, 0, &s->Sequence);
         if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, TRUE);
@@ -922,16 +933,7 @@ C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->Join
  * is failure without fault; stop or a WiFiCx abort is cancellation, and an
  * abort also withdraws the join with WifiDisconnect; the 15 s deadline
  * withdraws it the same way and returns STATUS_IO_TIMEOUT. */
-/* The join's RSN element and MLD TLV follow the firmware build, not the chip:
- * Rev 92 and later (the macOS 27 N1 images, e.g. J815's Rev 92.4.10) rebuild the
- * RSN element on air with a capabilities field and a PMKID count and take the
- * 14-byte TLV 376; the earlier images (25G76, J813 bring-up) take the 18-byte
- * RSN element and the 12-byte TLV 376. T8152 only ever ran the later ones. */
-#define WIFI_JOIN_V2_MIN_REVISION (92u << 16)
-static BOOLEAN WifiJoinV2(const WIFI_DEVICE *W) {
-    return W->Bus.Platform.ChipId == 0x8152u ||
-           CEN_PLATFORM_FIRMWARE_REVISION(&W->Bus.Platform) >= WIFI_JOIN_V2_MIN_REVISION;
-}
+/* WifiJoinV2() defined above before WifiScanChunk(). */
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     UCHAR payload[1024] = {0}, rsn[22] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0};
     USHORT rsnLen = 18;
