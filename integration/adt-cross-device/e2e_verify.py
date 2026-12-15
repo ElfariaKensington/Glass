@@ -406,10 +406,10 @@ def main() -> int:
             "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
-        real_adt = Path("/Volumes/Untitled/aurora-silicon/j516c/build/s2r-272-20261211/live.adt")
+        real_adt_env = os.environ.get("AURORA_LIVE_ADT", "")
         args = [str(exe)]
-        if real_adt.is_file():
-            args.append(str(real_adt))
+        if real_adt_env and Path(real_adt_env).is_file():
+            args.append(real_adt_env)
         subprocess.run(args, check=True)
 
     # Verify INF generic HID registrations
