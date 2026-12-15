@@ -578,6 +578,12 @@ int main(void)
         CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
                                                   UINT64_C(21479424)) ==
               &asi_dcp_board_j815);
+        CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
+                                                  UINT64_C(0x03f70000)) ==
+              &asi_dcp_board_j813);
+        CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j813,
+                                                  UINT64_C(0x04fa8000)) ==
+              &asi_dcp_board_j815);
         CHECK(asi_dcp_board_refine_from_fb_length(&asi_dcp_board_j516c,
                                                   UINT64_C(32000000)) ==
               &asi_dcp_board_j516c);
