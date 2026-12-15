@@ -231,8 +231,10 @@ struct asi_direct_session_config {
     uint32_t last_step;
     /* Optional board descriptor; NULL defaults to &asi_dcp_board_j813. */
     const struct asi_dcp_board_config *board;
-    /* Optional iBoot DFB region size for v27.2 A533 registration (0 = default). */
+    /* Optional iBoot DFB region size for v27.2 A533 / v27.3 A534 registration (0 = default). */
     uint64_t dfb_region_size;
+    /* Optional enum asi_dcp_proto_override (0 = use board->proto). */
+    uint32_t proto_override;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -325,6 +327,7 @@ struct asi_direct_session {
     void *opaque;
     struct asi_direct_session_config config;
     const struct asi_dcp_board_config *board;
+    uint32_t proto; /* effective enum asi_dcp_proto_kind */
     struct asi_direct_stream_context streams[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_dart_handoff_runtime dart[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_asc_transport asc;
@@ -431,8 +434,8 @@ struct asi_direct_session {
     uint32_t buffers_mapped;
     uint32_t buffer_failures;
     int32_t last_buffer_failure;
-    /* One swap submit record at a time (0xe9c on H17G, 0xff4 on v27.2). */
-    uint8_t swap_record[ASI_DCP_V27_SWAP_SIZE];
+    /* One swap submit record at a time (0xe9c H17G, 0xff4 v27.2, 0x1144 v27.3). */
+    uint8_t swap_record[ASI_DCP_V27_3_SWAP_SIZE];
     /* Items 88-95: notes for the crash capture. The RTKit runtime acks a
      * syslog line without reading it; the ASC receive wrapper notes
      * SYSLOG_INIT's geometry (DCP's values) and each SYSLOG_LOG index, the

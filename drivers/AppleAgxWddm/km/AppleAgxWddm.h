@@ -5300,6 +5300,12 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+#if APPLE_DISPLAY_DIRECT_SESSION
+/* After a successful AgxwG17BootSession: returns enum asi_dcp_proto_override
+ * corresponding to the booted macOS GPU firmware (V27_3 on 26C60/26C62, V27_2
+ * on T8142 26B123, or NONE to keep the board default). */
+uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter);
+#endif
 /* After a successful AgxwG17BootSession: build GET_PARAMS from the measured
  * identity and publish the matching adapter identity. A refusal leaves
  * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */

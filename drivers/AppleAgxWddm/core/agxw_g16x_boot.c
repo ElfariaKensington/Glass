@@ -834,11 +834,14 @@ static void write_level_descriptor(uint8_t *dst, uint32_t level, uint32_t ias, u
 static void init_merged_root_26b123(uint8_t *dst, uint64_t region_a_va, uint64_t region_c_va,
                                     uint64_t main_config_va, uint64_t status_a_va,
                                     uint64_t status_b_va, uint64_t power_state_va,
-                                    uint64_t config_va)
+                                    uint64_t config_va, uint32_t is_27_3)
 {
-    /* SecondaryRoot::merged with 26B123 INTERFACE_VERSION = {0x04c0, 0x8398, 0x6339, 0x0c8b}. */
+    /* SecondaryRoot::merged with INTERFACE_VERSION:
+     *   macOS 27.2 (26B123):        {0x04c0, 0x8398, 0x6339, 0x0c8b}
+     *   macOS 27.3 (26C60/26C62):   {0x04c0, 0x839c, 0x6339, 0x0c8b}
+     */
     put16_le(dst, 0x00u, 0x04c0u);
-    put16_le(dst, 0x02u, 0x8398u);
+    put16_le(dst, 0x02u, is_27_3 ? 0x839cu : 0x8398u);
     put16_le(dst, 0x04u, 0x6339u);
     put16_le(dst, 0x06u, 0x0c8bu);
     put64_le(dst, 0x08u, region_a_va);
@@ -918,7 +921,7 @@ static void init_main_config_26b123(uint8_t *dst, const struct agxw_g16x_boot_st
 }
 
 static void init_hardware_data_26b123(uint8_t *dst, const struct agxw_g16x_boot_state *st,
-                                      const struct g16x_reg_window *windows)
+                                      const struct g16x_reg_window *windows, uint32_t is_27_3)
 {
     static const uint16_t unk_e0[24] = {
         0x2008u, 0u, 0u, 0u, 0u, 0x2008u, 0u, 0u, 0u, 0u, 0x2008u, 0u,
@@ -1069,28 +1072,32 @@ static void init_hardware_data_26b123(uint8_t *dst, const struct agxw_g16x_boot_
         put32_le(dst, 0x26d0u + (size_t)ch * 4u, UINT32_MAX);
     put32_le(dst, 0x2710u, 1u);
     put32_le(dst, 0x271cu, 150u); /* v26b123 native policy */
-    put32_le(dst, 0x2724u, 1u);
-    put32_le(dst, 0x272cu, 0u);
-    put32_le(dst, 0x2734u, 1u);
+    /* macOS 27.3 (26C60/26C62) inserts a 4-byte forced-idle timeout u32 at +0x2720
+     * (0 = disabled), shifting all subsequent HardwareData fields by +4 bytes. */
+    uint32_t s273 = is_27_3 ? 4u : 0u;
+    put32_le(dst, 0x2724u + s273, 1u);
+    put32_le(dst, 0x272cu + s273, 0u);
+    put32_le(dst, 0x2734u + s273, 1u);
 
-    /* Completion ring descriptors at +0x2740 (slot 0) and +0x2780 (slot 2). */
+    /* Completion ring descriptors at +0x2740/+0x2780 (26B123) or +0x2744/+0x2784 (26C62). */
     static const uint64_t comp_low[2] = {UINT64_C(0x7003f00000), UINT64_C(0x7003f28000)};
     static const uint32_t comp_off[2] = {0x2740u, 0x2780u};
     static const uint32_t comp_idx[2] = {0u, 2u};
     for (uint32_t i = 0u; i < 2u; i++) {
-        put64_le(dst, comp_off[i] + 0x00u, comp_low[i]);
-        put64_le(dst, comp_off[i] + 0x08u, st->completion_high_va[i]);
-        put32_le(dst, comp_off[i] + 0x10u, 0x800u);
-        put32_le(dst, comp_off[i] + 0x14u, 0x40u);
-        put32_le(dst, comp_off[i] + 0x18u, comp_idx[i]);
+        uint32_t off = comp_off[i] + s273;
+        put64_le(dst, off + 0x00u, comp_low[i]);
+        put64_le(dst, off + 0x08u, st->completion_high_va[i]);
+        put32_le(dst, off + 0x10u, 0x800u);
+        put32_le(dst, off + 0x14u, 0x40u);
+        put32_le(dst, off + 0x18u, comp_idx[i]);
     }
 
-    /* QoS, Auxiliary, and 26B123 startup policy words (v26b123.rs:390-407). */
+    /* QoS, Auxiliary, and 26B123/26C62 startup policy words (v26b123.rs:390-407). */
     put32_le(dst, 0x1044u, 12u);
-    put64_le(dst, 0x27d8u, st->qos_va);
-    put64_le(dst, 0x27e0u, st->auxiliary_va);
-    put32_le(dst, 0x2844u, 0x10000u);
-    put32_le(dst, 0x2848u, 0x10000u);
+    put64_le(dst, 0x27d8u + s273, st->qos_va);
+    put64_le(dst, 0x27e0u + s273, st->auxiliary_va);
+    put32_le(dst, 0x2844u + s273, 0x10000u);
+    put32_le(dst, 0x2848u + s273, 0x10000u);
 }
 
 static void init_power_config_26b123(uint8_t *dst, const struct agxw_g16x_boot_state *st)
@@ -1659,10 +1666,16 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
                                G16X_MEM_GPU_SHARED_RW)) != 0)
         return rc;
 
-    /* Populate every 26B123 InitData object. */
+    /* Detect macOS 27.3 (26C60/26C62, RTKit-3514.60.x) from firmware text or KM probe. */
+    uint32_t is_27_3 = b->config.fw_v27_3;
+    if (!is_27_3 && b->config.g15c_text.cpu != NULL && b->config.g15c_text.size >= 0x240u) {
+        is_27_3 = agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu, b->config.g15c_text.size);
+    }
+
+    /* Populate every 26B123/26C62 InitData object. */
     init_pb_and_index_tables(buf_u8(&st->pb_desc), buf_u8(&st->index_table));
     init_aon_table_26b123(buf_u8(&st->aon), st);
-    init_hardware_data_26b123(buf_u8(&st->hardware), st, windows);
+    init_hardware_data_26b123(buf_u8(&st->hardware), st, windows, is_27_3);
     init_power_config_26b123(buf_u8(&st->power), st);
     init_power_state_26b123(buf_u8(&st->power_state), st);
     init_region_c_26b123(buf_u8(&st->region_c), st, b->config.idle_off_us);
@@ -1681,13 +1694,13 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
     put32_le(buf_u8(&st->cluster), AGXW_G16X_SECONDARY_CFG_OFF + 0x4cu, 1u);
     put32_le(buf_u8(&st->cluster), AGXW_G16X_SECONDARY_CFG_OFF + 0x50u, 0x186au);
 
-    /* 26B123 merged MainConfig & merged Root. */
+    /* 26B123/26C62 merged MainConfig & merged Root. */
     init_main_config_26b123(buf_u8(&st->bundle) + AGXW_G16X_BUNDLE_MAIN_CONFIG, st);
     init_merged_root_26b123(buf_u8(&st->roots), st->region_a_va, st->region_c_va,
                             st->bundle_va + AGXW_G16X_BUNDLE_MAIN_CONFIG,
                             st->cluster_va + AGXW_G16X_STATUS_A_OFF,
                             st->cluster_va + AGXW_G16X_STATUS_B_OFF, st->power_state_va,
-                            st->cluster_va + AGXW_G16X_SECONDARY_CFG_OFF);
+                            st->cluster_va + AGXW_G16X_SECONDARY_CFG_OFF, is_27_3);
 
     /* Clean every host-built object to PoC (clean_tables = true). */
     clean_poc(b, st->roots.cpu, buf_bytes(&st->roots));

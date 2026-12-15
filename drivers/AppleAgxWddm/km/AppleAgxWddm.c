@@ -1826,6 +1826,13 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     KeMemoryBarrier();
     AgxwMailboxOpen(adapter);
     if (Unified) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        /* Inform Direct DCP of the macOS 27.2 / 27.3 firmware generation
+         * detected during GPU startup (26C60/26C62 shifts A521..A542 +1 and
+         * grows A458 swap_submit from 0xff4 to 0x1144 bytes). */
+        AppleDisplayDirectSetFirmwareProtoOverride(
+            AgxwG17GetDetectedDcpProtoOverride(adapter));
+#endif
         /* Use the admitted embedded inventory. The independent DCP platform
          * consumes its own one-shot session arm; no G14 resource or IRQ path. */
         status = AppleDisplayLibraryStartDevice(&adapter->Display,

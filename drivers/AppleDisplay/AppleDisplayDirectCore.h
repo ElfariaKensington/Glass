@@ -34,7 +34,16 @@ enum asi_dcp_board_id {
 
 enum asi_dcp_proto_kind {
     ASI_DCP_PROTO_H17G_26 = 0, /* J813 (T8142, macOS 26.x) */
-    ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
+    ASI_DCP_PROTO_V27_2 = 1,   /* macOS 27.2 (26B123/26B131) */
+    ASI_DCP_PROTO_V27_3 = 2,   /* macOS 27.3 (26C60/26C62) */
+};
+
+/* Optional session-level protocol override (0 = use board->proto). */
+enum asi_dcp_proto_override {
+    ASI_DCP_PROTO_OVERRIDE_NONE = 0,
+    ASI_DCP_PROTO_OVERRIDE_H17G_26 = 1,
+    ASI_DCP_PROTO_OVERRIDE_V27_2 = 2,
+    ASI_DCP_PROTO_OVERRIDE_V27_3 = 3,
 };
 
 enum asi_direct_role {

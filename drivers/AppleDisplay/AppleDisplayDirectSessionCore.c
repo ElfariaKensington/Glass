@@ -22,11 +22,22 @@ static uint32_t board_stream_sid(const struct asi_dcp_board_config *board,
     }
 }
 
+static int session_proto_is_v27(const struct asi_direct_session *s)
+{
+    return s != NULL &&
+           (s->proto == ASI_DCP_PROTO_V27_2 || s->proto == ASI_DCP_PROTO_V27_3);
+}
+
 static const char *session_swap_tag(const struct asi_direct_session *s,
                                     enum asi_dcp_h17g_method m)
 {
-    if (s != NULL && s->board != NULL &&
-        s->board->proto == ASI_DCP_PROTO_V27_2) {
+    if (s != NULL && s->proto == ASI_DCP_PROTO_V27_3) {
+        if (m == ASI_DCP_H17G_SWAP_START)
+            return asi_dcp_v27_3_method_tag(ASI_DCP_V27_SWAP_START);
+        if (m == ASI_DCP_H17G_SWAP_SUBMIT)
+            return asi_dcp_v27_3_method_tag(ASI_DCP_V27_SWAP_SUBMIT);
+    }
+    if (s != NULL && s->proto == ASI_DCP_PROTO_V27_2) {
         if (m == ASI_DCP_H17G_SWAP_START)
             return asi_dcp_v27_2_method_tag(ASI_DCP_V27_SWAP_START);
         if (m == ASI_DCP_H17G_SWAP_SUBMIT)
@@ -37,10 +48,7 @@ static const char *session_swap_tag(const struct asi_direct_session *s,
 
 static const char *session_done_tag(const struct asi_direct_session *s)
 {
-    return (s != NULL && s->board != NULL &&
-            s->board->proto == ASI_DCP_PROTO_V27_2)
-               ? "D594"
-               : "D590";
+    return session_proto_is_v27(s) ? "D594" : "D590";
 }
 
 static struct ntasi_rtkit_runtime *rtkit_of(struct asi_direct_session *s)
@@ -755,7 +763,7 @@ static int owed_reply(struct asi_direct_session *s, uint64_t payload)
     if (s->owed.method == ASI_DCP_H17G_SWAP_START) {
         uint32_t id = 0, ret = 1;
 
-        if ((s->board->proto == ASI_DCP_PROTO_V27_2
+        if ((session_proto_is_v27(s)
                  ? asi_dcp_v27_start_reply(s->owed.reply, s->owed.out_len, &id,
                                            &ret) == ASI_DCP_V27_OK
                  : asi_dcp_h17g_start_reply(s->owed.reply, s->owed.out_len, &id,
@@ -763,7 +771,7 @@ static int owed_reply(struct asi_direct_session *s, uint64_t payload)
             ret == 0 && id != 0)
             s->open_swap_id = id;
     } else if (s->owed.method == ASI_DCP_H17G_SWAP_SUBMIT) {
-        if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+        if (session_proto_is_v27(s)) {
             struct asi_dcp_v27_submit_reply v27_reply;
 
             if (asi_dcp_v27_submit_reply_parse(s->owed.reply, s->owed.out_len,
@@ -1151,6 +1159,14 @@ int asi_direct_session_init(struct asi_direct_session *session,
     session->opaque = opaque;
     session->config = *config;
     session->board = board;
+    if (config->proto_override == ASI_DCP_PROTO_OVERRIDE_H17G_26)
+        session->proto = ASI_DCP_PROTO_H17G_26;
+    else if (config->proto_override == ASI_DCP_PROTO_OVERRIDE_V27_2)
+        session->proto = ASI_DCP_PROTO_V27_2;
+    else if (config->proto_override == ASI_DCP_PROTO_OVERRIDE_V27_3)
+        session->proto = ASI_DCP_PROTO_V27_3;
+    else
+        session->proto = board->proto;
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         session->streams[i].session = session;
         session->streams[i].sid = board_stream_sid(board, i);
@@ -1258,7 +1274,7 @@ int asi_direct_session_start(struct asi_direct_session *session)
 
     enter(s, ASI_DIRECT_STEP_ENDPOINTS);
     if (!advertised(rt, ASI_DIRECT_EP_SYSTEM) ||
-        (s->board->proto != ASI_DCP_PROTO_V27_2 &&
+        (!session_proto_is_v27(s) &&
          !advertised(rt, ASI_DIRECT_EP_REMOTE_ALLOC)) ||
         !advertised(rt, ASI_DIRECT_EP_IOMFB)) {
         fail(s, ASI_DIRECT_SESSION_ERR_ENDPOINT, 0);
@@ -1327,7 +1343,7 @@ int asi_direct_session_start(struct asi_direct_session *session)
         fail(s, ASI_DIRECT_SESSION_ERR_SHMEM, status);
         return s->status;
     }
-    if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+    if (session_proto_is_v27(s)) {
         struct asi_dcp_h17g_window v27_regs[ASI_DCP_H17G_REGISTER_WINDOWS];
         uint32_t rc = s->board->d411_reg_count;
 
@@ -1337,11 +1353,17 @@ int asi_direct_session_start(struct asi_direct_session *session)
             v27_regs[i].base = s->board->d411_regs[i].start;
             v27_regs[i].length = s->board->d411_regs[i].length;
         }
-        status = asi_dcp_h17g_client_init_v27_2(
-            &s->client, &client_ops, s, v27_regs, rc,
-            s->board->bw_scratch_addr, s->board->bw_doorbell_addr,
-            s->board->clocks_hz, s->board->clock_count,
-            s->config.dfb_region_size);
+        status = (s->proto == ASI_DCP_PROTO_V27_3)
+                     ? asi_dcp_h17g_client_init_v27_3(
+                           &s->client, &client_ops, s, v27_regs, rc,
+                           s->board->bw_scratch_addr, s->board->bw_doorbell_addr,
+                           s->board->clocks_hz, s->board->clock_count,
+                           s->config.dfb_region_size)
+                     : asi_dcp_h17g_client_init_v27_2(
+                           &s->client, &client_ops, s, v27_regs, rc,
+                           s->board->bw_scratch_addr, s->board->bw_doorbell_addr,
+                           s->board->clocks_hz, s->board->clock_count,
+                           s->config.dfb_region_size);
     } else {
         status = asi_dcp_h17g_client_init(&s->client, &client_ops, s,
                                           s->config.regs, s->config.clock_hz);
@@ -1386,7 +1408,7 @@ int asi_direct_session_start(struct asi_direct_session *session)
      * valid 120 Hz entry. Strictly skipped on single-mode panels (J813) and
      * fail-safe (keeps 60 Hz inherited mode if the mode switch is rejected). */
     s->active_refresh_hz = 60u;
-    if (s->board->proto == ASI_DCP_PROTO_V27_2 &&
+    if (session_proto_is_v27(s) &&
         s->board->preferred_refresh_hz == 120u &&
         s->client.timings_parsed &&
         s->client.timings.modes_seen > 1u &&
@@ -1466,12 +1488,14 @@ static int swap_call(struct asi_direct_session *s, enum asi_dcp_h17g_method m,
     const char *tag = session_swap_tag(s, m);
     int status;
 
-    if (s->board->proto == ASI_DCP_PROTO_V27_2) {
+    if (session_proto_is_v27(s)) {
         if (m == ASI_DCP_H17G_SWAP_START) {
             want_in = ASI_DCP_V27_START_SIZE;
             want_out = ASI_DCP_H17G_START_REPLY_SIZE;
         } else if (m == ASI_DCP_H17G_SWAP_SUBMIT) {
-            want_in = ASI_DCP_V27_SWAP_SIZE;
+            want_in = (s->proto == ASI_DCP_PROTO_V27_3)
+                          ? ASI_DCP_V27_3_SWAP_SIZE
+                          : ASI_DCP_V27_SWAP_SIZE;
             want_out = ASI_DCP_H17G_SUBMIT_REPLY_SIZE;
         } else {
             return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
@@ -1485,13 +1509,17 @@ static int swap_call(struct asi_direct_session *s, enum asi_dcp_h17g_method m,
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
     s->dcpep.call_deadline_us = now_us(s) + ASI_DIRECT_SWAP_CALL_US;
     offset = s->dcpep.command_offset;
-    note_event(s, ASI_DIRECT_EV_SEND, tag,
-               m == ASI_DCP_H17G_SWAP_SUBMIT && in_len >= 0x9cu
-                   ? (uint32_t)((const uint8_t *)in)[0x98] |
-                         (uint32_t)((const uint8_t *)in)[0x99] << 8 |
-                         (uint32_t)((const uint8_t *)in)[0x9a] << 16 |
-                         (uint32_t)((const uint8_t *)in)[0x9b] << 24
-                   : 0u);
+    {
+        const uint32_t sid_off =
+            (s->proto == ASI_DCP_PROTO_V27_3) ? 0xd8u : 0x98u;
+        note_event(s, ASI_DIRECT_EV_SEND, tag,
+                   m == ASI_DCP_H17G_SWAP_SUBMIT && in_len >= sid_off + 4u
+                       ? (uint32_t)((const uint8_t *)in)[sid_off] |
+                             (uint32_t)((const uint8_t *)in)[sid_off + 1u] << 8 |
+                             (uint32_t)((const uint8_t *)in)[sid_off + 2u] << 16 |
+                             (uint32_t)((const uint8_t *)in)[sid_off + 3u] << 24
+                       : 0u);
+    }
     status = asi_dcp_dcpep_runtime_call(&s->dcpep, tag,
                                         in, in_len, out_len, out, out_len);
     s->dcpep.call_deadline_us = 0;
@@ -1556,9 +1584,11 @@ static int swap_run(struct asi_direct_session *s, struct asi_direct_swap_result 
     uint8_t start_in[ASI_DCP_H17G_START_SIZE];
     uint8_t start_out[ASI_DCP_H17G_START_REPLY_SIZE];
     uint8_t submit_out[ASI_DCP_H17G_SUBMIT_REPLY_SIZE];
-    const int is_v27 = s->board->proto == ASI_DCP_PROTO_V27_2;
-    const uint32_t submit_len = is_v27 ? ASI_DCP_V27_SWAP_SIZE
-                                       : ASI_DCP_H17G_SUBMIT_SIZE;
+    const int is_v27_3 = s->proto == ASI_DCP_PROTO_V27_3;
+    const int is_v27 = session_proto_is_v27(s);
+    const uint32_t submit_len = is_v27_3 ? ASI_DCP_V27_3_SWAP_SIZE
+                                         : (is_v27 ? ASI_DCP_V27_SWAP_SIZE
+                                                   : ASI_DCP_H17G_SUBMIT_SIZE);
     int status;
 
     memset(r, 0, sizeof(*r));
@@ -1615,23 +1645,31 @@ static int swap_run(struct asi_direct_session *s, struct asi_direct_swap_result 
 
     if (is_v27) {
         if (present == NULL) {
-            status = asi_dcp_v27_blank_pack(s->swap_record, submit_len,
-                                            r->swap_id,
-                                            s->board->panel_max_nits);
+            status = is_v27_3
+                         ? asi_dcp_v27_3_blank_pack(s->swap_record, submit_len,
+                                                    r->swap_id,
+                                                    s->board->panel_max_nits)
+                         : asi_dcp_v27_blank_pack(s->swap_record, submit_len,
+                                                  r->swap_id,
+                                                  s->board->panel_max_nits);
             if (status == ASI_DCP_V27_OK && s->cursor_slot_valid &&
                 s->cursor_slot < ASI_DCP_H17G_SURFACES &&
                 (s->cursor_hw_visible || s->cursor_clear_pending)) {
                 /* Ensure an active cursor slot (e.g. slot 1 on J516c) is cleared during blank. */
                 uint8_t bit = (uint8_t)(1u << s->cursor_slot);
-                s->swap_record[0x14cu] |= bit;
-                s->swap_record[0x150u] |= bit;
+                const uint32_t en_off = is_v27_3 ? 0x18cu : 0x14cu;
+                s->swap_record[en_off] |= bit;
+                s->swap_record[en_off + 4u] |= bit;
             }
         } else {
             struct asi_dcp_h17g_swap swap = *present;
 
             swap.swap_id = r->swap_id;
-            status = asi_dcp_v27_swap_pack_h17g(s->swap_record, submit_len,
-                                                &swap);
+            status = is_v27_3
+                         ? asi_dcp_v27_3_swap_pack_h17g(s->swap_record, submit_len,
+                                                        &swap)
+                         : asi_dcp_v27_swap_pack_h17g(s->swap_record, submit_len,
+                                                      &swap);
         }
         if (status != ASI_DCP_V27_OK)
             return swap_fail(r, ASI_DIRECT_SESSION_ERR_SWAP, status);
@@ -1763,7 +1801,7 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
      * in DCP's 24 MHz timebase (Linux iomfb_template.c dcp_swap_time() /
      * dcp_swap_prev_time()). Left 0 on a 120 Hz panel, DCP completes swaps
      * only every second vblank (60 Hz). */
-    if (session->board->proto == ASI_DCP_PROTO_V27_2 &&
+    if (session_proto_is_v27(session) &&
         session->active_refresh_hz == 120u &&
         session->ops.now_ticks_24mhz != NULL) {
         uint64_t now_ts = session->ops.now_ticks_24mhz(session->opaque);

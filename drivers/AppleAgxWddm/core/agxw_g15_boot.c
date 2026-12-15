@@ -1429,11 +1429,25 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
                            const uint64_t *iomap_vas)
 {
     const struct agxw_g15_chip_spec *chip = s->chip;
+    const uint32_t is_27_3 =
+        (b->config.fw_v27_3 != 0u) ||
+        (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu, b->config.g15c_text.size) != 0u);
+    const size_t s273 = is_27_3 != 0u ? 4u : 0u;
 
     /* 1. ROOT (0xc8 bytes) */
     {
         uint8_t *root = (uint8_t *)s->init[AGXW_G15_ID_ROOT].buf.cpu;
-        put64u(root, 0x00u, chip->root_magic);
+        uint64_t root_magic = chip->root_magic;
+        if (is_27_3 != 0u)
+        {
+            /* macOS 27.3 (26C60/26C62, RTKit-3514.60.8):
+             * G16G (0x0c8a836f039204b8) -> 0x0c8a836f039804b8 (+0x60000);
+             * G15C/G15S/G15G -> +0x40000 (0x049a / 0x0398). */
+            root_magic += (root_magic == UINT64_C(0x0c8a836f039204b8))
+                              ? UINT64_C(0x0000000000060000)
+                              : UINT64_C(0x0000000000040000);
+        }
+        put64u(root, 0x00u, root_magic);
         put64u(root, 0x08u, s->init[AGXW_G15_ID_BRN].va);
         put64u(root, 0x18u, s->init[AGXW_G15_ID_RUNTIME].va);
         put64u(root, 0x20u, s->init[AGXW_G15_ID_GLOBALS].va);
@@ -1642,12 +1656,11 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(m, 0x2670u, 7u);
             put32u(m, 0x268cu, 1u);
             put32u(m, 0x26b8u, 1u);
-            /* 26B123 G15C/G15S policy flags (matching Linux g16/fw/initdata.rs G15S_26B123
-             * main_policy: +0x275c=1, +0x2786=1, +0x278a=1). +0x2786 enables hardware
-             * shader-progress sampling during DM2 stall checks; +0x275c copied at 0x32f40. */
-            put32u(m, 0x275cu, 1u);
-            put32u(m, 0x2786u, 1u);
-            put32u(m, 0x278au, 1u);
+            /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
+             * at +0x2720). */
+            put32u(m, 0x275cu + s273, 1u);
+            put32u(m, 0x2786u + s273, 1u);
+            put32u(m, 0x278au + s273, 1u);
         }
 
         /* 6. POWER_PERFORMANCE (0x9c68 bytes; G15C/G15S 26B123 verified layout) */
@@ -1829,13 +1842,13 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
 
             if (chip->is_g15s_main_policy != 0u)
             {
-                put32u(m, 0x275cu, 1u);
-                put32u(m, 0x2786u, 1u);
-                put32u(m, 0x278au, 1u);
+                put32u(m, 0x275cu + s273, 1u);
+                put32u(m, 0x2786u + s273, 1u);
+                put32u(m, 0x278au + s273, 1u);
             }
             else
             {
-                put32u(m, 0x277eu, 1u);
+                put32u(m, 0x277eu + s273, 1u);
             }
         }
 
@@ -2232,7 +2245,12 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
         if (i == AGXW_G15_ID_GLOBALS)
             obj_sz = chip->globals_size;
         else if (i == AGXW_G15_ID_MAIN)
-            obj_sz = chip->main_size;
+            obj_sz = chip->main_size +
+                     (((b->config.fw_v27_3 != 0u) ||
+                       (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu,
+                                                  b->config.g15c_text.size) != 0u))
+                          ? 4u
+                          : 0u);
         else if (i == AGXW_G15_ID_POWER_PERFORMANCE)
             obj_sz = chip->power_perf_size;
         if (i == AGXW_G15_ID_UMA)
