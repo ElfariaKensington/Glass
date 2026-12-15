@@ -1154,7 +1154,11 @@ static int J813sS2rPowerDown(void *Opaque)
     /* Mute mailbox ISR before stopping CPU and cutting domain power.
      * Set Armed=0 first so ISR exits early, then poll ProducerBusy without
      * acquiring it (PASSIVE_LEVEL must never write ProducerBusy). */
-    C->S2rSavedIrqArmed = InterlockedExchange(&J813sIrq.Armed, 0);
+    {
+        LONG prev = InterlockedExchange(&J813sIrq.Armed, 0);
+        if (prev)
+            C->S2rSavedIrqArmed = prev;
+    }
     KeMemoryBarrier();
     /* Poll for any in-flight ISR to finish (max 5ms) */
     for (ULONG i = 0; i < 1000u; i++) {
@@ -1369,7 +1373,7 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
     if (C->S2rPwrgate != NULL)
         MmUnmapIoSpace(C->S2rPwrgate, J813S_T8142_PMGR_PWRGATE_LEN);
     if (C->S2rPsWrDis != NULL)
-        MmUnmapIoSpace(C->S2rPsWrDis, J813S_PAGE);
+        MmUnmapIoSpace(C->S2rPsWrDis, 0x1000u);
     if (C->Ram != NULL)
         ExFreePool(C->Ram);
 }
@@ -2489,7 +2493,7 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
                                      J813S_T8142_PMGR_PWRGATE_LEN, TRUE);
             C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
-                                     J813S_PAGE, TRUE);
+                                     0x1000u, TRUE);
             if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
                 C->S2rPsWrDis != NULL)
                 C->S2rEnabled = TRUE;
@@ -3405,7 +3409,9 @@ VOID AppleDisplayDirectOwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
     if (Run == NULL)
         goto out;
     J813sLock(Run);
-    if (!Run->Stopped && Run->SessionUsed) {
+    if (!Run->Stopped && Run->SessionUsed &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_DOMAINS_OFF &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_FAULTED) {
         asi_direct_session_dart_snapshot(Run->Session,
             &Run->Session->dart_collect, 5u, 0u);
         Sequence = ++Run->Owner.collect_sequence;
@@ -3595,6 +3601,12 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
         J813sUnlock(Run);
         return STATUS_SUCCESS;
     }
+    if (Run->Session != NULL &&
+        (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+         Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED)) {
+        J813sUnlock(Run);
+        return STATUS_DEVICE_NOT_READY;
+    }
     Status = asi_direct_owner_attach_surface(&Run->Owner, Run->Session,
                                            Run->Gate,
                                            (uint64_t)Physical.QuadPart, Width,
@@ -3631,7 +3643,10 @@ NTSTATUS AppleDisplayDirectOwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_DEVICE_NOT_READY;
     J813sLock(Run);
-    if (Run->Stopped || Run->Quiescing) {
+    if (Run->Stopped || Run->Quiescing ||
+        (Run->Session != NULL &&
+         (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+          Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED))) {
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -3776,9 +3791,8 @@ NTSTATUS AppleDisplayDirectOwnerQuiesce(VOID)
     
     J813sLock(Run);
     /* If S2R is suspended, resume DCP before quiesce to ensure mailbox works */
-    if (Run->Session != NULL && 
-        (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
-         Run->Session->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED)) {
+    if (Run->Session != NULL &&
+        Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING) {
         Status = asi_direct_session_s2r_resume(Run->Session);
         if (Status != ASI_DIRECT_SESSION_OK) {
             /* Cannot resume - return busy, do not wedge */
@@ -3891,7 +3905,10 @@ VOID AppleDisplayDirectOwnerStop(VOID)
     J813sLock(Run);
     /* Item 66: the POST framebuffer back on the panel before BasicDisplay
      * draws into it again. */
-    if (!Run->External.active)
+    if (!Run->External.active &&
+        (Run->Session == NULL ||
+         (Run->Session->s2r_state != ASI_DIRECT_S2R_DOMAINS_OFF &&
+          Run->Session->s2r_state != ASI_DIRECT_S2R_FAULTED)))
         (VOID)asi_direct_owner_flip_disable(&Run->Owner, Run->Session);
     if (InterlockedExchange(&J813sHvFbPaused, 0) != 0)
         J813sHvFbShadowCtl(0ULL);

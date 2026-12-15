@@ -372,6 +372,11 @@ void asi_direct_session_dart_snapshot(struct asi_direct_session *session,
     snap->batch = batch;
     snap->t10us = (uint32_t)((session->ops.now_us(session->opaque) -
                               session->start_us) / 10u);
+    if (session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+        snap->status = ASI_DIRECT_SESSION_ERR_STATE;
+        return;
+    }
     snap->status = session->ops.dart_errors != NULL
                        ? session->ops.dart_errors(session->opaque, snap)
                        : ASI_DIRECT_SESSION_ERR_STATE;
@@ -2609,8 +2614,17 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (s->s2r_state == ASI_DIRECT_S2R_RUNNING)
         return ASI_DIRECT_SESSION_OK;
-    if (s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
-        /* Attempt power cycle recovery */
+    if (s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
+        s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED) {
+        /* Clean power-down before recovery so IRQ/CPU/DART/PMGR are quiescent */
+        if (s->ops.s2r_power_down != NULL) {
+            status = s->ops.s2r_power_down(s->opaque);
+            if (status != 0) {
+                s->s2r_last_status = status;
+                s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+                return ASI_DIRECT_SESSION_ERR_POWER;
+            }
+        }
         s->s2r_state = ASI_DIRECT_S2R_DOMAINS_OFF;
     }
 
@@ -2648,8 +2662,9 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     status = asi_dcp_h17g_client_s2r_power(&s->client, true, true, true);
     s->dcpep.call_deadline_us = 0;
     
-    /* Track OOB failure for fallback decision */
-    if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
+    /* Scope in-band A534(1) fallback strictly to OOBCMD A534(1) failure */
+    if (s->s2r_last_call_idx == 7u &&
+        (status != ASI_DCP_H17G_CLIENT_OK || s->crashed)) {
         oob_failed = 1;
         s->s2r_534_failed = 1;
     }
