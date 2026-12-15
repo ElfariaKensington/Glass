@@ -2533,7 +2533,10 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
 
     if (!State->AdtBoardValid) {
         if (State->Prof.Board == NtasiAopBoardJ813) {
-            RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
+                RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+            else
+                RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
             State->AdtBoardValid = TRUE;
         } else {
             RtlCopyMemory(State->AdtBoard, "j804\0\0\0\0", NTASI_SGV2_BOARD_MAX);
@@ -2562,9 +2565,16 @@ static NTSTATUS T8152AmpRunScript(PNTASI_AOP_T8152_STATE State, ULONG AmpIdx,
     if (AmpIdx >= State->Prof.AmpCount)
         return STATUS_INVALID_PARAMETER;
     addr = State->Prof.Amps[AmpIdx].i2c_addr;
-    if (ntasi_tas2764_audit_script(Writes, Count) != NTASI_TAS2764_OK) {
-        T8152_LOG(DPFLTR_ERROR_LEVEL, "SN012776 amp %u script REJECTED by safety auditor!", AmpIdx);
-        return STATUS_ACCESS_DENIED;
+    {
+        unsigned int auditFloor =
+            (State->Prof.Board == NtasiAopBoardJ813 && State->SpeakerguardRequiredReg != 0u)
+                ? (unsigned int)State->EffectiveDvcFloor
+                : NTASI_TAS2764_DVC_FLOOR;
+        if (ntasi_tas2764_audit_script_floor(Writes, Count, auditFloor) != NTASI_TAS2764_OK) {
+            T8152_LOG(DPFLTR_ERROR_LEVEL, "SN012776 amp %u script REJECTED by safety auditor (floor=%u)!",
+                      AmpIdx, auditFloor);
+            return STATUS_ACCESS_DENIED;
+        }
     }
 
     for (i = 0u; i < Count; i++) {
@@ -2602,6 +2612,28 @@ static BOOLEAN T8152SpeakerOutputPermitted(PNTASI_AOP_T8152_STATE State)
     return (State->SpeakerAudibleReg != 0u && bopValid) ? TRUE : FALSE;
 }
 
+static ULONG T8152ReadSpeakerDvcFloorRegistry(WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    ULONG value = NTASI_TAS2764_DVC_FLOOR;
+    DECLARE_CONST_UNICODE_STRING(name, L"SpeakerDvcFloorRaw");
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &key);
+    if (NT_SUCCESS(status)) {
+        ULONG tmp = 0u;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &tmp)) &&
+            tmp <= NTASI_TAS2764_DVC_CHIP_MAX) {
+            value = tmp;
+        }
+        WdfRegistryClose(key);
+    }
+    return value;
+}
+
 static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
 {
     ULONG i;
@@ -2613,7 +2645,13 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
 
     State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
     State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
-    State->EffectiveDvcFloor = ntasi_t8152_clamp_dvc(0u, State->Handoff.dvc_floor);
+    if (State->Prof.Board == NtasiAopBoardJ813 &&
+        State->SpeakerguardRequiredReg != 0u &&
+        State->SpeakerAudibleReg == 1u) {
+        State->EffectiveDvcFloor = T8152ReadSpeakerDvcFloorRegistry(State->Device);
+    } else {
+        State->EffectiveDvcFloor = ntasi_t8152_clamp_dvc(0u, State->Handoff.dvc_floor);
+    }
 
     gainMax = (State->Handoff.amp_gain_max > 0u &&
                State->Handoff.amp_gain_max <= NTASI_TAS2764_AMP_GAIN_MAX)
@@ -2663,6 +2701,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
 
             RtlZeroMemory(&q, sizeof(q));
             q.amp_index = i;
+            q.amp_count = State->Prof.AmpCount;
             q.amp_gain = gainMax;
             q.dvc = NTASI_TAS2764_DVC_LOCKED;
             q.bop_config = bopPtr;
@@ -2822,10 +2861,16 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
             wantDvc = ntasi_spksafe_supervisor_dvc(&State->Supervisor, i);
         }
         WdfSpinLockRelease(State->DmaLock);
-        wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
+        if (State->Prof.Board != NtasiAopBoardJ813) {
+            wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
+        }
 
-        if (ntasi_tas2764_build_output_enable_script(wantDvc, script,
-                                                     RTL_NUMBER_OF(script), &count) !=
+        if (((State->Prof.Board == NtasiAopBoardJ813 && State->SpeakerguardRequiredReg != 0u)
+                 ? ntasi_tas2764_build_output_enable_script_floor(
+                       wantDvc, State->EffectiveDvcFloor, script,
+                       RTL_NUMBER_OF(script), &count)
+                 : ntasi_tas2764_build_output_enable_script(
+                       wantDvc, script, RTL_NUMBER_OF(script), &count)) !=
             NTASI_TAS2764_OK) {
             WdfSpinLockAcquire(State->DmaLock);
             ntasi_sgv2_on_hard_fault(&State->Sgv2);
@@ -4235,6 +4280,14 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
         goto fail;
     }
     st->HandoffValid = TRUE;
+    if (st->Prof.Board == NtasiAopBoardJ813 &&
+        st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
+        st->Prof.Amps = ntasi_t8142_j815_amps;
+        st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
+        st->Prof.SpkrSlots = NTASI_T8142_J815_SPKR_SLOTS;
+        st->Prof.SpkrFrameBytes = NTASI_T8142_J815_SPKR_FRAME_BYTES;
+        st->Prof.SenseFrameBytes = NTASI_T8142_J815_SENSE_FRAME_BYTES;
+    }
     st->ArenaVa = (PUCHAR)st->Mapped[NTASI_T8152_RES_ARENA];
     RtlZeroMemory(st->ArenaVa + NTASI_T8152_ARENA_SENSORS_OFF, NTASI_T8152_PAGE_SIZE);
 
@@ -4257,12 +4310,12 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                              TRUE, TRUE, NTASI_T8142_CH_SPKR_TX, NTASI_T8142_BLOCK_SPKR,
                              ntasi_t8142_admac_bus_width(4u, 4u), st->ArenaVa,
                              st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SPKR_OFF,
-                             NTASI_T8152_SPKR_PERIOD_FRAMES * NTASI_T8142_SPKR_FRAME_BYTES);
+                             NTASI_T8152_SPKR_PERIOD_FRAMES * st->Prof.SpkrFrameBytes);
         T8152InitChannelDesc(&st->ChSense, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                              TRUE, FALSE, NTASI_T8142_CH_SENSE_RX, NTASI_T8142_BLOCK_SENSE,
                              ntasi_t8142_admac_bus_width(2u, 4u), st->ArenaVa,
                              st->Handoff.dva_sid0_base, NTASI_T8152_ARENA_SENSE_OFF,
-                             NTASI_T8152_SENSE_PERIOD_FRAMES * NTASI_T8142_SENSE_FRAME_BYTES);
+                             NTASI_T8152_SENSE_PERIOD_FRAMES * st->Prof.SenseFrameBytes);
         T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                              TRUE, TRUE, NTASI_T8142_CH_COUT_TX, NTASI_T8142_BLOCK_COUT,
                              ntasi_t8142_admac_bus_width(4u, 2u), st->ArenaVa,

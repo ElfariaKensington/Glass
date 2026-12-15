@@ -15,13 +15,19 @@ int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
                                  uint64_t mapped_arena_size)
 {
     int rc;
+    uint32_t expected_amps;
 
     if (h == NULL)
         return NTASI_AOP_ERR_ARGUMENT;
-    if (h->magic != J804_AUDIO_HANDOFF_MAGIC || h->ext_magic != J813_AUDIO_EXT_MAGIC ||
-        h->ext_board_id != J813_AUDIO_BOARD_ID)
+    if (h->magic != J804_AUDIO_HANDOFF_MAGIC || h->ext_magic != J813_AUDIO_EXT_MAGIC)
         return NTASI_AOP_ERR_MISMATCH;
-    if (h->ext_amp_count != NTASI_T8142_AMP_COUNT)
+    if (h->ext_board_id == J813_AUDIO_BOARD_ID)
+        expected_amps = NTASI_T8142_AMP_COUNT;
+    else if (h->ext_board_id == J815_AUDIO_BOARD_ID)
+        expected_amps = NTASI_T8142_J815_AMP_COUNT;
+    else
+        return NTASI_AOP_ERR_MISMATCH;
+    if (h->ext_amp_count != expected_amps)
         return NTASI_AOP_ERR_UNSUPPORTED;
     if ((h->ext_dva_leap_base & (NTASI_T8152_PAGE_SIZE - 1u)) != 0u)
         return NTASI_AOP_ERR_MALFORMED;
@@ -194,6 +200,15 @@ const struct ntasi_tas2764_amp_desc ntasi_t8142_j813_amps[NTASI_T8142_AMP_COUNT]
     { "Right Tweeter", 0x3Cu, 3u, 3u, 14u, 12u, NTASI_TAS2764_TWEETER, 0u },
 };
 
+const struct ntasi_tas2764_amp_desc ntasi_t8142_j815_amps[NTASI_T8142_J815_AMP_COUNT] = {
+    { "Left Woofer 1",  0x38u, 3u, 0u,  2u,  0u, NTASI_TAS2764_WOOFER,  0u },
+    { "Right Woofer 1", 0x3Bu, 3u, 1u,  6u,  4u, NTASI_TAS2764_WOOFER,  0u },
+    { "Left Tweeter",   0x39u, 3u, 2u, 10u,  8u, NTASI_TAS2764_TWEETER, 0u },
+    { "Right Tweeter",  0x3Cu, 3u, 3u, 14u, 12u, NTASI_TAS2764_TWEETER, 0u },
+    { "Left Woofer 2",  0x3Au, 3u, 4u, 18u, 16u, NTASI_TAS2764_WOOFER,  0u },
+    { "Right Woofer 2", 0x3Du, 3u, 5u, 22u, 20u, NTASI_TAS2764_WOOFER,  0u },
+};
+
 static const uint8_t t8142_no_tx_zd[8] = { 0u };
 
 int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *params,
@@ -202,14 +217,25 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
 {
     struct ntasi_t8152_amp_script_opts opts;
     struct ntasi_t8152_amp_init_params p;
+    const struct ntasi_tas2764_amp_desc *table;
+    uint32_t limit;
 
     if (params == NULL || out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
-    if (params->amp_index >= NTASI_T8142_AMP_COUNT)
+    if (params->amp_count == NTASI_T8142_J815_AMP_COUNT) {
+        table = ntasi_t8142_j815_amps;
+        limit = NTASI_T8142_J815_AMP_COUNT;
+    } else if (params->amp_count == 0u || params->amp_count == NTASI_T8142_AMP_COUNT) {
+        table = ntasi_t8142_j813_amps;
+        limit = NTASI_T8142_AMP_COUNT;
+    } else {
+        return NTASI_TAS2764_ERR_ARGUMENT;
+    }
+    if (params->amp_index >= limit)
         return NTASI_TAS2764_ERR_ARGUMENT;
 
     memset(&opts, 0, sizeof(opts));
-    opts.amp = &ntasi_t8142_j813_amps[params->amp_index];
+    opts.amp = &table[params->amp_index];
     opts.default_tx_zd = t8142_no_tx_zd;
     if (params->dc_blk_valid) {
         opts.dc_blk0 = params->dc_blk[0];
@@ -239,7 +265,9 @@ bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop
 
 uint8_t ntasi_t8142_dvc_for_ceiling(int32_t ceiling_cdb, uint32_t dvc_floor)
 {
-    uint32_t min_dvc = ntasi_t8152_clamp_dvc(0u, dvc_floor);
+    uint32_t min_dvc = (dvc_floor <= NTASI_TAS2764_DVC_CHIP_MAX)
+                           ? dvc_floor
+                           : NTASI_TAS2764_DVC_CHIP_MAX;
     uint32_t steps;
 
     if (ceiling_cdb >= 0)
@@ -269,6 +297,25 @@ void ntasi_t8142_convert_4ch_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch
         const uint8_t *frame = src + f * 4u * bytes;
         ntasi_t8152_convert_to_cout_frames(frame, dst_4ch_s32 + f * 4u, 1u, src_bits);
         ntasi_t8152_convert_to_cout_frames(frame + 2u * bytes, dst_4ch_s32 + f * 4u + 2u, 1u,
+                                           src_bits);
+    }
+}
+
+void ntasi_t8142_convert_6ch_to_spkr_frames(const uint8_t *src, int32_t *dst_6ch_s32,
+                                            size_t frames, uint32_t src_bits)
+{
+    size_t f;
+    uint32_t bytes = src_bits / 8u;
+
+    if (src == NULL || dst_6ch_s32 == NULL || (bytes != 2u && bytes != 3u && bytes != 4u))
+        return;
+    for (f = 0u; f < frames; f++) {
+        /* Convert 2 samples at a time: (LW1, RW1), (LT, RT), (LW2, RW2). */
+        const uint8_t *frame = src + f * 6u * bytes;
+        ntasi_t8152_convert_to_cout_frames(frame, dst_6ch_s32 + f * 6u, 1u, src_bits);
+        ntasi_t8152_convert_to_cout_frames(frame + 2u * bytes, dst_6ch_s32 + f * 6u + 2u, 1u,
+                                           src_bits);
+        ntasi_t8152_convert_to_cout_frames(frame + 4u * bytes, dst_6ch_s32 + f * 6u + 4u, 1u,
                                            src_bits);
     }
 }
