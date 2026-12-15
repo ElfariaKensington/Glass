@@ -62,11 +62,14 @@ CreateEventW
 CreateFileA
 CreateThread
 DeviceIoControl
+FreeLibrary
 GetCurrentThread
 GetLastError
+GetProcAddress
 GetProcessHeap
 HeapAlloc
 HeapFree
+LoadLibraryA
 ResetEvent
 SetEvent
 SetThreadPriority
