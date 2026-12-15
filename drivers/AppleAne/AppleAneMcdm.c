@@ -651,7 +651,10 @@ static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char 
 
 static ULONG AneDieTempDeciC(void)
 {
-    static const char *const keys[] = { "TVD0", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+    /* Live die/fabric SMC keys (avoid boot-latched peak-hold Tf*6 keys). */
+    static const char *const keys[] = {
+        "TVD0", "Tp0b", "Tp2A", "Tf04", "Tf14", "Tf24", "Tf34", "Tf44"
+    };
     LONG64 now = (LONG64)KeQueryInterruptTime();
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         now - InterlockedCompareExchange64(&gAneTempStamp, 0, 0) < 10000000LL ||

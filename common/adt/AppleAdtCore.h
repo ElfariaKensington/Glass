@@ -139,6 +139,7 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     switch (chipId) {
     case 0x8103u:
         return APPLE_ADT_MAP_BYTES_M1;
+    case 0x6030u:
     case 0x6031u:
     case 0x6034u:
     case 0x6041u:

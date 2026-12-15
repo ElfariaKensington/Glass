@@ -65,6 +65,7 @@ sources=(
     "$driver/AppleAopBootCore.c"
     "$driver/AppleAopCaptureCore.c"
     "$driver/AppleAopT8152Core.c"
+    "$driver/AppleAopT8142Core.c"
     "$driver/AppleAopT8152Hw.c"
     "$driver/AppleAopT8152Acx.c"
     "$driver/AppleAopHw.c"
@@ -77,6 +78,7 @@ sources=(
     "$driver/../AppleMcaAudio/AppleTas2764Core.c"
     "$driver/../AppleMcaAudio/AppleCs42l84Core.c"
     "$driver/../AppleMcaAudio/AppleSpeakerSafetyCore.c"
+    "$driver/../AppleMcaAudio/AppleMcaSgv2Core.c"
 )
 objects=()
 for source in $sources; do

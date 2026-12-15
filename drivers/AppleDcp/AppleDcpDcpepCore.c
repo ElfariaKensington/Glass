@@ -176,8 +176,8 @@ int asi_dcpep_rx_classify(uint8_t ctx, bool ack, enum asi_dcpep_rx_route *route)
         *route = ASI_DCPEP_RX_CB;
         return ASI_DCPEP_OK;
     }
-    if (ctx == ASI_DCPEP_CTX_OOBCMD) {
-        *route = ASI_DCPEP_RX_OOBCB; /* dcpep.py:145-146, see header note */
+    if (ctx == ASI_DCPEP_CTX_OOBCMD || ctx == ASI_DCPEP_CTX_OOBCB) {
+        *route = ASI_DCPEP_RX_OOBCB; /* dcpep.py:145-146; H17G/v27 sends OOBCB */
         return ASI_DCPEP_OK;
     }
     if (ctx == ASI_DCPEP_CTX_ASYNC) {

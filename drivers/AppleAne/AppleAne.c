@@ -272,6 +272,9 @@ static const ANE_BRIDGE_OP g_T8142BridgeOps[] = {
 };
 
 /* Default T8142 DAPF ranges from t8142-peripherals.dtsi (overridden by live ADT if present) */
+#define ANE_T6030_ENGINE_BASE_PHYS    0x308000000ULL
+#define ANE_T6030_PMGR_BASE_PHYS      0x350700000ULL
+#define ANE_T6030_PMGR_MAP_SIZE       0x10000u
 #define ANE_T6031_ENGINE_BASE_PHYS    0x3C8000000ULL
 #define ANE_T6031_PMGR_BASE_PHYS      0x292280000ULL
 #define ANE_T6031_PMGR_MAP_SIZE       0x10000u
@@ -346,6 +349,28 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
     },
     L"Apple H17 RTKit",
     L"Apple M5 ANE (T8142 H17)",
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6030 = {
+    0x6030u, 15u, 0xc0u, 6u, APPLE_ADT_MAP_BYTES_LARGE,
+    ANE_T6030_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6030_PMGR_BASE_PHYS, ANE_T6030_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
+    0x1804000u, ~3ULL,
+    0x1400044u, 0x1400048u, 0x1408000u,
+    0x1840050u, 0x1844000u, 0x184c000u, 0x1850000u,
+    FALSE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE, FALSE,
+    0x0498u, 0xc008u, 0xc000u, 0xc010u, 0xc018u,
+    5u,
+    {
+        { 0x350700498ULL, 0x35070049bULL },
+        { 0x35070c000ULL, 0x35070c01bULL },
+        { 0x350726c6cULL, 0x350726c6fULL },
+        { 0x2c9468000ULL, 0x2c9468003ULL },
+        { 0x292468000ULL, 0x292468003ULL },
+    },
+    L"Apple H15 RTKit",
+    L"Apple M3 Pro ANE (T6030 H15)",
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
@@ -2801,8 +2826,12 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
                                  APPLE_ADT_AURA_EL2_PA, &Dev->Adt);
     MmUnmapIoSpace(va, mapBytes);
     if (ok && Dev->Adt.AneFound) {
-        if (!Dev->ProfilePinned && Dev->Adt.AneType == 0xe0u)
-            Dev->Profile = &g_ProfileT6031;
+        if (!Dev->ProfilePinned) {
+            if (Dev->Adt.AneType == 0xc0u)
+                Dev->Profile = &g_ProfileT6030;
+            else if (Dev->Adt.AneType == 0xe0u)
+                Dev->Profile = &g_ProfileT6031;
+        }
         return STATUS_SUCCESS;
     }
     Dev->FailStep = 10u;
@@ -3307,7 +3336,10 @@ AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysB
     if (!dev)
         return;
     ExAcquireFastMutex(&dev->Lock);
-    if (EnginePhysBase == ANE_T6031_ENGINE_BASE_PHYS) {
+    if (EnginePhysBase == ANE_T6030_ENGINE_BASE_PHYS) {
+        dev->Profile = &g_ProfileT6030;
+        dev->ProfilePinned = TRUE;
+    } else if (EnginePhysBase == ANE_T6031_ENGINE_BASE_PHYS) {
         dev->Profile = &g_ProfileT6031;
         dev->ProfilePinned = TRUE;
     } else if (EnginePhysBase == ANE_ENGINE_BASE_PHYS) {

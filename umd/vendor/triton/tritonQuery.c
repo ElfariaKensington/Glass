@@ -577,6 +577,7 @@ tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D
     if (pD == NULL || a == NULL || b == NULL)
         return;
     if (a->IsPresentable && b->IsPresentable &&
+        a->IsLinearScanout && b->IsLinearScanout &&
         a->hKMAllocation != 0u && b->hKMAllocation != 0u &&
         a->Width == b->Width && a->Height == b->Height &&
         a->Format == b->Format)

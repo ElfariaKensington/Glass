@@ -832,6 +832,8 @@ static BOOLEAN
 AppleBcmBtBar0Plan(PAPPLE_BCM_BT_DEVICE_CONTEXT Context, ULONG Offset,
                    ULONG Length)
 {
+    if (InterlockedCompareExchange(&Context->BarGateClosed, 0, 0) != 0)
+        return FALSE;
     if (Context->Bar0 == NULL) {
         AppleBcmBtRecordRefusedAccess(Context, "BAR0", AppleBcmBtBar0,
                                       AppleBcmBtBarRefusalNotMapped, 0, Offset,
@@ -916,6 +918,8 @@ AppleBcmBtBar2Plan(PAPPLE_BCM_BT_DEVICE_CONTEXT Context, ULONG Register,
 {
     uint32_t effective = 0;
 
+    if (InterlockedCompareExchange(&Context->BarGateClosed, 0, 0) != 0)
+        return FALSE;
     if (Context->Bar2 == NULL) {
         AppleBcmBtRecordRefusedAccess(Context, "BAR2", AppleBcmBtBar2,
                                       AppleBcmBtBarRefusalNotMapped, 0,
@@ -5858,6 +5862,8 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         return status;
     }
 
+    InterlockedExchange(&Context->BarGateClosed, 0);
+    Context->SuspendedByD0Exit = FALSE;
     Context->InterruptPhaseEligible = TRUE;
     BT_LOG(DPFLTR_INFO_LEVEL, "%s",
           "stage=prepare-hardware-complete function still answers config "
@@ -6251,6 +6257,47 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
     if (context->SyntheticDevice || !context->InterruptPhaseEligible)
         return STATUS_SUCCESS;
     if (context->InterruptPhaseComplete) {
+        if (context->SuspendedByD0Exit) {
+            ULONG rtiStatus = 0;
+            NTSTATUS presentStatus;
+
+            context->SuspendedByD0Exit = FALSE;
+            presentStatus = AppleBcmBtVerifyFunctionPresent(
+                context, "d0-reentry");
+            if (NT_SUCCESS(presentStatus))
+                presentStatus = AppleBcmBtEnsureMemoryDecodeEnabled(
+                    context, "d0-reentry");
+            if (NT_SUCCESS(presentStatus)) {
+                InterlockedExchange(&context->BarGateClosed, 0);
+                if (AppleBcmBtBar2Read32(context, APPLE_BCM_BT_BAR2_RTI_STATUS,
+                                         &rtiStatus) &&
+                    rtiStatus == APPLE_BCM_BT_RTI_STATE_TWO) {
+                    context->TransportReady = TRUE;
+                    context->PollTimerBackedOff = FALSE;
+                    AppleBcmBtStartBthxIo(context);
+                    if (context->PollIntervalMs != 0)
+                        AppleBcmBtStartPollTimer(context);
+                    BT_LOG(DPFLTR_INFO_LEVEL,
+                           "stage=d0-reentry resumed live BCM4388 BT transport "
+                           "(rti=%lu)\n",
+                           rtiStatus);
+                    return STATUS_SUCCESS;
+                } else {
+                    InterlockedExchange(&context->BarGateClosed, 1);
+                    BT_LOG(DPFLTR_WARNING_LEVEL,
+                           "stage=d0-reentry controller RTI not live after D3 "
+                           "(rti=0x%lx); keeping BAR gate closed\n",
+                           rtiStatus);
+                    return STATUS_DEVICE_NOT_READY;
+                }
+            } else {
+                BT_LOG(DPFLTR_WARNING_LEVEL,
+                       "stage=d0-reentry function/decode unavailable after D3 "
+                       "(0x%x); keeping BAR gate closed\n",
+                       presentStatus);
+                return presentStatus;
+            }
+        }
         /*
          * A D0 exit/entry cycle with no intervening ReleaseHardware. The
          * controller has already been booted and its RTI is in state 2;
@@ -6300,6 +6347,26 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                                    context->InterruptCount,
                                    "AppleBcmBluetooth");
     return status;
+}
+
+NTSTATUS
+AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+
+    if (context->SyntheticDevice)
+        return STATUS_SUCCESS;
+
+    BT_LOG(DPFLTR_INFO_LEVEL, "stage=d0-exit target=%d closing BAR gate\n",
+           (int)TargetState);
+    context->TransportReady = FALSE;
+    if (context->PollTimer != NULL)
+        (VOID)WdfTimerStop(context->PollTimer, TRUE);
+    AppleBcmBtStopBthxIo(context);
+    InterlockedExchange(&context->BarGateClosed, 1);
+    if (TargetState != WdfPowerDeviceD3Final)
+        context->SuspendedByD0Exit = TRUE;
+    return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ *
@@ -7063,6 +7130,7 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      */
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmBtEvtD0EntryPostInterruptsEnabled;
+    callbacks.EvtDeviceD0Exit = AppleBcmBtEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
     /* This FDO owns the HCI PDO. Even on a failed power-up/down, finish the
      * child's teardown before revoking the transport it dispatches through. */

@@ -317,8 +317,9 @@ typedef struct _NTASI_ISP_SURFACE {
 #define NTASI_ISP_SERVICE_POLL_MS 4u
 
 /* How long the stop path waits for the firmware to give every buffer back
- * after CISP_CMD_CH_BUFFER_RETURN.  Expiry is logged, not fatal. */
-#define NTASI_ISP_STREAM_DRAIN_MS 50u
+ * after CISP_CMD_CH_BUFFER_RETURN.  A 15-30 fps frame in flight can take
+ * 33-67 ms to complete, so give the firmware 250 ms before marking a leak. */
+#define NTASI_ISP_STREAM_DRAIN_MS 250u
 
 /* How long a BUF_H2T submission waits for its acknowledgement.  Shorter than
  * the 3 s CISP timeout: a submission that has not been taken in a tenth of a
@@ -411,6 +412,7 @@ typedef struct _NTASI_ISP_DEVICE {
     PUCHAR CommandBlock;
     ULONGLONG CommandIova;
 
+    KMUTEX RestartLock;   /* serialises background/sync cold-restarts vs pin state */
     KMUTEX CommandLock;   /* one CISP round trip at a time */
     KSPIN_LOCK StateLock;
 
