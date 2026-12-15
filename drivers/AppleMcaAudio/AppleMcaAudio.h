@@ -139,6 +139,9 @@
 #define NTASI_MCA_PMGR_TARGET_PS_MASK  0x0000000Fu
 #define NTASI_MCA_PMGR_ACTUAL_PS_MASK  0x000000F0u
 #define NTASI_MCA_PMGR_ACTUAL_PS_SHIFT 4u
+#define NTASI_MCA_PMGR_WAS_PWRGATED    (1u << 8)
+#define NTASI_MCA_PMGR_WAS_CLKGATED    (1u << 9)
+#define NTASI_MCA_PMGR_AUTO_ENABLE     (1u << 28)
 #define NTASI_MCA_PMGR_PS_ACTIVE       0xFu
 #define NTASI_MCA_PMGR_PS_PWRGATE      0x0u
 /* m1n1 pmgr.c polls for the state change with a generous timeout. */
@@ -534,6 +537,7 @@ ULONG    AppleMcaRead32(PVOID Base, ULONG Offset);
 VOID     AppleMcaWrite32(PVOID Base, ULONG Offset, ULONG Value);
 VOID     AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value);
 
+BOOLEAN  AppleMcaPmgrIsActive(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter);
