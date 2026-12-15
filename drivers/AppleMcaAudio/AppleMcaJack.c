@@ -446,7 +446,8 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
 
         if (clusters == NULL ||
             ntasi_mca_port_clock_sel(desc->cluster, &clock_sel) != NTASI_MCA_OK) {
-            return STATUS_INVALID_PARAMETER;
+            status = STATUS_INVALID_PARAMETER;
+            goto fail_clocks;
         }
         AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL, clock_sel);
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
@@ -465,14 +466,14 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                                          NTASI_MCA_MIC_PERIOD_FRAMES,
                                          NTASI_MCA_MIC_PERIODS, SampleRate);
         if (!NT_SUCCESS(status)) {
-            return status;
+            goto fail_clocks;
         }
     } else {
         Adapter->Mic.SampleRate = SampleRate;
     }
     status = AppleMcaDmaConfigureHardware(Adapter, &Adapter->Mic);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto fail_clocks;
     }
 
     /* The codec side.  Its bit clock is driven by MCA, so the codec is a
@@ -487,12 +488,13 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
 
     if (ntasi_cs42l84_build_capture_start(&params, script, RTL_NUMBER_OF(script),
                                           &count, &split) != NTASI_CS42L84_OK) {
-        return STATUS_NOT_SUPPORTED;
+        status = STATUS_NOT_SUPPORTED;
+        goto fail_clocks;
     }
 
     status = AppleMcaJackRunScript(Adapter, script, split);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto fail_clocks;
     }
 
     /* Poll for PLL lock before the glitchless MCLK switch in the second half. */
@@ -519,7 +521,7 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
 
     status = AppleMcaJackRunScript(Adapter, script + split, count - split);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto fail_codec;
     }
     KeStallExecutionProcessor(NTASI_CS42L84_CLOCK_SWITCH_DELAY_US);
 
@@ -535,16 +537,38 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
     status = AppleMcaDmaStartCapture(Adapter, &Adapter->Mic);
     WdfSpinLockRelease(Adapter->CaptureLock);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto fail_codec;
     }
 
     Adapter->Telemetry.MicRunning = TRUE;
     return STATUS_SUCCESS;
+
+fail_codec:
+    if (ntasi_cs42l84_build_capture_stop(script, RTL_NUMBER_OF(script), &count) ==
+        NTASI_CS42L84_OK) {
+        (VOID)AppleMcaJackRunScript(Adapter, script, count);
+    }
+fail_clocks:
+    {
+        PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+
+        if (clusters != NULL && desc->cluster < Adapter->ClusterCount) {
+            ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
+
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+        }
+        AppleMcaClusterDisableClocks(Adapter, desc->cluster);
+    }
+    return status;
 }
 
 VOID AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter)
 {
+    const struct ntasi_mca_capture_desc *desc =
+        &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_MIC];
     struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     size_t count = 0;
 
     if (!Adapter->Mic.Running) {
@@ -559,6 +583,20 @@ VOID AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter)
         NTASI_CS42L84_OK) {
         (VOID)AppleMcaJackRunScript(Adapter, script, count);
     }
+
+    /*
+     * Disable the port clocks and cluster clock tree on capture stop so the
+     * next stream start (AppleMcaClusterEnableClocks) never writes SYNCGEN
+     * registers or reprograms NCO while SYNCGEN_STATUS.EN / MCLK_EN / ps_mca2
+     * are still live.
+     */
+    if (clusters != NULL && desc->cluster < Adapter->ClusterCount) {
+        ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
+
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                         NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+    }
+    AppleMcaClusterDisableClocks(Adapter, desc->cluster);
 
     Adapter->Telemetry.MicRunning = FALSE;
 }

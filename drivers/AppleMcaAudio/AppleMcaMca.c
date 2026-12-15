@@ -179,6 +179,18 @@ NTSTATUS AppleMcaClusterEnableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster,
     if (ntasi_mca_syncgen_periods(BclkRatio, &hi, &lo) != NTASI_MCA_OK)
         return STATUS_NOT_SUPPORTED;
 
+    /*
+     * Writing SYNCGEN_HI_PERIOD/LO_PERIOD or MCLK_CONF while SYNCGEN_STATUS.EN
+     * or STATUS.MCLK_EN is set (or gating an externally-clocked cluster's NCO
+     * while ps_mca<Cluster> is ACTIVE) triggers a hardware fabric SError
+     * (L2C ACCESS_FAULT on SYNCGEN_HI_PERIOD) on T6030.  If this cluster is
+     * already powered, cleanly quiesce SYNCGEN/MCLK, lower ps_mca<Cluster>,
+     * and disable its NCO before reprogramming.
+     */
+    if (AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        AppleMcaClusterDisableClocks(Adapter, Cluster);
+    }
+
     /* 1 */
     status = AppleMcaNcoSetRate(Adapter, Cluster, nco_rate);
     if (!NT_SUCCESS(status))
@@ -192,6 +204,18 @@ NTSTATUS AppleMcaClusterEnableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster,
     }
 
     cl_off = ntasi_mca_cluster_offset(Cluster);
+
+    /* Ensure SYNCGEN and MCLK are disabled before updating period/divider regs. */
+    if ((AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS) &
+         NTASI_MCA_SYNCGEN_STATUS_EN) != 0u) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN, 0);
+    }
+    if ((AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_STATUS) &
+         NTASI_MCA_STATUS_MCLK_EN) != 0u) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,
+                         NTASI_MCA_STATUS_MCLK_EN, 0);
+    }
 
     /* FSYNC duty cycle and MCLK divider (mca_fe_hw_params). */
     AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_HI_PERIOD, hi);
@@ -226,14 +250,21 @@ VOID AppleMcaClusterDisableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
         return;
 
     cl_off = ntasi_mca_cluster_offset(Cluster);
-
-    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
-                     NTASI_MCA_SYNCGEN_STATUS_EN, 0);
-    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS, NTASI_MCA_STATUS_MCLK_EN, 0);
-
     ps_offset = AppleMcaPsForCluster(Adapter, Cluster);
-    if (ps_offset != 0)
+
+    /*
+     * Only touch cluster MMIO while its PMGR power domain is ACTIVE; touching a
+     * power-gated cluster causes a fabric SError.  Lower ps_mca<Cluster> (and
+     * wait for ACTUAL_PS to settle) BEFORE disabling the NCO channel, because
+     * ps_mca0..3 are apple,externally-clocked.
+     */
+    if (ps_offset != 0 && AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN, 0);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,
+                         NTASI_MCA_STATUS_MCLK_EN, 0);
         (VOID)AppleMcaPmgrLower(Adapter, ps_offset);
+    }
 
     AppleMcaNcoDisable(Adapter, Cluster);
 }

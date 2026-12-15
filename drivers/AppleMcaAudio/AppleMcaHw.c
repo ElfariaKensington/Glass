@@ -66,6 +66,29 @@ static PVOID AppleMcaPmgrBase(PNTASI_MCA_ADAPTER Adapter, ULONG WindowOffset)
     return Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST];
 }
 
+BOOLEAN AppleMcaPmgrIsActive(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
+{
+    PVOID pmgr;
+    ULONG window_offset = 0;
+    ULONG value;
+
+    if (!Adapter->IsT8103 && Offset < Adapter->PmgrWindowBaseOffset)
+        return TRUE;
+
+    if (!AppleMcaPmgrTranslateOffset(Adapter, Offset, &window_offset))
+        return FALSE;
+
+    pmgr = AppleMcaPmgrBase(Adapter, window_offset);
+    if (pmgr == NULL)
+        return FALSE;
+
+    value = AppleMcaRead32(pmgr, window_offset);
+    return (((value & NTASI_MCA_PMGR_ACTUAL_PS_MASK) >> NTASI_MCA_PMGR_ACTUAL_PS_SHIFT) ==
+            NTASI_MCA_PMGR_PS_ACTIVE)
+               ? TRUE
+               : FALSE;
+}
+
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
     PVOID pmgr;
@@ -96,7 +119,9 @@ NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
         return STATUS_SUCCESS; /* already up: iBoot or a previous start */
     }
 
-    AppleMcaModify32(pmgr, window_offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
+    AppleMcaModify32(pmgr, window_offset,
+                     NTASI_MCA_PMGR_AUTO_ENABLE | NTASI_MCA_PMGR_WAS_CLKGATED |
+                         NTASI_MCA_PMGR_WAS_PWRGATED | NTASI_MCA_PMGR_TARGET_PS_MASK,
                      NTASI_MCA_PMGR_PS_ACTIVE);
 
     for (;;) {
@@ -120,6 +145,8 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
 {
     PVOID pmgr;
     ULONG window_offset = 0;
+    ULONG waited = 0;
+    ULONG value;
 
     if (!Adapter->IsT8103 && Offset < Adapter->PmgrWindowBaseOffset)
         return STATUS_SUCCESS;
@@ -131,9 +158,37 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
     if (pmgr == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    AppleMcaModify32(pmgr, window_offset, NTASI_MCA_PMGR_TARGET_PS_MASK,
+    value = AppleMcaRead32(pmgr, window_offset);
+    if (((value & NTASI_MCA_PMGR_ACTUAL_PS_MASK) >> NTASI_MCA_PMGR_ACTUAL_PS_SHIFT) ==
+        NTASI_MCA_PMGR_PS_PWRGATE) {
+        return STATUS_SUCCESS;
+    }
+
+    AppleMcaModify32(pmgr, window_offset,
+                     NTASI_MCA_PMGR_AUTO_ENABLE | NTASI_MCA_PMGR_WAS_CLKGATED |
+                         NTASI_MCA_PMGR_WAS_PWRGATED | NTASI_MCA_PMGR_TARGET_PS_MASK,
                      NTASI_MCA_PMGR_PS_PWRGATE);
-    return STATUS_SUCCESS;
+
+    /*
+     * Poll for ACTUAL_PS to settle before returning so callers disabling an
+     * apple,externally-clocked domain (ps_mca0..3) do not gate its NCO clock
+     * while the PMGR transition is still in flight.
+     */
+    for (;;) {
+        value = AppleMcaRead32(pmgr, window_offset);
+        if (((value & NTASI_MCA_PMGR_ACTUAL_PS_MASK) >> NTASI_MCA_PMGR_ACTUAL_PS_SHIFT) ==
+            NTASI_MCA_PMGR_PS_PWRGATE) {
+            return STATUS_SUCCESS;
+        }
+
+        if (waited >= NTASI_MCA_PMGR_TIMEOUT_US) {
+            Adapter->Telemetry.PmgrFailedOffset = Offset;
+            return STATUS_IO_TIMEOUT;
+        }
+
+        KeStallExecutionProcessor(10);
+        waited += 10;
+    }
 }
 
 /*
