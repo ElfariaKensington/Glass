@@ -5385,6 +5385,13 @@ ProcessScsi(
     }
 
     if (ParseReadWrite(Srb->Cdb, &lba, &blocks, &write, &fua)) {
+        if (!ntasi_apple_nvme_scsi_policy_io_allowed(
+                &Adapter->ScsiPolicy, write ? true : false, lba, blocks,
+                Adapter->BlockDevice.media.block_count)) {
+            SetSense(Srb, APPLE_NVME_SENSE_DATA_PROTECT,
+                     APPLE_NVME_ASC_WRITE_PROTECTED);
+            return TRUE;
+        }
         return ExecuteOrSubmitIo(Adapter, Srb, lba, blocks, write, fua);
     }
 
