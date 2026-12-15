@@ -285,6 +285,7 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* Optional AOP GPIO from _CRS */
 
     BOOLEAN           HandoffValid;
+    APPLE_USB4_SOC_PROFILE        RuntimeProfile;
     const APPLE_USB4_SOC_PROFILE *Profile;
     uint32_t          ChipId;
     uint32_t          BoardId;

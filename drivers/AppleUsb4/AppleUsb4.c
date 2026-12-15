@@ -14,6 +14,7 @@
  */
 
 #include "AppleUsb4.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
@@ -156,10 +157,11 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8152 = {
 };
 
 static const APPLE_USB4_SOC_PROFILE *
-AppleUsb4SelectProfile(uint32_t ChipId)
+AppleUsb4SelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
     case 0x8142u:
+    case 0x6050u:
         return &kUsb4ProfileT8142;
     case 0x6030u:
         return &kUsb4ProfileT6030;
@@ -167,10 +169,93 @@ AppleUsb4SelectProfile(uint32_t ChipId)
         return &kUsb4ProfileT8152;
     case 0x6031u:
     case 0x6034u:
+    case 0x8122u:
+        return &kUsb4ProfileT6031;
+    case 0x8132u:
+    case 0x6040u:
+    case 0x6041u:
+        if (HwDesc != NULL && (HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) == 0u) {
+            return &kUsb4ProfileT8142;
+        }
         return &kUsb4ProfileT6031;
     default:
+        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) != 0u)
+                       ? &kUsb4ProfileT6031
+                       : &kUsb4ProfileT8142;
+        }
         return NULL;
     }
+}
+
+static BOOLEAN
+FindUsb4HandoffHwDesc(
+    const uint8_t *HandoffBase,
+    const AURA_USBC_HANDOFF_HEADER *Hdr,
+    AURA_USBC_ADT_HW_DESC *OutDesc
+    )
+{
+    ULONG secEnd = sizeof(AURA_USBC_HANDOFF_HEADER) +
+                   Hdr->SectionCount * sizeof(AURA_USBC_HANDOFF_SECTION);
+    if (secEnd > Hdr->UsedBytes) {
+        return FALSE;
+    }
+    const AURA_USBC_HANDOFF_SECTION *secs =
+        (const AURA_USBC_HANDOFF_SECTION *)(HandoffBase + sizeof(*Hdr));
+    for (uint32_t i = 0; i < Hdr->SectionCount; i++) {
+        if (secs[i].SectionId == AURA_USBC_SEC_HW_DESC &&
+            (secs[i].Flags & AURA_USBC_SEC_FLAG_RAW) != 0u &&
+            secs[i].DataSize >= sizeof(*OutDesc) &&
+            secs[i].DataOffset <= Hdr->UsedBytes &&
+            secs[i].DataSize <= Hdr->UsedBytes - secs[i].DataOffset) {
+            RtlCopyMemory(OutDesc, HandoffBase + secs[i].DataOffset, sizeof(*OutDesc));
+            if (OutDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static void
+ApplyLiveAdtOverlayUsb4(APPLE_USB4_SOC_PROFILE *Prof)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_USB_TOPOLOGY topo;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL) {
+        return;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u) {
+        return;
+    }
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL) {
+        return;
+    }
+    if (AppleAdtQueryUsbTopology(full, mapBytes, &topo)) {
+        if (topo.AopGpioValid && topo.AopGpioPa != 0ULL && topo.AopGpioSize != 0ULL) {
+            Prof->FallbackAopGpioPa   = topo.AopGpioPa;
+            Prof->FallbackAopGpioSize = (ULONG)topo.AopGpioSize;
+        }
+        for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+            if ((topo.LstxPinValidMask & (1u << p)) != 0u) {
+                Prof->LstxPins[p] = topo.LstxPins[p];
+            }
+        }
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
 }
 
 #define APPLE_GPIO_DATA             (1u << 0)
@@ -465,11 +550,53 @@ static BOOLEAN ValidateHandoff(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
         return FALSE;
     }
 
-    Ctx->Profile = AppleUsb4SelectProfile(hdr->ChipId);
-    if (Ctx->Profile == NULL) {
+    AURA_USBC_ADT_HW_DESC hwDesc;
+    BOOLEAN hasHwDesc = FindUsb4HandoffHwDesc(Ctx->HandoffBase, hdr, &hwDesc);
+    const APPLE_USB4_SOC_PROFILE *baseProf =
+        AppleUsb4SelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
+    if (baseProf == NULL) {
         USB4_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
         return FALSE;
     }
+
+    Ctx->RuntimeProfile = *baseProf;
+    Ctx->RuntimeProfile.ChipId = hdr->ChipId;
+    if (hasHwDesc) {
+        Ctx->RuntimeProfile.HasAcioV1Layout =
+            ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_ACIO_V1) != 0u) ? TRUE : FALSE;
+        Ctx->RuntimeProfile.HasAopGpioInCrs =
+            ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_HAS_AOP_CRS) != 0u) ? TRUE : FALSE;
+        if (hwDesc.AopGpioPa != 0ULL && hwDesc.AopGpioSize != 0u) {
+            Ctx->RuntimeProfile.FallbackAopGpioPa   = hwDesc.AopGpioPa;
+            Ctx->RuntimeProfile.FallbackAopGpioSize = hwDesc.AopGpioSize;
+        }
+        for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+            if (hwDesc.LstxPins[p] != 0xFFFFFFFFu) {
+                Ctx->RuntimeProfile.LstxPins[p] = hwDesc.LstxPins[p];
+            }
+        }
+        if ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_PMGR_LAYOUT) != 0u &&
+            hwDesc.PmgrPortStride != 0u) {
+            Ctx->RuntimeProfile.PmgrPortStride   = hwDesc.PmgrPortStride;
+            Ctx->RuntimeProfile.PmgrCioSubOff    = hwDesc.PmgrCioSubOff;
+            Ctx->RuntimeProfile.PmgrPcieSubOff   = hwDesc.PmgrPcieSubOff;
+            Ctx->RuntimeProfile.PmgrCioUsbSubOff = hwDesc.PmgrCioUsbSubOff;
+            for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+                Ctx->RuntimeProfile.PmgrPortSlot[p] = hwDesc.PmgrPortSlot[p];
+            }
+        }
+        if ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_CIO_RESET) != 0u &&
+            hwDesc.CioReqStride != 0u) {
+            Ctx->RuntimeProfile.CioResetReg    = hwDesc.CioResetReg;
+            Ctx->RuntimeProfile.CioReqStride   = hwDesc.CioReqStride;
+            Ctx->RuntimeProfile.CioBusyBaseBit = hwDesc.CioBusyBaseBit;
+            Ctx->RuntimeProfile.CioBusyStride  = hwDesc.CioBusyStride;
+            Ctx->RuntimeProfile.CioPreBusyMask = hwDesc.CioPreBusyMask;
+        }
+    } else {
+        ApplyLiveAdtOverlayUsb4(&Ctx->RuntimeProfile);
+    }
+    Ctx->Profile = &Ctx->RuntimeProfile;
 
     Ctx->ChipId = hdr->ChipId;
     Ctx->BoardId = hdr->BoardId;

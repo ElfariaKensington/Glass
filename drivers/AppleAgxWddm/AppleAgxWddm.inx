@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/15/2026,0.1.958.0
+DriverVer   = 12/15/2026,0.1.959.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3484,6 +3484,7 @@ asahi_d3dkmt_icd.json     = 1,,
 %AppleAgxWddm.T6050SDeviceDesc%= AppleAgxWddm_T6050S_Device, ACPI\AURA6050
 %AppleAgxWddm.T6050CDeviceDesc%= AppleAgxWddm_T6050C_Device, ACPI\AURA6051
 %AppleAgxWddm.T6050DDeviceDesc%= AppleAgxWddm_T6050D_Device, ACPI\AURA6052
+%AppleAgxWddm.GenericDeviceDesc%= AppleAgxWddm_Generic_Device, ACPI\AURAAGX0
 %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
 
 [AppleAgxWddm_T8103_Device.NT]
@@ -3840,6 +3841,19 @@ HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 20
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 Ultra G17D"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 Ultra G17D"
 
+[AppleAgxWddm_Generic_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_Unified_Common, AppleAgxWddm_Generic_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
+[AppleAgxWddm_Generic_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+[AppleAgxWddm_Generic_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+[AppleAgxWddm_Generic_Settings]
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 0xFFFFFFFF
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Silicon AGX GPU"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Silicon AGX GPU"
+
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
@@ -4085,6 +4099,7 @@ AppleAgxWddm.J704DeviceDesc   = "Apple M5 G17G"
 AppleAgxWddm.T6050SDeviceDesc = "Apple M5 Pro G17S"
 AppleAgxWddm.T6050CDeviceDesc = "Apple M5 Max G17C"
 AppleAgxWddm.T6050DDeviceDesc = "Apple M5 Ultra G17D"
+AppleAgxWddm.GenericDeviceDesc= "Apple Silicon AGX GPU (ADT)"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 

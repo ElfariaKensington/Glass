@@ -44,6 +44,14 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
             return STATUS_INVALID_PARAMETER;
         RtlCopyMemory(&id, value->Data, sizeof(id));
     }
+    /* Generic ACPI\AURAAGX0 installs AgxwDiagnosticHardwareProfile = 0xFFFFFFFF
+     * to adopt the live-ADT unified profile already admitted by preflight. */
+    if (id == 0xFFFFFFFFu)
+    {
+        if (!Adapter->J813UnifiedResourcesReady)
+            return STATUS_NOT_SUPPORTED;
+        id = AgxwUnifiedExpectedProfileId(Adapter);
+    }
     profile = agxw_profile_lookup(id);
     if (profile == NULL)
         return STATUS_INVALID_PARAMETER;

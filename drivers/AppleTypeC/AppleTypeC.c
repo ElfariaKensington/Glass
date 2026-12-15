@@ -13,6 +13,7 @@
  */
 
 #include "AppleTypeC.h"
+#include "../../common/adt/AppleAdtCore.h"
 #include "AppleTypeCDpT8142.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 
@@ -361,10 +362,11 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8152 = {
 };
 
 static const APPLE_TYPEC_SOC_PROFILE *
-AppleTypeCSelectProfile(uint32_t ChipId)
+AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
     case 0x8142u:
+    case 0x6050u:
         return &kTypecProfileT8142;
     case 0x8122u:
         return &kTypecProfileT8122;
@@ -374,10 +376,88 @@ AppleTypeCSelectProfile(uint32_t ChipId)
         return &kTypecProfileT6030;
     case 0x6031u:
     case 0x6034u:
+    case 0x8132u:
+    case 0x6040u:
+    case 0x6041u:
         return &kTypecProfileT6031;
     default:
+        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u)
+                       ? &kTypecProfileT8142
+                       : &kTypecProfileT6031;
+        }
         return NULL;
     }
+}
+
+static BOOLEAN
+FindHandoffHwDesc(
+    const uint8_t *HandoffBase,
+    const AURA_USBC_HANDOFF_HEADER *Hdr,
+    AURA_USBC_ADT_HW_DESC *OutDesc
+    )
+{
+    ULONG secEnd = sizeof(AURA_USBC_HANDOFF_HEADER) +
+                   Hdr->SectionCount * sizeof(AURA_USBC_HANDOFF_SECTION);
+    if (secEnd > Hdr->UsedBytes) {
+        return FALSE;
+    }
+    const AURA_USBC_HANDOFF_SECTION *secs =
+        (const AURA_USBC_HANDOFF_SECTION *)(HandoffBase + sizeof(*Hdr));
+    for (uint32_t i = 0; i < Hdr->SectionCount; i++) {
+        if (secs[i].SectionId == AURA_USBC_SEC_HW_DESC &&
+            (secs[i].Flags & AURA_USBC_SEC_FLAG_RAW) != 0u &&
+            secs[i].DataSize >= sizeof(*OutDesc) &&
+            secs[i].DataOffset <= Hdr->UsedBytes &&
+            secs[i].DataSize <= Hdr->UsedBytes - secs[i].DataOffset) {
+            RtlCopyMemory(OutDesc, HandoffBase + secs[i].DataOffset, sizeof(*OutDesc));
+            if (OutDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static void
+ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_USB_TOPOLOGY topo;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL) {
+        return;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u) {
+        return;
+    }
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL) {
+        return;
+    }
+    if (AppleAdtQueryUsbTopology(full, mapBytes, &topo)) {
+        if (topo.SpmiBusCount == 1u || topo.SpmiBusCount == 2u) {
+            Prof->SpmiBusCount = (uint8_t)topo.SpmiBusCount;
+        }
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if ((topo.HpmValidMask & (1u << p)) != 0u) {
+                Prof->HpmBus[p]  = topo.HpmBus[p];
+                Prof->HpmUsid[p] = topo.HpmUsid[p];
+            }
+        }
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
 }
 
 static __forceinline volatile uint8_t *
@@ -539,11 +619,45 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         return;
     }
 
-    Ctx->Profile = AppleTypeCSelectProfile(hdr->ChipId);
-    if (Ctx->Profile == NULL) {
+    AURA_USBC_ADT_HW_DESC hwDesc;
+    BOOLEAN hasHwDesc = FindHandoffHwDesc(Ctx->HandoffBase, hdr, &hwDesc);
+    const APPLE_TYPEC_SOC_PROFILE *baseProf =
+        AppleTypeCSelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
+    if (baseProf == NULL) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
         return;
     }
+
+    Ctx->RuntimeProfile = *baseProf;
+    Ctx->RuntimeProfile.ChipId = hdr->ChipId;
+    if (hasHwDesc) {
+        if (hwDesc.SpmiBusCount == 1u || hwDesc.SpmiBusCount == 2u) {
+            Ctx->RuntimeProfile.SpmiBusCount = hwDesc.SpmiBusCount;
+        }
+        Ctx->RuntimeProfile.HasLioaAperture =
+            ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u) ? TRUE : FALSE;
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (hwDesc.HpmUsid[p] != 0xFFu && hwDesc.HpmUsid[p] != 0u) {
+                Ctx->RuntimeProfile.HpmBus[p]  = hwDesc.HpmBus[p];
+                Ctx->RuntimeProfile.HpmUsid[p] = hwDesc.HpmUsid[p];
+            }
+        }
+        if ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_DP_ALT_MODE) != 0u &&
+            (hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT6030 ||
+             hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT8142)) {
+            Ctx->RuntimeProfile.SupportsDpAltMode = TRUE;
+            Ctx->RuntimeProfile.DpXbarKind = (APPLE_TYPEC_DPXBAR_KIND)hwDesc.DpXbarKind;
+            if (hwDesc.DpXbarOffset != 0u) {
+                Ctx->RuntimeProfile.DpXbarOffset = hwDesc.DpXbarOffset;
+            }
+            for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+                Ctx->RuntimeProfile.DpXbarState[p] = hwDesc.DpXbarState[p];
+            }
+        }
+    } else {
+        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile);
+    }
+    Ctx->Profile = &Ctx->RuntimeProfile;
 
     Ctx->HandoffValid = TRUE;
     Ctx->ChipId = hdr->ChipId;
