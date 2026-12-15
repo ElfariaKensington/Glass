@@ -4252,6 +4252,94 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     return st;
 }
 
+static VOID AveApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
+{
+    /* Apply a protected DACL granting SY/BA full access and AU/AC/LPAC
+     * (S-1-15-2-2, ALL RESTRICTED APPLICATION PACKAGES) RW access so Chromium
+     * and Edge LPAC GPU sandboxes can open \\.\AppleAve directly without
+     * relying on the limited WDM SDDL subset in IoCreateDeviceSecure. */
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    SID_IDENTIFIER_AUTHORITY appPkgAuth = { { 0, 0, 0, 0, 0, 15 } };
+    UCHAR sidSy[SECURITY_MAX_SID_SIZE];
+    UCHAR sidBa[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAu[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAc[SECURITY_MAX_SID_SIZE];
+    UCHAR sidLpac[SECURITY_MAX_SID_SIZE];
+    PSID sids[5] = {
+        (PSID)sidSy, (PSID)sidBa, (PSID)sidAu, (PSID)sidAc, (PSID)sidLpac
+    };
+    ACCESS_MASK masks[5] = {
+        FILE_ALL_ACCESS,
+        FILE_ALL_ACCESS,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    };
+
+    RtlZeroMemory(sidSy, sizeof(sidSy));
+    RtlZeroMemory(sidBa, sizeof(sidBa));
+    RtlZeroMemory(sidAu, sizeof(sidAu));
+    RtlZeroMemory(sidAc, sizeof(sidAc));
+    RtlZeroMemory(sidLpac, sizeof(sidLpac));
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidSy, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidSy, 0) = SECURITY_LOCAL_SYSTEM_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidBa, &ntAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidBa, 0) = SECURITY_BUILTIN_DOMAIN_RID;
+    *RtlSubAuthoritySid((PSID)sidBa, 1) = DOMAIN_ALIAS_RID_ADMINS;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAu, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidAu, 0) = SECURITY_AUTHENTICATED_USER_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAc, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidAc, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidAc, 1) = 1u; /* S-1-15-2-1 (AC) */
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidLpac, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidLpac, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidLpac, 1) = 2u; /* S-1-15-2-2 (LPAC) */
+
+    ULONG aclLen = (ULONG)sizeof(ACL);
+    for (ULONG i = 0u; i < 5u; ++i) {
+        aclLen += (ULONG)sizeof(ACCESS_ALLOWED_ACE) - (ULONG)sizeof(ULONG) +
+                  RtlLengthSid(sids[i]);
+    }
+    aclLen = (aclLen + 3u) & ~3u;
+
+    PACL dacl = (PACL)ExAllocatePool2(POOL_FLAG_PAGED, aclLen, AVE_POOL_TAG);
+    if (!dacl) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAve: LPAC DACL allocation failed (aclLen=%lu)\n", aclLen);
+        return;
+    }
+
+    SECURITY_DESCRIPTOR sd;
+    NTSTATUS st = RtlCreateAcl(dacl, aclLen, ACL_REVISION);
+    for (ULONG i = 0u; NT_SUCCESS(st) && i < 5u; ++i) {
+        st = RtlAddAccessAllowedAce(dacl, ACL_REVISION, masks[i], sids[i]);
+    }
+    if (NT_SUCCESS(st))
+        st = RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    if (NT_SUCCESS(st))
+        st = RtlSetDaclSecurityDescriptor(&sd, TRUE, dacl, FALSE);
+    if (NT_SUCCESS(st)) {
+        sd.Control |= SE_DACL_PROTECTED;
+        HANDLE hDev = NULL;
+        st = ObOpenObjectByPointer(
+            DevObj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &hDev);
+        if (NT_SUCCESS(st)) {
+            st = ZwSetSecurityObject(hDev, DACL_SECURITY_INFORMATION, &sd);
+            ZwClose(hDev);
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAve: failed to apply LPAC device DACL (st=0x%08x)\n", (unsigned)st);
+    }
+    ExFreePoolWithTag(dacl, AVE_POOL_TAG);
+}
+
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
@@ -4306,6 +4394,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AveUnload(DriverObject);
         return st;
     }
+    AveApplyLpacDeviceDacl(g_AveMgr.DevAuto);
     {
         AVE_DEV_EXT *ext = (AVE_DEV_EXT *)g_AveMgr.DevAuto->DeviceExtension;
         ext->Pinned = FALSE;
@@ -4335,6 +4424,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
                 DriverObject, sizeof(AVE_DEV_EXT), &edev, FILE_DEVICE_APPLE_AVE,
                 FILE_DEVICE_SECURE_OPEN, FALSE, &sddl, NULL, &g_AveMgr.DevEngine[i]);
             if (NT_SUCCESS(st)) {
+                AveApplyLpacDeviceDacl(g_AveMgr.DevEngine[i]);
                 AVE_DEV_EXT *ext = (AVE_DEV_EXT *)g_AveMgr.DevEngine[i]->DeviceExtension;
                 ext->Pinned = TRUE;
                 ext->EngineIdx = i;

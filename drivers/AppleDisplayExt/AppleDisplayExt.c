@@ -2426,12 +2426,18 @@ static VOID DispExtEvtIoDeviceControl(
                     uint32_t W = Ctx->Status.ActiveWidth;
                     uint32_t H = Ctx->Status.ActiveHeight;
                     uint32_t Stride = Ctx->Status.ActiveStride;
-                    for (y = 0; y < H; y++) {
-                        uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
-                        for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                    if (!Ctx->Fb[Back].Mapped || Ctx->Fb[Back].CpuVa == NULL ||
+                        W == 0u || H == 0u || (uint64_t)W * 4u > (uint64_t)Stride ||
+                        (uint64_t)H * (uint64_t)Stride > (uint64_t)Ctx->Fb[Back].Size) {
+                        Status = STATUS_DEVICE_NOT_READY;
+                    } else {
+                        for (y = 0; y < H; y++) {
+                            uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
+                            for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                        }
+                        DispExtDrainWriteCombine();
+                        Status = DispExtSwapBuffer(Ctx, Back);
                     }
-                    DispExtDrainWriteCombine();
-                    Status = DispExtSwapBuffer(Ctx, Back);
                 }
             }
             KeReleaseMutex(&Ctx->Lock, FALSE);
@@ -2451,6 +2457,9 @@ static VOID DispExtEvtIoDeviceControl(
         }
         if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING) {
             Status = STATUS_DEVICE_NOT_READY;
+        } else if (ReqHdr->Width == 0u || ReqHdr->Height == 0u ||
+                   Ctx->Status.ActiveWidth == 0u || Ctx->Status.ActiveHeight == 0u) {
+            Status = STATUS_INVALID_PARAMETER;
         } else {
             uint32_t Back = 0u;
             Status = DispExtWaitBackBufferRetiredLocked(Ctx, &Back);
@@ -2462,18 +2471,26 @@ static VOID DispExtEvtIoDeviceControl(
                 uint32_t ActiveH = Ctx->Status.ActiveHeight;
                 uint32_t CopyW = (ReqHdr->Width < ActiveW) ? ReqHdr->Width : ActiveW;
                 uint32_t CopyH = (ReqHdr->Height < ActiveH) ? ReqHdr->Height : ActiveH;
-                uint32_t SrcPitch = ReqHdr->Pitch ? ReqHdr->Pitch : (ReqHdr->Width * 4u);
+                uint64_t SrcPitch64 = ReqHdr->Pitch ? (uint64_t)ReqHdr->Pitch : ((uint64_t)ReqHdr->Width * 4ull);
                 uint32_t DstStride = Ctx->Status.ActiveStride;
-                uint32_t RowBytes = CopyW * 4u;
+                uint64_t RowBytes64 = (uint64_t)CopyW * 4ull;
+                uint64_t ActiveRowBytes64 = (uint64_t)ActiveW * 4ull;
+                uint64_t NeededSrc = (uint64_t)(CopyH - 1u) * SrcPitch64 + RowBytes64;
+                uint64_t NeededDst = (uint64_t)ActiveH * (uint64_t)DstStride;
+                uint8_t *Dst = Ctx->Fb[Back].CpuVa;
                 uint32_t y;
 
-                if ((size_t)CopyH * SrcPitch > PixelLen) {
+                if (Dst == NULL || !Ctx->Fb[Back].Mapped ||
+                    SrcPitch64 < RowBytes64 || ActiveRowBytes64 > (uint64_t)DstStride ||
+                    NeededDst > (uint64_t)Ctx->Fb[Back].Size ||
+                    NeededSrc > (uint64_t)PixelLen) {
                     Status = STATUS_INVALID_BUFFER_SIZE;
                 } else {
-                    uint8_t *Dst = Ctx->Fb[Back].CpuVa;
+                    size_t SrcPitch = (size_t)SrcPitch64;
+                    size_t RowBytes = (size_t)RowBytes64;
                     if (CopyW == ActiveW && CopyH == ActiveH &&
-                        SrcPitch == DstStride && RowBytes == DstStride) {
-                        RtlCopyMemory(Dst, PixelBuf, (size_t)CopyH * DstStride);
+                        SrcPitch == (size_t)DstStride && RowBytes == (size_t)DstStride) {
+                        RtlCopyMemory(Dst, PixelBuf, (size_t)NeededDst);
                     } else {
                         for (y = 0; y < CopyH; y++) {
                             uint8_t *DstRow = Dst + (size_t)y * DstStride;
