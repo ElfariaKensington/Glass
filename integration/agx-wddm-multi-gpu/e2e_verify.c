@@ -162,7 +162,9 @@ static void verify_all_21_profiles_and_mesa(void)
         CHECK(agxw_profile_is_unified(prof) == 1, e->label);
         CHECK(agxw_profile_is_42bit(prof) == e->expect_42bit, e->label);
         CHECK(agxw_profile_is_single_asc(prof) == e->expect_single_asc, e->label);
-        CHECK(agxw_profile_needs_uat_clean(prof) == e->expect_single_asc, e->label);
+        CHECK(agxw_profile_needs_uat_clean(prof) ==
+                  ((e->expect_single_asc || e->expect_chip_id == 0x6050u) ? 1 : 0),
+              e->label);
         CHECK(agxw_profile_chip_id(prof) == e->expect_chip_id, e->label);
         CHECK(agxw_profile_gpu_generation(prof) == e->expect_gen, e->label);
         CHECK(agxw_profile_chip_variant(prof) == e->expect_variant, e->label);

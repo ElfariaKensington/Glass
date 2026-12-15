@@ -1127,7 +1127,7 @@ static int32_t AgxwG17UatWrite(void *Context, const struct agxw_kernel_uat_page 
     *dst = Value;
     if (p != NULL &&
         (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u ||
-         p->config.is_g16x != 0u))
+         p->config.is_g16x != 0u || p->config.m5_graph != 0u))
         AgxwCleanDcachePoc((const VOID *)dst, sizeof(uint64_t));
     return 0;
 }

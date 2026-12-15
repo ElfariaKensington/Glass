@@ -389,9 +389,15 @@ int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile)
 
 int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile)
 {
-    /* G13/G14/G15/G16 GPU UAT table walkers do not snoop CPU caches
-     * (Linux asahi mmu.rs clean_poc: true). G17/G18 snoop coherently. */
-    return agxw_profile_is_single_asc(profile);
+    /* G13/G14/G15/G16 and T6050 (M5 Pro/Max/Ultra) GPU UAT table walkers do not
+     * snoop CPU caches (Linux asahi hw/t6050.rs clean_tables: true, mmu.rs
+     * clean_poc: true). J813/J704/T8140/G18 snoop coherently. */
+    if (!agxw_profile_valid(profile))
+        return 0;
+    return agxw_profile_is_single_asc(profile) ||
+           profile->id == AGXW_PROFILE_T6050_S ||
+           profile->id == AGXW_PROFILE_T6050_C ||
+           profile->id == AGXW_PROFILE_T6050_D;
 }
 
 uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile)

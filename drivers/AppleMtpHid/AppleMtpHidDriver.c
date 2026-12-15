@@ -533,24 +533,23 @@ AppleMtpScmMboxPop(
 }
 
 static BOOLEAN
-AppleMtpScmMboxSendDoorbell(
+AppleMtpScmMboxTxHasSpace(
+    const APPLE_MTP_DEVICE_CONTEXT *Context
+    )
+{
+    if (Context->ScmMailboxRegs == NULL)
+        return FALSE;
+    return (AppleMtpScmMboxReadStatus(Context) & 0x0f00U) != 0U;
+}
+
+static void
+AppleMtpScmMboxWriteDoorbell(
     const APPLE_MTP_DEVICE_CONTEXT *Context,
     UCHAR DoorbellId
     )
 {
     ULONGLONG lo;
     ULONGLONG hi;
-    ULONG tries;
-
-    if (Context->ScmMailboxRegs == NULL)
-        return FALSE;
-    for (tries = 0U; tries < 2000U; tries++) {
-        if ((AppleMtpScmMboxReadStatus(Context) & 0x0f00U) != 0U)
-            break;
-        KeStallExecutionProcessor(1U);
-    }
-    if ((AppleMtpScmMboxReadStatus(Context) & 0x0f00U) == 0U)
-        return FALSE;
 
     lo = AppleMtpScmEncodeMsg(DoorbellId, 0ULL);
     hi = (ULONGLONG)APPLE_MTP_SCM_EP;
@@ -563,7 +562,6 @@ AppleMtpScmMboxSendDoorbell(
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Context->ScmMailboxRegs + 0x10U), lo);
     WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Context->ScmMailboxRegs + 0x18U), hi);
 #endif
-    return TRUE;
 }
 
 /* TransportLock must be held. This routine never waits for FIFO space. */
@@ -582,6 +580,11 @@ AppleMtpTransmitLocked(
 
         if (PacketLength == 0U || PacketLength > APPLE_MTP_STREAM_MAX_PACKET_SIZE)
             return STATUS_INVALID_BUFFER_SIZE;
+        /* Check TX mailbox FIFO non-blocking BEFORE advancing ScmTxRing so we
+         * never busy-wait at DISPATCH_LEVEL inside TransportLock and never
+         * advance Ring->Indices[0] if we must return STATUS_DEVICE_BUSY. */
+        if (!AppleMtpScmMboxTxHasSpace(Context))
+            return STATUS_DEVICE_BUSY;
         scmStatus = AppleMtpScmRingTx(
             &Context->ScmTxRing, Packet, (uint32_t)PacketLength);
         if (scmStatus == AppleMtpScmFull)
@@ -589,8 +592,7 @@ AppleMtpTransmitLocked(
         if (scmStatus != AppleMtpScmOk)
             return STATUS_IO_DEVICE_ERROR;
         KeMemoryBarrier();
-        if (!AppleMtpScmMboxSendDoorbell(Context, APPLE_MTP_SCM_AP_DOORBELL))
-            return STATUS_DEVICE_BUSY;
+        AppleMtpScmMboxWriteDoorbell(Context, APPLE_MTP_SCM_AP_DOORBELL);
         return STATUS_SUCCESS;
     }
 
@@ -1751,39 +1753,61 @@ AppleMtpDrainRx(
     ULONG budget;
 
     if (Context->TransportKind == AppleMtpTransportScmRtkit) {
-        ULONGLONG msg0 = 0ULL;
-        ULONGLONG msg1 = 0ULL;
-        ULONG mboxCount = 0U;
+        /* Serialize concurrent DPC/PASSIVE callers on ScmRxRing/ScmRxFrame and
+         * synchronize AppleMtpScmMboxPop() with AppleMtpEvtInterruptIsr via the
+         * WDF interrupt lock so the ASCWrap-v8 RX FIFO is never popped concurrently. */
+        InterlockedExchange(&Context->ScmRxDrainPending, 1);
+        if (InterlockedCompareExchange(&Context->ScmRxDraining, 1, 0) != 0)
+            return;
 
-        while (mboxCount < 64U && AppleMtpScmMboxPop(Context, &msg0, &msg1))
-            mboxCount++;
-        KeMemoryBarrier();
-        for (pass = 0U; pass < 64U; pass++) {
-            uint32_t frameLen = 0U;
-            APPLE_MTP_SCM_STATUS scmStatus = AppleMtpScmRingRx(
-                &Context->ScmRxRing, Context->ScmRxFrame,
-                (uint32_t)sizeof(Context->ScmRxFrame), &frameLen);
+        for (;;) {
+            ULONGLONG msg0 = 0ULL;
+            ULONGLONG msg1 = 0ULL;
+            ULONG mboxCount = 0U;
 
-            if (scmStatus == AppleMtpScmEmpty)
-                break;
-            if (scmStatus == AppleMtpScmSkipped) {
-                Context->FramingErrors++;
-                continue;
-            }
-            if (scmStatus != AppleMtpScmOk) {
-                Context->FramingErrors++;
-                break;
-            }
-            {
-                APPLE_DOCKCHANNEL_PACKET_VIEW packet;
-                if (AppleDockChannelParsePacket(
-                        Context->ScmRxFrame, frameLen, &packet) ==
-                    AppleDockChannelSuccess) {
-                    AppleMtpHandlePacket(Context, &packet);
-                } else {
+            InterlockedExchange(&Context->ScmRxDrainPending, 0);
+            if (Context->Interrupt != NULL)
+                WdfInterruptAcquireLock(Context->Interrupt);
+            while (mboxCount < 64U && AppleMtpScmMboxPop(Context, &msg0, &msg1))
+                mboxCount++;
+            if (Context->Interrupt != NULL)
+                WdfInterruptReleaseLock(Context->Interrupt);
+
+            KeMemoryBarrier();
+            for (pass = 0U; pass < 64U; pass++) {
+                uint32_t frameLen = 0U;
+                APPLE_MTP_SCM_STATUS scmStatus = AppleMtpScmRingRx(
+                    &Context->ScmRxRing, Context->ScmRxFrame,
+                    (uint32_t)sizeof(Context->ScmRxFrame), &frameLen);
+
+                if (scmStatus == AppleMtpScmEmpty)
+                    break;
+                if (scmStatus == AppleMtpScmSkipped) {
                     Context->FramingErrors++;
+                    continue;
+                }
+                if (scmStatus != AppleMtpScmOk) {
+                    Context->FramingErrors++;
+                    break;
+                }
+                {
+                    APPLE_DOCKCHANNEL_PACKET_VIEW packet;
+                    if (AppleDockChannelParsePacket(
+                            Context->ScmRxFrame, frameLen, &packet) ==
+                        AppleDockChannelSuccess) {
+                        AppleMtpHandlePacket(Context, &packet);
+                    } else {
+                        Context->FramingErrors++;
+                    }
                 }
             }
+
+            if (InterlockedCompareExchange(&Context->ScmRxDrainPending, 0, 0) != 0)
+                continue;
+            InterlockedExchange(&Context->ScmRxDraining, 0);
+            if (InterlockedCompareExchange(&Context->ScmRxDrainPending, 0, 0) == 0 ||
+                InterlockedCompareExchange(&Context->ScmRxDraining, 1, 0) != 0)
+                break;
         }
         return;
     }
@@ -3974,6 +3998,7 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
 
     UNREFERENCED_PARAMETER(PreviousState);
     if (context->TransportKind == AppleMtpTransportScmRtkit) {
+        AppleMtpDrainRx(context);
         InterlockedExchange(&context->Active, 1);
         AppleMtpDrainRx(context);
         WdfTimerStart(

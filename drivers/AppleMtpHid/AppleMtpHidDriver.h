@@ -160,6 +160,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     APPLE_MTP_SCM_RING ScmTxRing;
     APPLE_MTP_SCM_RING ScmRxRing;
     UCHAR ScmRxFrame[APPLE_MTP_STREAM_MAX_PACKET_SIZE];
+    volatile LONG ScmRxDraining;
+    volatile LONG ScmRxDrainPending;
     APPLE_MTP_GPIO_CONNECTION
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];

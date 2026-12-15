@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/14/2026,0.1.957.0
+DriverVer   = 12/15/2026,0.1.958.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3476,7 +3476,6 @@ asahi_d3dkmt_icd.json     = 1,,
 %AppleAgxWddm.T6021DeviceDesc% = AppleAgxWddm_T6021_Device, ACPI\AURA6021
 %AppleAgxWddm.T6022DeviceDesc% = AppleAgxWddm_T6022_Device, ACPI\AURA6022
 %AppleAgxWddm.T8122DeviceDesc% = AppleAgxWddm_T8122_Device, ACPI\AURA8122
-%AppleAgxWddm.T6030DeviceDesc% = AppleAgxWddm_T6030_Device, ACPI\AURA6030
 %AppleAgxWddm.T8132DeviceDesc% = AppleAgxWddm_T8132_Device, ACPI\AURA8132
 %AppleAgxWddm.T6040DeviceDesc% = AppleAgxWddm_T6040_Device, ACPI\AURA6040
 %AppleAgxWddm.T6041DeviceDesc% = AppleAgxWddm_T6041_Device, ACPI\AURA6041
@@ -3592,7 +3591,7 @@ AddReg = AppleAgxWddm_Security_AddReg
 
 [AppleAgxWddm_T8152_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 5
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 6
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
@@ -3615,7 +3614,7 @@ AddReg = AppleAgxWddm_Security_AddReg
 
 [AppleAgxWddm_T8152_Render_Settings]
 HKR,, AgxwStartMode, %REG_DWORD%, 0x47313752
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 5
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 6
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
@@ -3642,7 +3641,7 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_T8112_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T8112_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 6
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 7
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M2 G14G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M2 G14G"
 
@@ -3655,7 +3654,7 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_T6000_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T6000_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 7
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 8
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 Pro G13S"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 Pro G13S"
 
@@ -3668,7 +3667,7 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_T6001_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T6001_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 8
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 9
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 Max G13C"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 Max G13C"
 
@@ -3681,7 +3680,7 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_T6002_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T6002_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 9
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 10
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 Ultra G13D"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 Ultra G13D"
 
@@ -3733,22 +3732,9 @@ AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
 [AppleAgxWddm_T8122_Device.NT.HW]
 AddReg = AppleAgxWddm_Security_AddReg
 [AppleAgxWddm_T8122_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 10
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 11
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 G15G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 G15G"
-
-[AppleAgxWddm_T6030_Device.NT]
-FeatureScore = D6
-CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_Unified_Common, AppleAgxWddm_T6030_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_RtcUtc
-[AppleAgxWddm_T6030_Device.NT.Services]
-AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
-[AppleAgxWddm_T6030_Device.NT.HW]
-AddReg = AppleAgxWddm_Security_AddReg
-[AppleAgxWddm_T6030_Settings]
-HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 11
-HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Pro G15S"
-HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Pro G15S"
 
 [AppleAgxWddm_T8132_Device.NT]
 FeatureScore = D6
@@ -4091,7 +4077,6 @@ AppleAgxWddm.T6020DeviceDesc  = "Apple M2 Pro G14S"
 AppleAgxWddm.T6021DeviceDesc  = "Apple M2 Max G14C"
 AppleAgxWddm.T6022DeviceDesc  = "Apple M2 Ultra G14D"
 AppleAgxWddm.T8122DeviceDesc  = "Apple M3 G15G"
-AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro G15S"
 AppleAgxWddm.T8132DeviceDesc  = "Apple M4 G16G"
 AppleAgxWddm.T6040DeviceDesc  = "Apple M4 Pro G16S"
 AppleAgxWddm.T6041DeviceDesc  = "Apple M4 Max G16C"
