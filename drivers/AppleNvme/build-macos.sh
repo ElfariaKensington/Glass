@@ -73,6 +73,7 @@ sources=(
     "$driver/AppleNvmeCore.c"
     "$driver/AppleNvmePrpCore.c"
     "$driver/AppleNvmeScsiPolicyCore.c"
+    "$driver/AppleNvmeHibernateCore.c"
     "$driver/AppleNvmeControllerCore.c"
     "$driver/AppleNvmeBlockCore.c"
     "$driver/../AppleDart/AppleSartCore.c"

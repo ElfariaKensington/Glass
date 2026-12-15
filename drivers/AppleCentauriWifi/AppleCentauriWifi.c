@@ -1104,8 +1104,12 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(name, L"AppleCentauriWifiD0V1");
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[9], stage, fault[72], count = 0;
-    UNREFERENCED_PARAMETER(Previous);
-    if (w->DataReady) return STATUS_NOT_SUPPORTED;
+    if (w->DataReady && Previous != WdfPowerDeviceD3) return STATUS_NOT_SUPPORTED;
+    if (w->DataReady && Previous == WdfPowerDeviceD3) {
+        /* Resuming from S0ix/S4 sleep: re-initialize firmware transport cleanly. */
+        w->RecoveryRequested = FALSE;
+        w->FaultRecorded = FALSE;
+    }
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
     stage = 1; status = CenStart(&w->Bus);
     if (NT_SUCCESS(status)) { stage = 2; status = WifiRadioStart(w); }

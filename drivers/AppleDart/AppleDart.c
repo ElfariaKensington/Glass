@@ -857,6 +857,7 @@ AppleDartEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleDartEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleDartEvtReleaseHardware;
+    callbacks.EvtDeviceD0Entry = AppleDartEvtD0Entry;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
@@ -1222,6 +1223,44 @@ Exit:
     context->StartTelemetry.terminal_status = (int32_t)status;
     AppleDartPublishTelemetry(context, TRUE);
     return status;
+}
+
+NTSTATUS
+AppleDartEvtD0Entry(
+    WDFDEVICE Device,
+    WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PAPPLE_DART_DEVICE_CONTEXT context = AppleDartGetContext(Device);
+
+    /* On S4 hibernate / cold D3 resume, hardware DART registers reset to 0 while
+     * the carved-out L1/L2 page tables remain intact in DRAM. Re-program T8110
+     * SID-1 TTBR + TCR and flush TLB so wireless DMA resumes cleanly. */
+    if (PreviousState == WdfPowerDeviceD3 && context != NULL &&
+        context->HardwareReady && context->Dart.Base != NULL &&
+        context->PageTables.PhysicalBase.QuadPart != 0) {
+        volatile ULONG *dart = (volatile ULONG *)context->Dart.Base;
+        ULONG ttbrVal =
+            (ULONG)((UINT64)context->PageTables.PhysicalBase.QuadPart >> 12u) | 1u;
+        ULONG tcrOff = 0x1000u + NTASI_DART_WIRELESS_SID * 4u;
+        ULONG ttbrOff = 0x1400u + NTASI_DART_WIRELESS_SID * 4u;
+        ULONG curTcr = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dart + tcrOff));
+        if ((curTcr & (1u << 7)) == 0u) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dart + ttbrOff), ttbrVal);
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dart + tcrOff), (1u << 7));
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dart + 0x80u), 1u);
+            for (ULONG i = 0; i < 1000u; ++i) {
+                if ((READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dart + 0x80u)) &
+                     (1u << 31)) == 0u)
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+            DART_LOG(DPFLTR_INFO_LEVEL,
+                     "D0Entry(S4/D3): reprogrammed T8110 SID-%u TTBR=0x%08lx\n",
+                     NTASI_DART_WIRELESS_SID, ttbrVal);
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS

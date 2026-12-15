@@ -408,7 +408,29 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         return FALSE;
 
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATES) {
-        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount = 0;
+        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount = 1u;
+        return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE) {
+        PPEP_PPM_QUERY_PLATFORM_STATE p = (PPEP_PPM_QUERY_PLATFORM_STATE)Data;
+        if (p->StateIndex != 0u)
+            return FALSE;
+        p->State.InitiatingProcessor = NULL;
+        p->State.InitiatingState = 0u;
+        p->State.Latency = 100u;           /* 10 us */
+        p->State.BreakEvenDuration = 2000u;/* 200 us */
+        p->State.DependencyArrayUsed = 0u;
+        p->State.DependencyArrayCount = 0u;
+        return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES) {
+        PPEP_PPM_PLATFORM_STATE_RESIDENCIES p =
+            (PPEP_PPM_PLATFORM_STATE_RESIDENCIES)Data;
+        if (p->Count >= 1u && p->States != NULL) {
+            ULONG64 cnt = (ULONG64)InterlockedCompareExchange64(&gIdleExecutes, 0, 0);
+            p->States[0].Residency = cnt * 100u;
+            p->States[0].TransitionCount = cnt;
+        }
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_VETO_REASONS) {
@@ -502,7 +524,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_TEST_IDLE_STATE p = (PPEP_PPM_TEST_IDLE_STATE)Data;
         ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
         if (p->ProcessorState <= maxIdle &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+             p->PlatformState == 0u)) {
             p->VetoReason = PEP_IDLE_VETO_NONE;
             return TRUE;
         }
@@ -512,7 +535,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
         ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
         if (p->ProcessorState <= maxIdle &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+             p->PlatformState == 0u)) {
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
@@ -520,8 +544,9 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
-        if (p->ProcessorState == 0u &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+        BOOLEAN platOk = (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+                          p->PlatformState == 0u);
+        if (p->ProcessorState == 0u && platOk) {
             InterlockedExchange(&cpu->IsIdle, 1);
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
             InterlockedExchange(&cpu->IsIdle, 0);
@@ -529,8 +554,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
-        if (gDeepWfiSupported && p->ProcessorState == 1u &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+        if (gDeepWfiSupported && p->ProcessorState == 1u && platOk) {
             InterlockedExchange(&cpu->IsIdle, 1);
             ExecuteAuraDeepWfi();
             InterlockedExchange(&cpu->IsIdle, 0);
