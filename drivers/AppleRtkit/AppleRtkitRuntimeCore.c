@@ -790,25 +790,45 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         reply = with_type(NTASI_RTKIT_MGMT_EPMAP) |
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
         if (runtime->warm_restart) {
-            /* Echo only started endpoints in warm restart reply.
-             * base is already the 32-endpoint word index, not an endpoint number.
-             * Layout: bits 59:52 = MGMT_EPMAP, bit 51 = DONE, bits 34:32 = base,
-             *         bits 31:0 = (done ? 0 : 1) | started_mask */
-            uint32_t started_mask = 0;
-            if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS) {
-                started_mask = runtime->started_endpoints[base] & bitmap;
-            }
-            /* Protocol check: final done reply cannot have bit 0 set (MORE). */
-            if (done && (started_mask & UINT32_C(1)))
-                return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
-            /* Set MORE bit (bit 0) only when !done. */
-            if (!done)
-                reply |= UINT64_C(1);
-            /* started_mask goes in bits 31:0, NOT shifted by 32. */
-            reply |= (uint64_t)started_mask;
-            /* Set DONE bit when done. */
-            if (done)
+            /*
+             * WARM RESTART EPMAP REPLY, per Linux drivers/soc/apple/rtkit.c
+             * (rtkit.c:434-441) and the hardware-verified 0ffeec0 revision:
+             *
+             *   if (!done)  reply |= bitmap | BIT_ULL(1);
+             *   else        reply |= started_endpoints[base] & bitmap;
+             *
+             * The ap_power_up path echoes the advertised map with MORE (bit
+             * 0) set, so the coprocessor sees it may send the next part.  The
+             * final word carries only the endpoints we actually started.
+             *
+             * Two things the previous revision got wrong:
+             *  - On base == 0 it ANDed with started_endpoints[0], which drops
+             *    CRASHLOG (bit 1): J813 firmware does not advertise endpoint 1
+             *    in EPMAP, so our started mask never has it, while the
+             *    reference reply is bitmap | (1 << 1) (0x51d -> 0x51f).
+             *  - On base == 1 bit 0 is endpoint 0x20, the first application
+             *    endpoint, NOT the MORE flag; failing the boot whenever it
+             *    was started broke every warm restart on a client that
+             *    started it.  MORE only exists in the reply, in its own bit 0.
+             *
+             * base is the 32-endpoint word index, not an endpoint number.
+             * Layout: bits 59:52 = MGMT_EPMAP, bit 51 = DONE, bits 34:32 =
+             *         base, bits 31:0 = (done ? 0 : 1) | mask.
+             */
+            if (!done) {
+                /* MORE stays set in reply bit 0, exactly as the reference. */
+                reply |= UINT64_C(1) | (uint64_t)bitmap |
+                         (UINT64_C(1) << 1);
+            } else {
+                uint32_t started_mask = 0;
+
+                if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS)
+                    started_mask = runtime->started_endpoints[base] & bitmap;
+                /* started_mask goes in bits 31:0, NOT shifted by 32. */
+                reply |= (uint64_t)started_mask;
+                /* Set DONE bit when done. */
                 reply |= NTASI_RTKIT_EPMAP_DONE;
+            }
         } else {
             reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
         }

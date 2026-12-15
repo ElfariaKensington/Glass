@@ -1167,24 +1167,53 @@ static int J813sS2rPowerDown(void *Opaque)
         KeStallExecutionProcessor(5u);
     }
 
-    /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
-    for (ULONG i = 0; i < 50u; i++) {
-        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->Asc + J813S_ASC_CPU_STATUS));
-        if ((Val & (J813S_ASC_CPU_STATUS_IDLE | J813S_ASC_CPU_STATUS_STOPPED)) ==
-            (J813S_ASC_CPU_STATUS_IDLE | J813S_ASC_CPU_STATUS_STOPPED))
-            break;
-        KeStallExecutionProcessor(100u);
+    /* POWER-DOWN MUST BE SAFE ON ALREADY-POWERED-OFF DOMAINS.
+     *
+     * Recovery paths call this from ASI_DIRECT_S2R_FAULTED, and that state is
+     * also entered when the domains never came back up (Step 11 cost us
+     * -21) or when Step 5 lowered them and the rollback power-up failed.
+     * Reaching the ASC page or the DART with DISP_CPU/DISP_SYS parked makes
+     * the read/write a bus fault (SError) on Apple Silicon, so gate every
+     * block on the live PMGR actual power state and fall straight through to
+     * the (idempotent) domain-off sequence when the hardware is already off. */
+    {
+        ULONG CpuPs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        ULONG SysPs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_sys));
+        BOOLEAN CpuOn = (CpuPs & 0xf0u) != 0u;
+        BOOLEAN SysOn = (SysPs & 0xf0u) != 0u;
+
+        if (CpuOn) {
+            /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
+            for (ULONG i = 0; i < 50u; i++) {
+                Val = READ_REGISTER_ULONG(
+                    (volatile ULONG *)(C->Asc + J813S_ASC_CPU_STATUS));
+                if ((Val & (J813S_ASC_CPU_STATUS_IDLE |
+                            J813S_ASC_CPU_STATUS_STOPPED)) ==
+                    (J813S_ASC_CPU_STATUS_IDLE |
+                     J813S_ASC_CPU_STATUS_STOPPED))
+                    break;
+                KeStallExecutionProcessor(100u);
+            }
+
+            /* macOS writes CPU_CONTROL = 0 twice. */
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
+            KeMemoryBarrier();
+        }
+
+        /* Disable + flush dart-dcp streams (23, 24).  The DART lives in
+         * DISP_SYS; touching it while that domain is off is the same fault. */
+        if (SysOn) {
+            Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams,
+                                          FALSE, TRUE);
+            if (Ret != 0)
+                return -10 + Ret;
+        }
     }
-
-    /* macOS writes CPU_CONTROL = 0 twice. */
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->Asc + J813S_ASC_CPU_CONTROL), 0u);
-    KeMemoryBarrier();
-
-    /* Disable + flush dart-dcp streams (23, 24). */
-    Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams, FALSE, TRUE);
-    if (Ret != 0)
-        return -10 + Ret;
 
     /* Clear shared ps-wr-dis bit 6 ONLY (allows DISP_CPU PS writes). */
     PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
