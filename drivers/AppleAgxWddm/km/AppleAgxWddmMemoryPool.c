@@ -3453,6 +3453,10 @@ NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     if (page->gpu_dirty != 0u) {
         return STATUS_SUCCESS;
     }
+    if (Allocation->Plan.shareable != 0u && backing->PhysicalPages != NULL &&
+        AgxwShadowSlabHasActiveGpuWriteLocked(Adapter, backing->PhysicalPages[0])) {
+        return STATUS_SUCCESS;
+    }
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
         return STATUS_SUCCESS;
     if (agxw_shadow_copy_epoch_is_duplicate(
@@ -3621,6 +3625,9 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
+    if (alias->CacheType != MmCached) {
+        KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
+    }
     KeMemoryBarrier();
     for (subpage = 0u; subpage < page->source_count; subpage++) {
         RtlCopyMemory(
@@ -3628,7 +3635,12 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
             (PUCHAR)backing->CpuAddress + subpage * PAGE_SIZE,
             PAGE_SIZE);
     }
-    KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+    if (alias->CacheType != MmCached) {
+        KeFlushWriteBuffer();
+        KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
+    } else {
+        KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+    }
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, alias, source_mapping, 0u);

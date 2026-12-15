@@ -3213,8 +3213,7 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
             status = STATUS_SUCCESS;
             continue;
         }
-        if (!allocation->Plan.primary && !allocation->DirectScanout &&
-            allocation->Plan.cpu_visible != 0u) {
+        if (AgxwAllocationShadowNeedsSourceCoherency(allocation)) {
             if (run_alloc == allocation && run_start + run_count == page_index) {
                 run_count++;
             } else {
@@ -3942,7 +3941,9 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             prev_alloc = allocation;
             prev_page_index = page_index;
             if (!allocation->Plan.primary && !allocation->DirectScanout) {
-                if (i < read_count && allocation->Plan.cpu_visible != 0u) {
+                BOOLEAN needs_source_sync =
+                    AgxwAllocationShadowNeedsSourceCoherency(allocation);
+                if (i < read_count && needs_source_sync) {
                     if (shadow_run_alloc == allocation &&
                         shadow_run_start + shadow_run_count == page_index) {
                         shadow_run_count++;
@@ -3991,12 +3992,14 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                         RtlZeroMemory(&set->Pages[set->Count].Reference,
                                       sizeof(set->Pages[set->Count].Reference));
                         set->Count++;
-                        if (allocation->Plan.cpu_visible != 0u) {
+                        if (needs_source_sync) {
                             if (record == NULL)
                                 record = AgxwMemoryFallbackAtLocked(allocation, page_index);
                             if (record != NULL && record->Page.bound != 0u &&
                                 record->Page.cpu_authoritative == 0u) {
-                                if (record->Page.gpu_dirty == 0u) {
+                                if (record->Page.gpu_dirty == 0u &&
+                                    !(allocation->Plan.shareable != 0u &&
+                                      AgxwShadowSlabHasActiveGpuWriteLocked(Adapter, page_base))) {
                                     status = AgxwSyncAllocationShadowRunForGpuLocked(
                                         Adapter, allocation, page_index, 1u);
                                     if (!NT_SUCCESS(status)) {
@@ -4399,7 +4402,7 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
                 continue;
             r = AgxwMemoryFallbackAtLocked(a, set->Pages[i].Reference.PageIndex);
             if (r != NULL && r->Page.bound != 0u) {
-                if (AgxwAllocationSourcePagesMapped(Adapter, a, r->Page.source_pa)) {
+                if (AgxwAllocationShadowSourceLiveLocked(Adapter, a, r)) {
                     (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
                         Adapter, a, set->Pages[i].Reference.PageIndex);
                 }

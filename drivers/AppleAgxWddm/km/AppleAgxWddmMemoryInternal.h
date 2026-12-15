@@ -180,6 +180,7 @@ struct _AGXW_ALLOCATION {
     BOOLEAN PrimaryCpuWriteCompleted;
     BOOLEAN PrimaryCpuWriteFailed;
     BOOLEAN StandardGpuActive;
+    BOOLEAN AccessedPhysically;
     /* Ruling 2: set by a map or unmap that found this primary's owner busy;
      * the kernel's CPU writers of its pages do not start, and drop out at
      * their next row, while it is set. Cleared when the allocation is mapped
@@ -599,6 +600,53 @@ NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
 BOOLEAN AgxwAllocationSourcePagesMapped(
     const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES]);
+BOOLEAN AgxwShadowSlabHasActiveGpuWriteLocked(
+    const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress);
+
+/* Non-primary allocations whose fragmented Aperture / implicit system-memory
+ * 16 KiB shadow slabs must stay coherent with the underlying 4 KiB Windows OS
+ * source pages. agxw_allocation_plan_g17_local() clears Plan.cpu_visible on
+ * shareable allocations solely so dxgmms2 permits LOCAL|APERTURE residency;
+ * when VidMm places or evicts such a shared allocation into fragmented system
+ * memory (e.g. shared with WARP / IddCx on an external display), external
+ * readers access the OS 4 KiB source pages directly rather than our private
+ * shadow slabs. Local Segment 2 allocations never bind shadow slabs and pay
+ * zero overhead. */
+static __forceinline BOOLEAN AgxwAllocationShadowNeedsSourceCoherency(
+    const AGXW_ALLOCATION *Allocation)
+{
+    if (Allocation == NULL || Allocation->Plan.primary ||
+        Allocation->DirectScanout)
+        return FALSE;
+    return (Allocation->Plan.cpu_visible != 0u ||
+            (Allocation->Plan.shareable != 0u &&
+             (Allocation->Plan.flags & AGXW_ALLOC_NO_CPU_MAP) == 0u))
+               ? TRUE
+               : FALSE;
+}
+
+/* Source-lifetime check for copying a bound shadow slab back into its 4 KiB
+ * Windows source pages:
+ *  - AccessedPhysically == TRUE: VidMm tracks source residency via
+ *    MAP_APERTURE_SEGMENT / UNMAP_APERTURE_SEGMENT (ApertureMappings ledger).
+ *  - AccessedPhysically == FALSE: VidMm uses implicit system memory (Segment 0)
+ *    with no MAP_APERTURE_SEGMENT entries; the 4 KiB OS PFNs stay pinned for
+ *    as long as the UAT leaf stays bound (and unmap is blocked while
+ *    SubmissionReferenceCount > 0). */
+static __forceinline BOOLEAN AgxwAllocationShadowSourceLiveLocked(
+    const AGXW_ADAPTER *Adapter,
+    const AGXW_ALLOCATION *Allocation,
+    const AGXW_ALLOCATION_FALLBACK_RECORD *Record)
+{
+    if (Adapter == NULL || Allocation == NULL || Record == NULL ||
+        Record->Page.bound == 0u || Record->Alias.Mdl == NULL ||
+        !AgxwMemorySourceAliasMatches(&Record->Alias, Record->Page.source_pa))
+        return FALSE;
+    if (!Allocation->AccessedPhysically)
+        return TRUE;
+    return AgxwAllocationSourcePagesMapped(
+        Adapter, Allocation, Record->Page.source_pa);
+}
 NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);

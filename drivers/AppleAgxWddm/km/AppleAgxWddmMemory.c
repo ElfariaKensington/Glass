@@ -654,6 +654,9 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
         &adapter->AllocationLeafTransactionInUse, 0);
 }
 
+static BOOLEAN AgxwMemoryShadowLookupContainsRecordLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record);
+
 static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     PAGXW_ADAPTER Adapter, const AGXW_LEAF_TRANSACTION_PAGE *Plan)
 {
@@ -662,8 +665,6 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     struct ntasi_agx_bo_shadow_page *page;
     PAGXW_ALLOCATION_SOURCE_ALIAS alias;
     PAGXW_KERNEL_ALLOCATION backing;
-    AGXW_ALLOCATION *owner;
-    SIZE_T owner_page;
 
     /* Phase2 is skipped only for exact unchanged REPLAY. Any real binding
      * mutation must preserve the canonical bytes and generation named by DCP. */
@@ -697,17 +698,14 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     }
     if (backing->PhysicalPages == NULL || backing->CpuAddress == NULL ||
         backing->Mdl == NULL ||
-        !NT_SUCCESS(AgxwFindAllocationShadowPhysicalLocked(
-            Adapter, backing->PhysicalPages[0], &owner, &owner_page)) ||
-        owner != allocation || owner_page != Plan->PageIndex) {
+        record->Allocation != allocation ||
+        record->PageIndex != Plan->PageIndex ||
+        !AgxwMemoryShadowLookupContainsRecordLocked(Adapter, record)) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     if (!Plan->OldDirty)
         return STATUS_SUCCESS;
-    if (!AgxwAllocationSourcePagesMapped(
-            Adapter, allocation, page->source_pa) ||
-        alias->Mdl == NULL ||
-        !AgxwMemorySourceAliasMatches(alias, page->source_pa)) {
+    if (!AgxwAllocationShadowSourceLiveLocked(Adapter, allocation, record)) {
         return STATUS_NOT_FOUND;
     }
     return STATUS_SUCCESS;
@@ -1858,8 +1856,7 @@ VOID AgxwAllocationLeafTransactionRangeDisposition(
 
 static BOOLEAN AgxwCpuAuthShadowEligible(const AGXW_ALLOCATION *Allocation)
 {
-    return Allocation != NULL && !Allocation->Plan.primary &&
-           !Allocation->DirectScanout && Allocation->Plan.cpu_visible != 0u;
+    return AgxwAllocationShadowNeedsSourceCoherency(Allocation);
 }
 
 static VOID AgxwCpuAuthShadowAddLocked(
@@ -1932,9 +1929,7 @@ static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
     *link = Record->Lookup.Next;
     Adapter->AllocationShadowLookupCount--;
     if (Record->Allocation != NULL &&
-        !Record->Allocation->Plan.primary &&
-        !Record->Allocation->DirectScanout &&
-        Record->Allocation->Plan.cpu_visible != 0u) {
+        AgxwAllocationShadowNeedsSourceCoherency(Record->Allocation)) {
         if (Adapter->NonPrimaryCpuVisibleShadowCount != 0u)
             Adapter->NonPrimaryCpuVisibleShadowCount--;
         if (Record->Allocation->Plan.explicit_cpu_sync != 0u &&
@@ -1980,9 +1975,7 @@ static VOID AgxwMemoryShadowLookupPublishCommittedLocked(
     Adapter->AllocationShadowLookupBuckets[bucket] = entry;
     Adapter->AllocationShadowLookupCount++;
     if (Record->Allocation != NULL &&
-        !Record->Allocation->Plan.primary &&
-        !Record->Allocation->DirectScanout &&
-        Record->Allocation->Plan.cpu_visible != 0u) {
+        AgxwAllocationShadowNeedsSourceCoherency(Record->Allocation)) {
         Adapter->NonPrimaryCpuVisibleShadowCount++;
         if (Record->Allocation->Plan.explicit_cpu_sync != 0u)
             Adapter->ExplicitCpuSyncShadowPageCount++;
@@ -2004,6 +1997,9 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
                      (ULONG_PTR)Record, 0x200u);
 
     KeFlushIoBuffers(Record->Backing.Mdl, TRUE, TRUE);
+    if (Record->Alias.CacheType != MmCached) {
+        KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
+    }
     KeMemoryBarrier();
     for (subpage = 0u;
          subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
@@ -2012,7 +2008,12 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
             (PUCHAR)Record->Backing.CpuAddress + subpage * PAGE_SIZE,
             PAGE_SIZE);
     }
-    KeFlushIoBuffers(Record->Alias.Mdl, FALSE, TRUE);
+    if (Record->Alias.CacheType != MmCached) {
+        KeFlushWriteBuffer();
+        KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
+    } else {
+        KeFlushIoBuffers(Record->Alias.Mdl, FALSE, TRUE);
+    }
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, &Record->Alias, source_mapping, 0u);
@@ -2216,6 +2217,33 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
  * the coherency ownership proof: it avoids the old adapter-global sweep that
  * copied every process (several GiB over a short DWM run) and could later
  * copy unrelated GPU output back over CPU-owned pages. */
+BOOLEAN AgxwShadowSlabHasActiveGpuWriteLocked(
+    const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress)
+{
+    PAGXW_SHADOW_LOOKUP_ENTRY entry;
+    ULONG bucket;
+    uint64_t page_base;
+
+    if (Adapter == NULL || PhysicalAddress == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u)
+        return FALSE;
+    page_base = PhysicalAddress &
+                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    bucket = AgxwMemoryShadowLookupBucket(Adapter, page_base);
+    for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+         entry != NULL; entry = entry->Next) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD rec;
+        if (entry->PhysicalAddress != page_base || entry->Record == NULL)
+            continue;
+        rec = (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+        if (rec->State == 2u &&
+            (rec->Page.gpu_dirty != 0u || rec->NonPrimaryWriteRefs != 0u))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
@@ -2474,6 +2502,10 @@ static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
     backing = AgxwMemoryShadowBackingAt(Allocation, PageIndex);
     if (backing == NULL || backing->CpuAddress == NULL ||
         backing->Mdl == NULL) {
+        return FALSE;
+    }
+    if (Allocation->Plan.shareable != 0u && backing->PhysicalPages != NULL &&
+        AgxwShadowSlabHasActiveGpuWriteLocked(Adapter, backing->PhysicalPages[0])) {
         return FALSE;
     }
     if (agxw_shadow_copy_epoch_is_duplicate(
@@ -5208,6 +5240,7 @@ NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
          * CPU-visible allocations are always published at completion and a
          * dirty page here still means a broken ownership transition. */
         if (Reference->Allocation->Plan.cpu_visible != 0u ||
+            AgxwAllocationShadowNeedsSourceCoherency(Reference->Allocation) ||
             AgxwAllocationOwnsCanonicalBacking(Reference->Allocation))
             return STATUS_DEVICE_BUSY;
         Reference->GpuDirtyPreexisting = 1u;
@@ -5322,8 +5355,8 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
             (LONG)diagnostic_page_or);
     }
     if (CopyOut) {
-        if (!AgxwAllocationSourcePagesMapped(
-                Adapter, Reference->Allocation, Reference->SourcePa)) {
+        if (!AgxwAllocationShadowSourceLiveLocked(
+                Adapter, Reference->Allocation, record)) {
             (VOID)InterlockedIncrement(
                 &Adapter->AllocationShadowStaleCopyOuts);
             (VOID)InterlockedExchange(
@@ -5367,7 +5400,12 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
                 (PUCHAR)backing->CpuAddress + subpage * PAGE_SIZE,
                 PAGE_SIZE);
         }
-        KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+        if (alias->CacheType != MmCached) {
+            KeFlushWriteBuffer();
+            KeFlushIoBuffers(alias->Mdl, TRUE, TRUE);
+        } else {
+            KeFlushIoBuffers(alias->Mdl, FALSE, TRUE);
+        }
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
             Adapter, alias, source_mapping, 0u);
@@ -5419,7 +5457,8 @@ BOOLEAN AgxwAllocationShadowReferenceNeedsCpuPublishLocked(
     allocation = Reference->Allocation;
     if (!AgxwAllocationValid(allocation, Adapter))
         return TRUE;
-    return allocation->Plan.cpu_visible != 0u;
+    return (allocation->Plan.cpu_visible != 0u ||
+            AgxwAllocationShadowNeedsSourceCoherency(allocation)) ? TRUE : FALSE;
 }
 
 _Use_decl_annotations_
@@ -5442,7 +5481,9 @@ NTSTATUS AgxwCompleteAllocationShadowReferenceLocked(
         return STATUS_INVALID_DEVICE_STATE;
 
     had_gpu_write = Reference->GpuWriteOwned != 0u;
-    copy_out = Succeeded && allocation->Plan.cpu_visible != 0u;
+    copy_out = Succeeded &&
+               (allocation->Plan.cpu_visible != 0u ||
+                AgxwAllocationShadowNeedsSourceCoherency(allocation));
     /* Successful GPU-only resources keep their native backing authoritative.
      * Canonical direct-scanout backing also needs no copy, but clears the bit
      * so the display worker observes the exact firmware terminal.  A failed
@@ -5522,8 +5563,8 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
         record = AgxwMemoryFallbackAtLocked(
             allocation, reference->PageIndex);
         if (record == NULL ||
-            !AgxwAllocationSourcePagesMapped(
-                Adapter, allocation, reference->SourcePa) ||
+            !AgxwAllocationShadowSourceLiveLocked(
+                Adapter, allocation, record) ||
             !AgxwMemorySourceAliasMatches(
                 &record->Alias, reference->SourcePa))
             return STATUS_NOT_FOUND;
@@ -5545,9 +5586,17 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
     KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    if (batch.Alias.CacheType != MmCached) {
+        KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
+    }
     KeMemoryBarrier();
     RtlCopyMemory(batch.Mapping, batch.BackingMapping, byte_count);
-    KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+    if (batch.Alias.CacheType != MmCached) {
+        KeFlushWriteBuffer();
+        KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
+    } else {
+        KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+    }
     KeMemoryBarrier();
     AgxwMemorySourceAliasBatchUnmapLocked(&batch);
     (VOID)InterlockedExchangeAdd64(
@@ -7407,6 +7456,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
          !(AgxwG17LocalPoolReady(adapter) && plan.native_local != 0u) &&
          plan.flags == (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK |
                         (plan.flags & AGXW_ALLOC_PITCH_ALIGN128))) ? 1u : 0u;
+    allocation->AccessedPhysically =
+        info->FlagsWddm2.AccessedPhysically != 0u ? TRUE : FALSE;
     /* Keep large-page mapping enabled when the UMD permits it; the admitted
      * fallback remains available for a legal later 4-KiB conversion. */
     info->FlagsWddm2.DisableLargePageMapping =

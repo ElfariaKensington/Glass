@@ -118,6 +118,7 @@ typedef struct _IDD_MONITOR_CTX {
     ID3D11Texture2D     *StagingTex;
     UINT32               StagingW;
     UINT32               StagingH;
+    DXGI_FORMAT          StagingFmt;
     HANDLE               DispExtHandle;
     UINT8               *ScaleBuf;
     UINT32               ScaleBufBytes;
@@ -527,7 +528,10 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     D3D11_TEXTURE2D_DESC Desc;
                     ID3D11Texture2D_GetDesc(SrcTex, &Desc);
 
-                    if (MCtx->StagingTex == NULL || MCtx->StagingW != Desc.Width || MCtx->StagingH != Desc.Height) {
+                    if (MCtx->StagingTex == NULL ||
+                        MCtx->StagingW != Desc.Width ||
+                        MCtx->StagingH != Desc.Height ||
+                        MCtx->StagingFmt != Desc.Format) {
                         if (MCtx->StagingTex != NULL) {
                             ID3D11Texture2D_Release(MCtx->StagingTex);
                             MCtx->StagingTex = NULL;
@@ -542,22 +546,30 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                         if (SUCCEEDED(ID3D11Device_CreateTexture2D(MCtx->D3dDevice, &SDesc, NULL, &MCtx->StagingTex))) {
                             MCtx->StagingW = Desc.Width;
                             MCtx->StagingH = Desc.Height;
+                            MCtx->StagingFmt = Desc.Format;
                         }
                     }
 
-                    if (MCtx->StagingTex != NULL) {
-                        ID3D11DeviceContext_CopyResource(
-                            MCtx->D3dCtx,
-                            (ID3D11Resource *)MCtx->StagingTex,
-                            (ID3D11Resource *)SrcTex);
-                    }
-                    ID3D11Texture2D_Release(SrcTex);
-                    /* Release DWM swapchain buffer immediately after CopyResource so DWM can composite next frame in parallel */
-                    IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
-
-                    if (MCtx->StagingTex != NULL) {
+                    /* Complete CopyResource -> Map(D3D11_MAP_READ) BEFORE releasing
+                     * SrcTex and signaling IddCxSwapChainFinishedProcessingFrame so
+                     * DWM cannot overwrite SrcTex mid-copy during rapid animations. */
+                    {
                         D3D11_MAPPED_SUBRESOURCE Mapped;
-                        if (SUCCEEDED(ID3D11DeviceContext_Map(MCtx->D3dCtx, (ID3D11Resource *)MCtx->StagingTex, 0, D3D11_MAP_READ, 0, &Mapped))) {
+                        BOOL MappedOk = FALSE;
+                        if (MCtx->StagingTex != NULL) {
+                            ID3D11DeviceContext_CopyResource(
+                                MCtx->D3dCtx,
+                                (ID3D11Resource *)MCtx->StagingTex,
+                                (ID3D11Resource *)SrcTex);
+                            MappedOk = SUCCEEDED(ID3D11DeviceContext_Map(
+                                MCtx->D3dCtx,
+                                (ID3D11Resource *)MCtx->StagingTex,
+                                0, D3D11_MAP_READ, 0, &Mapped));
+                        }
+                        ID3D11Texture2D_Release(SrcTex);
+                        IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+
+                        if (MappedOk) {
                             if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
                                 MCtx->DispExtHandle = CreateFileA(
                                     APPLE_DISPEXT_WIN32_DEVICE_NAME,
@@ -566,8 +578,10 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                                     NULL, OPEN_EXISTING, 0, NULL);
                             }
                             if (MCtx->DispExtHandle != INVALID_HANDLE_VALUE) {
-                                UINT32 DstW = MCtx->AdapterCtx->ActiveWidth;
-                                UINT32 DstH = MCtx->AdapterCtx->ActiveHeight;
+                                UINT32 DstW = (UINT32)InterlockedCompareExchange(
+                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveWidth, 0, 0);
+                                UINT32 DstH = (UINT32)InterlockedCompareExchange(
+                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveHeight, 0, 0);
                                 APPLE_DISPEXT_PRESENT_REQ Req;
                                 DWORD br = 0;
 
@@ -582,7 +596,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                                         &Req, sizeof(Req),
                                         Mapped.pData, Mapped.RowPitch * Desc.Height,
                                         &br, NULL);
-                                } else {
+                                } else if (DstW >= 640u && DstH >= 480u) {
                                     UINT32 Needed = DstW * DstH * 4u;
                                     if (MCtx->ScaleBuf == NULL || MCtx->ScaleBufBytes < Needed) {
                                         if (MCtx->ScaleBuf != NULL) {
@@ -826,9 +840,9 @@ static NTSTATUS IddEvtAdapterCommitModes(
                         }
                         return STATUS_DEVICE_NOT_CONNECTED;
                     }
-                    ACtx->ActiveWidth = W;
-                    ACtx->ActiveHeight = H;
-                    ACtx->ActiveFps = FpsInt;
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveWidth, (LONG)W);
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveHeight, (LONG)H);
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveFps, (LONG)FpsInt);
                 }
             }
         }

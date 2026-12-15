@@ -61,9 +61,9 @@
 
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
-/* 16 MiB per framebuffer: supports up to 2560x1440x4 or 1920x1080x4 cleanly */
+/* Triple-buffered scanout so a rapid animation burst never overwrites a live scanning buffer */
 #define DISPEXT_FB_SIZE             (36u * 1024u * 1024u)
-#define DISPEXT_FB_COUNT            2u
+#define DISPEXT_FB_COUNT            3u
 
 /* Bringup step markers for telemetry */
 #define STEP_NONE                   0u
@@ -173,8 +173,9 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t LayerEotf;
     uint32_t UseSetSurface;
 
-    /* Double-buffered linear BGRA scanout in dart-dispext1 SID 0 */
+    /* Triple-buffered linear BGRA scanout in dart-dispext SID 0 */
     DISPEXT_DMA_BUF Fb[DISPEXT_FB_COUNT];
+    ULONGLONG FbSupersededUs[DISPEXT_FB_COUNT];
     uint32_t FrontFb;
 
     /* Background worker thread */
@@ -203,6 +204,71 @@ static VOID DispExtSleepMs(_In_ ULONG Milliseconds)
 static ULONGLONG DispExtNowMs(VOID)
 {
     return (ULONGLONG)KeQueryInterruptTime() / 10000ULL;
+}
+
+static ULONGLONG DispExtNowUs(VOID)
+{
+    ULONG64 Qpc = 0ULL;
+    return (ULONGLONG)KeQueryInterruptTimePrecise(&Qpc) / 10ULL;
+}
+
+static __forceinline VOID DispExtDrainWriteCombine(VOID)
+{
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
+    KeMemoryBarrier();
+#endif
+}
+
+/* Wait (without holding Ctx->Lock) until Fb[Back] has been off active scanout
+ * for at least one full display refresh period after being superseded. Under
+ * triple buffering, steady 60/120 Hz pacing incurs zero wait; only bursts that
+ * queue 3+ frames inside a single VSync wait briefly to avoid mid-scanout tear. */
+static NTSTATUS DispExtWaitBackBufferRetiredLocked(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _Out_ uint32_t *OutBack)
+{
+    for (;;) {
+        uint32_t Back;
+        ULONGLONG SupersededUs;
+        ULONGLONG NowUs;
+        ULONGLONG FrameUs;
+        ULONGLONG SafeRetireUs;
+
+        if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
+        SupersededUs = Ctx->FbSupersededUs[Back];
+        if (SupersededUs == 0ULL) {
+            *OutBack = Back;
+            return STATUS_SUCCESS;
+        }
+        FrameUs = (Ctx->Status.ActiveFps >= 24u && Ctx->Status.ActiveFps <= 240u)
+                      ? (1000000ULL / (ULONGLONG)Ctx->Status.ActiveFps)
+                      : 16667ULL;
+        SafeRetireUs = FrameUs + 1000ULL;
+        NowUs = DispExtNowUs();
+        if (NowUs >= SupersededUs && (NowUs - SupersededUs) >= SafeRetireUs) {
+            *OutBack = Back;
+            return STATUS_SUCCESS;
+        }
+        {
+            ULONGLONG RemUs = (NowUs >= SupersededUs) ? (SafeRetireUs - (NowUs - SupersededUs)) : SafeRetireUs;
+            LARGE_INTEGER WaitInt;
+            LARGE_INTEGER LockTmo;
+            if (RemUs > 25000ULL) RemUs = 25000ULL;
+            if (RemUs < 250ULL)   RemUs = 250ULL;
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            WaitInt.QuadPart = -((LONGLONG)RemUs * 10LL);
+            KeDelayExecutionThread(KernelMode, FALSE, &WaitInt);
+            LockTmo.QuadPart = -(5000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                return STATUS_DEVICE_BUSY;
+            }
+        }
+    }
 }
 
 static uint32_t DispExtRateEnumToMbps(uint32_t RateEnum)
@@ -1464,7 +1530,7 @@ static VOID DispExtDrawTestPattern(
             Row[x] = Px;
         }
     }
-    KeMemoryBarrier();
+    DispExtDrainWriteCombine();
 }
 
 static NTSTATUS DispExtSwapBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t FbIndex)
@@ -1476,6 +1542,7 @@ static NTSTATUS DispExtSwapBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Fb
     uint8_t Src[ASI_DCP_RECT_SIZE];
     uint8_t Dst[ASI_DCP_RECT_SIZE];
     uint32_t SwapId = 0;
+    uint32_t PrevFront = Ctx->FrontFb;
     int rc;
 
     if (FbIndex >= DISPEXT_FB_COUNT || !Ctx->Fb[FbIndex].Mapped) {
@@ -1504,6 +1571,10 @@ static NTSTATUS DispExtSwapBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Fb
             Ctx->Status.LastError = rc;
             return STATUS_IO_DEVICE_ERROR;
         }
+        if (PrevFront < DISPEXT_FB_COUNT && PrevFront != FbIndex) {
+            Ctx->FbSupersededUs[PrevFront] = DispExtNowUs();
+        }
+        Ctx->FbSupersededUs[FbIndex] = 0ULL;
         Ctx->FrontFb = FbIndex;
         Ctx->Status.SwapCount++;
         return STATUS_SUCCESS;
@@ -1560,6 +1631,10 @@ static NTSTATUS DispExtSwapBuffer(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint32_t Fb
         return STATUS_IO_DEVICE_ERROR;
     }
 
+    if (PrevFront < DISPEXT_FB_COUNT && PrevFront != FbIndex) {
+        Ctx->FbSupersededUs[PrevFront] = DispExtNowUs();
+    }
+    Ctx->FbSupersededUs[FbIndex] = 0ULL;
     Ctx->FrontFb = FbIndex;
     Ctx->Status.SwapCount++;
     return STATUS_SUCCESS;
@@ -2107,7 +2182,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     /* Align stride to 64 bytes */
     Ctx->Status.ActiveStride = ((Ctx->Status.ActiveWidth * 4u) + 63u) & ~63u;
 
-    /* Step 13: Allocate double-buffered scanout in dart-dispext1 SID 0 */
+    /* Step 13: Allocate triple-buffered scanout in dart-dispext SID 0 */
     Ctx->Status.LastStep = STEP_ALLOC_FB;
     for (i = 0; i < DISPEXT_FB_COUNT; i++) {
         if (!Ctx->Fb[i].Mapped) {
@@ -2117,7 +2192,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 return Status;
             }
         }
-        Ctx->Status.FbIova[i] = Ctx->Fb[i].Iova;
+        Ctx->FbSupersededUs[i] = 0ULL;
+        if (i < ARRAYSIZE(Ctx->Status.FbIova)) {
+            Ctx->Status.FbIova[i] = Ctx->Fb[i].Iova;
+        }
     }
 
     /* Step 14: Draw initial SMPTE test pattern and swap! */
@@ -2224,9 +2302,9 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             DispExtDrainIbootRx(Ctx);
             DispExtDrainDptxRx(Ctx);
 
-            /* Ultra-fast hotplug poll: 50ms while streaming or waiting for replug (with backoff on failure) */
+            /* Hotplug poll: 50 ms (5 x 10 ms) while streaming or waiting for replug */
             HotplugTick++;
-            if (Ctx->Status.State >= APPLE_DISPEXT_STATE_DPTX_READY && HotplugTick >= 1u) {
+            if (Ctx->Status.State >= APPLE_DISPEXT_STATE_DPTX_READY && HotplugTick >= 5u) {
                 APPLE_TYPEC_DP_STATE_REQUEST StateReq;
                 APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
                 HotplugTick = 0;
@@ -2338,17 +2416,23 @@ static VOID DispExtEvtIoDeviceControl(
             if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING) {
                 Status = STATUS_DEVICE_NOT_READY;
             } else {
-                uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
-                uint32_t y, x;
-                uint32_t W = Ctx->Status.ActiveWidth;
-                uint32_t H = Ctx->Status.ActiveHeight;
-                uint32_t Stride = Ctx->Status.ActiveStride;
-                for (y = 0; y < H; y++) {
-                    uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
-                    for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                uint32_t Back = 0u;
+                Status = DispExtWaitBackBufferRetiredLocked(Ctx, &Back);
+                if (Status == STATUS_DEVICE_BUSY) {
+                    break; /* Lock already released on busy timeout */
                 }
-                KeMemoryBarrier();
-                Status = DispExtSwapBuffer(Ctx, Back);
+                if (NT_SUCCESS(Status)) {
+                    uint32_t y, x;
+                    uint32_t W = Ctx->Status.ActiveWidth;
+                    uint32_t H = Ctx->Status.ActiveHeight;
+                    uint32_t Stride = Ctx->Status.ActiveStride;
+                    for (y = 0; y < H; y++) {
+                        uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
+                        for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                    }
+                    DispExtDrainWriteCombine();
+                    Status = DispExtSwapBuffer(Ctx, Back);
+                }
             }
             KeReleaseMutex(&Ctx->Lock, FALSE);
             break;
@@ -2368,27 +2452,43 @@ static VOID DispExtEvtIoDeviceControl(
         if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING) {
             Status = STATUS_DEVICE_NOT_READY;
         } else {
-            uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
-            uint32_t CopyW = (ReqHdr->Width < Ctx->Status.ActiveWidth) ? ReqHdr->Width : Ctx->Status.ActiveWidth;
-            uint32_t CopyH = (ReqHdr->Height < Ctx->Status.ActiveHeight) ? ReqHdr->Height : Ctx->Status.ActiveHeight;
-            uint32_t SrcPitch = ReqHdr->Pitch ? ReqHdr->Pitch : (ReqHdr->Width * 4u);
-            uint32_t DstStride = Ctx->Status.ActiveStride;
-            uint32_t RowBytes = CopyW * 4u;
-            uint32_t y;
+            uint32_t Back = 0u;
+            Status = DispExtWaitBackBufferRetiredLocked(Ctx, &Back);
+            if (Status == STATUS_DEVICE_BUSY) {
+                break; /* Lock already released on busy timeout */
+            }
+            if (NT_SUCCESS(Status)) {
+                uint32_t ActiveW = Ctx->Status.ActiveWidth;
+                uint32_t ActiveH = Ctx->Status.ActiveHeight;
+                uint32_t CopyW = (ReqHdr->Width < ActiveW) ? ReqHdr->Width : ActiveW;
+                uint32_t CopyH = (ReqHdr->Height < ActiveH) ? ReqHdr->Height : ActiveH;
+                uint32_t SrcPitch = ReqHdr->Pitch ? ReqHdr->Pitch : (ReqHdr->Width * 4u);
+                uint32_t DstStride = Ctx->Status.ActiveStride;
+                uint32_t RowBytes = CopyW * 4u;
+                uint32_t y;
 
-            if ((size_t)CopyH * SrcPitch > PixelLen) {
-                Status = STATUS_INVALID_BUFFER_SIZE;
-            } else {
-                uint8_t *Dst = Ctx->Fb[Back].CpuVa;
-                if (SrcPitch == DstStride && RowBytes == DstStride) {
-                    RtlCopyMemory(Dst, PixelBuf, (size_t)CopyH * DstStride);
+                if ((size_t)CopyH * SrcPitch > PixelLen) {
+                    Status = STATUS_INVALID_BUFFER_SIZE;
                 } else {
-                    for (y = 0; y < CopyH; y++) {
-                        RtlCopyMemory(Dst + (size_t)y * DstStride, PixelBuf + (size_t)y * SrcPitch, RowBytes);
+                    uint8_t *Dst = Ctx->Fb[Back].CpuVa;
+                    if (CopyW == ActiveW && CopyH == ActiveH &&
+                        SrcPitch == DstStride && RowBytes == DstStride) {
+                        RtlCopyMemory(Dst, PixelBuf, (size_t)CopyH * DstStride);
+                    } else {
+                        for (y = 0; y < CopyH; y++) {
+                            uint8_t *DstRow = Dst + (size_t)y * DstStride;
+                            RtlCopyMemory(DstRow, PixelBuf + (size_t)y * SrcPitch, RowBytes);
+                            if (CopyW < ActiveW) {
+                                RtlZeroMemory(DstRow + RowBytes, (size_t)(ActiveW - CopyW) * 4u);
+                            }
+                        }
+                        for (y = CopyH; y < ActiveH; y++) {
+                            RtlZeroMemory(Dst + (size_t)y * DstStride, (size_t)ActiveW * 4u);
+                        }
                     }
+                    DispExtDrainWriteCombine();
+                    Status = DispExtSwapBuffer(Ctx, Back);
                 }
-                KeMemoryBarrier();
-                Status = DispExtSwapBuffer(Ctx, Back);
             }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
