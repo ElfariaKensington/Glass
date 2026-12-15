@@ -245,9 +245,12 @@ typedef struct _APPLE_USB4_PORT_STATE {
 typedef struct _APPLE_USB4_SOC_PROFILE {
     uint32_t    ChipId;
     const char *Name;
-    /* PMGR ATC{p}_CIO / ATC{p}_PCIE offsets within each 0x10-byte port stride */
+    /* PMGR ATC{p}_CIO / ATC{p}_PCIE and ATC{p}_CIO_PCIE / ATC{p}_CIO_USB layout */
+    ULONG       PmgrPortStride;
     ULONG       PmgrCioSubOff;
     ULONG       PmgrPcieSubOff;
+    ULONG       PmgrCioUsbSubOff;
+    uint32_t    PmgrPortSlot[APPLE_USB4_MAX_PORTS];
     /* CIO Reset register layout */
     uint32_t    CioResetReg;
     uint32_t    CioReqStride;

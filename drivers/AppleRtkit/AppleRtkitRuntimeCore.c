@@ -352,8 +352,14 @@ static int start_endpoint(struct ntasi_rtkit_runtime *runtime,
     uint64_t payload = with_type(MGMT_START_ENDPOINT) |
                        MGMT_START_ENDPOINT_FLAG |
                        (uint64_t)endpoint << MGMT_START_ENDPOINT_SHIFT;
+    int status;
 
-    return send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
+    if (status == 0) {
+        runtime->started_endpoints[endpoint / 32u] |=
+            UINT32_C(1) << (endpoint % 32u);
+    }
+    return status;
 }
 
 static bool endpoint_advertised(const struct ntasi_rtkit_runtime *runtime,
@@ -783,7 +789,49 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         }
         reply = with_type(NTASI_RTKIT_MGMT_EPMAP) |
                 (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
-        reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        if (runtime->warm_restart) {
+            /*
+             * WARM RESTART EPMAP REPLY, per Linux drivers/soc/apple/rtkit.c
+             * (rtkit.c:434-441) and the hardware-verified 0ffeec0 revision:
+             *
+             *   if (!done)  reply |= bitmap | BIT_ULL(1);
+             *   else        reply |= started_endpoints[base] & bitmap;
+             *
+             * The ap_power_up path echoes the advertised map with MORE (bit
+             * 0) set, so the coprocessor sees it may send the next part.  The
+             * final word carries only the endpoints we actually started.
+             *
+             * Two things the previous revision got wrong:
+             *  - On base == 0 it ANDed with started_endpoints[0], which drops
+             *    CRASHLOG (bit 1): J813 firmware does not advertise endpoint 1
+             *    in EPMAP, so our started mask never has it, while the
+             *    reference reply is bitmap | (1 << 1) (0x51d -> 0x51f).
+             *  - On base == 1 bit 0 is endpoint 0x20, the first application
+             *    endpoint, NOT the MORE flag; failing the boot whenever it
+             *    was started broke every warm restart on a client that
+             *    started it.  MORE only exists in the reply, in its own bit 0.
+             *
+             * base is the 32-endpoint word index, not an endpoint number.
+             * Layout: bits 59:52 = MGMT_EPMAP, bit 51 = DONE, bits 34:32 =
+             *         base, bits 31:0 = (done ? 0 : 1) | mask.
+             */
+            if (!done) {
+                /* MORE stays set in reply bit 0, exactly as the reference. */
+                reply |= UINT64_C(1) | (uint64_t)bitmap |
+                         (UINT64_C(1) << 1);
+            } else {
+                uint32_t started_mask = 0;
+
+                if (base < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS)
+                    started_mask = runtime->started_endpoints[base] & bitmap;
+                /* started_mask goes in bits 31:0, NOT shifted by 32. */
+                reply |= (uint64_t)started_mask;
+                /* Set DONE bit when done. */
+                reply |= NTASI_RTKIT_EPMAP_DONE;
+            }
+        } else {
+            reply |= done ? NTASI_RTKIT_EPMAP_DONE : UINT64_C(1);
+        }
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_REPLY_EPMAP;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT, reply);
         if (status != 0)
@@ -793,7 +841,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_START_ENDPOINTS;
 
-    {
+    if (!runtime->warm_restart) {
         /*
          * `required` endpoints abort the boot if they are advertised but
          * refuse to start.  TRACEKIT (0x0a) is deliberately optional: m1n1's
@@ -917,6 +965,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             runtime->ap_power_acked = true;
     }
 
+    runtime->warm_restart = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_DONE;
     runtime->booted = true;
     return NTASI_RTKIT_RUNTIME_OK;
@@ -988,6 +1037,50 @@ int ntasi_rtkit_runtime_sleep_drain_application(
     runtime->booted = false;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
     return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime)
+{
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL || !runtime->booted)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SLEEP;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_AP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_ap_power(runtime, NTASI_RTKIT_POWER_IDLE, true);
+    if (status != 0)
+        return status;
+    status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
+                          with_type(MGMT_IOP_POWER_STATE) |
+                              NTASI_RTKIT_POWER_IDLE);
+    if (status != 0)
+        return status;
+    status = wait_for_iop_power(runtime, NTASI_RTKIT_POWER_IDLE, true);
+    if (status != 0)
+        return status;
+    runtime->booted = false;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
+    return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime)
+{
+    enum ntasi_rtkit_boot_mode saved_mode;
+    int status;
+
+    if (runtime == NULL || runtime->asc == NULL)
+        return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    saved_mode = runtime->boot_mode;
+    runtime->boot_mode = NTASI_RTKIT_BOOT_MODE_COLD;
+    runtime->warm_restart = true;
+    status = ntasi_rtkit_runtime_boot(runtime);
+    runtime->warm_restart = false;
+    runtime->boot_mode = saved_mode;
+    return status;
 }
 
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime)

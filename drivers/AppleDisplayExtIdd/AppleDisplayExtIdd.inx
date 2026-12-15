@@ -6,7 +6,7 @@ ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 ClassVer    = 2.0
 Provider    = %ManufacturerName%
 CatalogFile = AppleDisplayExtIdd.cat
-DriverVer   = 12/10/2026,0.1.22.0
+DriverVer   = 12/14/2026,0.1.23.0
 PnpLockdown = 1
 
 [Manufacturer]
@@ -28,7 +28,7 @@ Needs   = WUDFRD.NT.HW
 [AppleDisplayExtIdd_HW_AddReg]
 HKR, "WUDF", "DeviceGroupId", 0x00000000, "AppleDisplayExtIddGroup"
 HKR, , "UpperFilters", 0x00010008, "IndirectKmd"
-HKR, , Security, , "D:P(A;;GA;;;WD)"
+HKR, , Security, , "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 
 [AppleDisplayExtIdd_Install.NTARM64.Services]
 Include = wudfrd.inf

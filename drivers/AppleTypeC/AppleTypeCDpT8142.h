@@ -527,3 +527,90 @@ static inline BOOLEAN AtcT8142DpxbarLinkDown(volatile uint8_t *Xbar, uint32_t St
     DpRegSet(Xbar, 0x34u, dst);
     return TRUE;
 }
+
+/*
+ * T602X/T6030 compact Display Crossbar (T6030, T6031/T6034, T8132, T604x)
+ * Ported from aurora-silicon/linux drivers/mux/apple-display-crossbar.c
+ * (apple_dpxbar_t6030_dpin_set / apple_dpxbar_t6030_link, MUX_DPPHY shift=8).
+ */
+#define ATC_T6030_XBAR_FIFO_WR_DPTX_CLK_EN  0x000u
+#define ATC_T6030_XBAR_FIFO_WR_N_CLK_EN     0x004u
+#define ATC_T6030_XBAR_FIFO_WR_UNK_EN       0x008u
+#define ATC_T6030_XBAR_RD_PCLK1             0x00Cu
+#define ATC_T6030_XBAR_RD_PCLK2             0x010u
+#define ATC_T6030_XBAR_RD_GATE              0x014u
+#define ATC_T6030_XBAR_RD_SELECT            0x018u
+#define ATC_T6030_XBAR_OUT_PCLK1            0x01Cu
+#define ATC_T6030_XBAR_OUT_PCLK2            0x020u
+#define ATC_T6030_XBAR_OUT_GATE             0x024u
+#define ATC_T6030_XBAR_OUT_SELECT           0x028u
+#define ATC_T6030_XBAR_DISPEXT_ENABLE       0x02Cu
+#define ATC_T6030_XBAR_MUX_SELECT           0x030u
+#define ATC_T6030_XBAR_ATC_ENABLE           0x034u
+
+static inline void AtcT6030DpxbarRoute(volatile uint8_t *Xbar, uint32_t State) {
+    /* MUX_DPPHY: shift=8, secondary shift=20, reg=0x30 */
+    uint32_t mask = (0xFu << 8) | (0xFu << 20);
+    uint32_t val  = ((State & 0xFu) << 8) | ((State & 0xFu) << 20);
+    DpRegMask(Xbar, ATC_T6030_XBAR_MUX_SELECT, mask, val);
+}
+
+static inline BOOLEAN AtcT6030DpxbarLinkUp(volatile uint8_t *Xbar, uint32_t State) {
+    if (State >= 9u) {
+        return FALSE;
+    }
+    uint32_t u = (1u << State);
+    uint32_t d = (1u << 8); /* MUX_DPPHY shift = 8 */
+    BOOLEAN pclk2 = ((State & 1u) != 0u) ? TRUE : FALSE;
+    uint32_t ps  = pclk2 ? 3u : 1u;
+    uint32_t rd  = pclk2 ? ATC_T6030_XBAR_RD_PCLK2 : ATC_T6030_XBAR_RD_PCLK1;
+    uint32_t out = pclk2 ? ATC_T6030_XBAR_OUT_PCLK2 : ATC_T6030_XBAR_OUT_PCLK1;
+
+    DpRegClr(Xbar, ATC_T6030_XBAR_FIFO_WR_N_CLK_EN, u);
+    DpRegClr(Xbar, ATC_T6030_XBAR_RD_GATE, u);
+    DpRegClr(Xbar, ATC_T6030_XBAR_OUT_GATE, d);
+    DpDelayUs(1);
+    if (!AtcT8142DpxbarSettle(Xbar, 0x804u, u) ||
+        !AtcT8142DpxbarSettle(Xbar, 0x810u, u) ||
+        !AtcT8142DpxbarSettle(Xbar, 0x81Cu, d)) {
+        return FALSE;
+    }
+    DpRegSet(Xbar, ATC_T6030_XBAR_FIFO_WR_UNK_EN, u);
+    DpRegMask(Xbar, ATC_T6030_XBAR_RD_SELECT, (3u << (2u * State)), (ps << (2u * State)));
+    DpRegMask(Xbar, ATC_T6030_XBAR_OUT_SELECT, (3u << 8), (ps << 8));
+    DpRegSet(Xbar, ATC_T6030_XBAR_FIFO_WR_DPTX_CLK_EN, u);
+    DpRegSet(Xbar, rd, u);
+    DpRegSet(Xbar, out, d);
+    DpRegSet(Xbar, ATC_T6030_XBAR_ATC_ENABLE, d);
+    DpRegSet(Xbar, ATC_T6030_XBAR_DISPEXT_ENABLE, u);
+    return TRUE;
+}
+
+static inline BOOLEAN AtcT6030DpxbarLinkDown(volatile uint8_t *Xbar, uint32_t State) {
+    if (State >= 9u) {
+        return FALSE;
+    }
+    uint32_t u = (1u << State);
+    uint32_t d = (1u << 8);
+    BOOLEAN pclk2 = ((State & 1u) != 0u) ? TRUE : FALSE;
+    uint32_t rd  = pclk2 ? ATC_T6030_XBAR_RD_PCLK2 : ATC_T6030_XBAR_RD_PCLK1;
+    uint32_t out = pclk2 ? ATC_T6030_XBAR_OUT_PCLK2 : ATC_T6030_XBAR_OUT_PCLK1;
+
+    DpRegClr(Xbar, ATC_T6030_XBAR_DISPEXT_ENABLE, u);
+    DpRegClr(Xbar, ATC_T6030_XBAR_FIFO_WR_DPTX_CLK_EN, u);
+    DpRegClr(Xbar, rd, u);
+    DpRegClr(Xbar, out, d);
+    DpDelayUs(1);
+    if (!AtcT8142DpxbarSettle(Xbar, 0x800u, u) ||
+        !AtcT8142DpxbarSettle(Xbar, pclk2 ? 0x80Cu : 0x808u, u) ||
+        !AtcT8142DpxbarSettle(Xbar, pclk2 ? 0x818u : 0x814u, d)) {
+        return FALSE;
+    }
+    DpRegClr(Xbar, ATC_T6030_XBAR_FIFO_WR_UNK_EN, u);
+    DpRegMask(Xbar, ATC_T6030_XBAR_RD_SELECT, (3u << (2u * State)), 0u);
+    DpRegMask(Xbar, ATC_T6030_XBAR_OUT_SELECT, (3u << 8), 0u);
+    DpRegSet(Xbar, ATC_T6030_XBAR_FIFO_WR_N_CLK_EN, u);
+    DpRegSet(Xbar, ATC_T6030_XBAR_RD_GATE, u);
+    DpRegSet(Xbar, ATC_T6030_XBAR_OUT_GATE, d);
+    return TRUE;
+}

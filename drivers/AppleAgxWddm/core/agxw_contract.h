@@ -3350,7 +3350,16 @@ enum agxw_alloc_flags {
      * stays out of AGXW_ALLOC_FLAGS_ALL and every consumer refuses it.  It
      * joins FLAGS_ALL only in the same commit as the kernel's check.
      */
-    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10)
+    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10),
+    /*
+     * AGXW_ALLOC_EXPLICIT_CPU_SYNC: VM-private, CPU-visible read-only or
+     * executable command-memory allocation whose CPU writes are explicitly
+     * declared in the submit v6 read_ranges vector before GPU use (or synced
+     * as a whole via AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS on overflow). KMD
+     * skips these allocations during the unconditional per-submit
+     * CpuAuthShadow walk unless AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS is set.
+     */
+    AGXW_ALLOC_EXPLICIT_CPU_SYNC = (1u << 11)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
@@ -3358,8 +3367,8 @@ enum agxw_alloc_flags {
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
      AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
-     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                 \
-     AGXW_ALLOC_DIRECT_SCANOUT)
+     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                   \
+     AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_EXPLICIT_CPU_SYNC)
 
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_LINEAR_TIGHT) == 0,
                "LINEAR_TIGHT is reserved until the kernel checks its layout");
@@ -3802,6 +3811,11 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 /* Negotiated v6 only: every possible primary write in this one hardware
  * command is covered by its write vector. Not a claim about private scratch. */
 #define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u
+/* Negotiated v6 only: UMD overflowed the bounded read_ranges vector for
+ * AGXW_ALLOC_EXPLICIT_CPU_SYNC command-memory allocations in this submit; KMD
+ * must include explicit-sync allocations in its pre-submit CpuAuthShadow walk
+ * for this submission. */
+#define AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS  0x00000020u
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)
@@ -4176,12 +4190,18 @@ struct agxw_va_layout {
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
 
-/* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
- * vm_start/vm_end as the user window and the fixed J813 driver range as the
- * internal range; the reply must contain that range and name a nonzero
- * vm_kernel_min_size no larger than it. Earlier generations take the fixed
- * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
- * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
+/* The layout a GET_PARAMS reply describes. Native AGX3 parts (G15, G16, and
+ * G17P / T8140 when gpu_variant == 'P') take vm_start/vm_end minus the two
+ * native-AGX3 driver windows [AGXW_J516C_DRIVER_START, END) and
+ * [AGXW_J516C_DRIVER2_START, END); HAL300 parts (M5 G17G/S/C/D and M6 G18G)
+ * take vm_start/vm_end minus [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END).
+ * Earlier generations (< 15) take the fixed G14 layout whatever the reply says.
+ * Returns 0, or -1 (and a zeroed `out`) for an ill-formed 42-bit reply. */
+int agxw_va_layout_from_params_ex(uint32_t gpu_generation, uint32_t gpu_variant,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t vm_kernel_min_size,
+                                  struct agxw_va_layout *out);
+
 int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
                                uint64_t vm_end, uint64_t vm_kernel_min_size,
                                struct agxw_va_layout *out);

@@ -42,6 +42,8 @@ int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
 int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     uint64_t token, uint8_t colorspace, uint8_t xfer_func,
     uint32_t edr_headroom_x1000);
+int asi_direct_external_reconfigure(struct asi_direct_external *b,
+    uint64_t token, uint32_t width, uint32_t height, uint32_t stride);
 int asi_direct_external_retired(struct asi_direct_external *b, uint64_t token,
     uint32_t *retired);
 int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token);

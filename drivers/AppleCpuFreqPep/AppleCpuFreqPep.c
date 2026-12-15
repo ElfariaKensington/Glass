@@ -34,6 +34,11 @@ static const GUID kAppleSmcInterfaceGuid = {
     { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
 };
 
+#define APPLE_PEP_DPM_LOW_POWER_EPOCH 0x18u
+typedef struct _APPLE_PEP_LOW_POWER_EPOCH {
+    BOOLEAN LowPowerEpoch;
+} APPLE_PEP_LOW_POWER_EPOCH;
+
 typedef struct _APPLE_PEP_CPU {
     BOOLEAN Registered;
     ULONG Domain;
@@ -78,6 +83,8 @@ static volatile LONG gSkinDeciC = 0;
 static volatile LONG gSmcPolls = 0;
 static volatile LONG gSmcConnected = 0;
 static volatile LONG gThermalThrottleEvents = 0;
+static volatile LONG gLowPowerEpoch = 0;
+static KEVENT gThermalWakeEvent;
 
 static HANDLE gEntryTrace = NULL;
 
@@ -354,6 +361,32 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
         p->DeviceAccepted = PepDeviceAccepted;
         return TRUE;
     }
+    if (Notification == APPLE_PEP_DPM_LOW_POWER_EPOCH) {
+        const APPLE_PEP_LOW_POWER_EPOCH *p =
+            (const APPLE_PEP_LOW_POWER_EPOCH *)Data;
+        LONG entering = p->LowPowerEpoch ? 1 : 0;
+        ULONG i;
+
+        InterlockedExchange(&gLowPowerEpoch, entering);
+        if (entering) {
+            /* Clamp all CPU clusters to minimum P-state during Modern Standby. */
+            for (i = 0; i < gProfile->DomainCount; i++) {
+                APPLE_PEP_DOMAIN *dom = &gDomains[i];
+                KIRQL oldIrql;
+
+                if (dom->Base == NULL ||
+                    InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
+                    continue;
+                KeAcquireSpinLock(&dom->Lock, &oldIrql);
+                (VOID)ApplyDomainPStateLocked(i, dom->MinState);
+                KeReleaseSpinLock(&dom->Lock, oldIrql);
+            }
+        } else {
+            /* Wake thermal monitor from indefinite standby wait. */
+            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+        return TRUE;
+    }
     if (Notification == PEP_DPM_WORK) {
         ((PPEP_WORK)Data)->NeedWork = FALSE;
         return TRUE;
@@ -628,6 +661,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             if (thermalCap < d->MinState || thermalCap > d->MaxState)
                 thermalCap = d->MaxState;
             targetState = (aggState < thermalCap) ? aggState : thermalCap;
+            if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0)
+                targetState = d->MinState;
             st = ApplyDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
             d->Requests++;
@@ -722,6 +757,15 @@ ThermalMonitorThread(PVOID Context)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     for (;;) {
+        if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
+            /* Zero 1 Hz SMC wakeups only while Modern Standby (LowPowerEpoch)
+             * is active and P-states are clamped to MinState; keep thermal
+             * monitoring running whenever gLowPowerEpoch == 0 even if the
+             * display is off under active CPU load. */
+            (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive,
+                                        KernelMode, FALSE, NULL);
+            continue;
+        }
         if (smcHandle == NULL) {
             PZZWSTR links = NULL;
             if (NT_SUCCESS(IoGetDeviceInterfaces(
@@ -835,7 +879,8 @@ ThermalMonitorThread(PVOID Context)
         delay.QuadPart = (gThermal.Level > AppleCpuFreqThermalNormal || gDieDeciC >= 800)
                              ? (-250LL * 10000LL)
                              : (-1000LL * 10000LL);
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive, KernelMode,
+                                    FALSE, &delay);
     }
 }
 
@@ -953,6 +998,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ULONG i;
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    KeInitializeEvent(&gThermalWakeEvent, SynchronizationEvent, FALSE);
 
     InitializeObjectAttributes(
         &oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,

@@ -44,8 +44,8 @@ int ntasi_dart_runtime_init(struct ntasi_dart_runtime *runtime,
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
     if (l1 == l2 || l1_physical == l2_physical)
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
-    if ((((uintptr_t)l1 | (uintptr_t)l2 | l1_physical | l2_physical |
-          iova_base) &
+    if ((((uintptr_t)l1 | (uintptr_t)l2) & (sizeof(uint64_t) - 1u)) != 0 ||
+        ((l1_physical | l2_physical | iova_base) &
          (NTASI_DART_PAGE_SIZE - 1u)) != 0)
         return NTASI_DART_RUNTIME_ERR_ALIGN;
     if ((iova_base % NTASI_DART_L2_WINDOW_SIZE) != 0 ||
@@ -179,8 +179,8 @@ int ntasi_dart_runtime_install_msi_doorbell(
         return NTASI_DART_RUNTIME_ERR_STATE;
     if (msi_l2 == runtime->l1 || msi_l2 == runtime->l2)
         return NTASI_DART_RUNTIME_ERR_ARGUMENT;
-    if ((((uintptr_t)msi_l2 | msi_l2_physical) &
-         (NTASI_DART_PAGE_SIZE - 1u)) != 0)
+    if ((((uintptr_t)msi_l2) & (sizeof(uint64_t) - 1u)) != 0 ||
+        (msi_l2_physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0)
         return NTASI_DART_RUNTIME_ERR_ALIGN;
     if (msi_l2_physical == runtime->l1_physical ||
         msi_l2_physical == runtime->l2_physical)

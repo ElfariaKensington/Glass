@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayDirectSessionCore.h"
+#include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
 
 #include <string.h>
@@ -108,7 +109,10 @@ static uint32_t asc_cpu_read32(void *opaque, uint32_t offset)
 static void asc_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 {
     struct asi_direct_session *s = opaque;
-    (void)value;
+    if (s->ops.cpu_write32 != NULL) {
+        s->ops.cpu_write32(s->opaque, offset, value);
+        return;
+    }
     s->cpu_writes_refused++;
     s->cpu_write_last_offset = offset;
 }
@@ -140,6 +144,30 @@ static void asc_mailbox_write64(void *opaque, uint32_t offset, uint64_t value)
     s->ops.mailbox_write64(s->opaque, offset, value);
 }
 
+static void asc_mailbox_read_pair(void *opaque, uint32_t offset, uint64_t *lo,
+                                  uint64_t *hi)
+{
+    struct asi_direct_session *s = opaque;
+    uint64_t l = 0, h = 0;
+
+    if (s->ops.mailbox_read_pair != NULL)
+        s->ops.mailbox_read_pair(s->opaque, offset, &l, &h);
+    if (offset == 0u && (uint32_t)h == NTASI_RTKIT_EP_SYSLOG)
+        asi_direct_session_note_syslog(s, l);
+    if (lo != NULL)
+        *lo = l;
+    if (hi != NULL)
+        *hi = h;
+}
+
+static void asc_mailbox_write_pair(void *opaque, uint32_t offset, uint64_t lo,
+                                   uint64_t hi)
+{
+    struct asi_direct_session *s = opaque;
+    if (s->ops.mailbox_write_pair != NULL)
+        s->ops.mailbox_write_pair(s->opaque, offset, lo, hi);
+}
+
 static void asc_read_barrier(void *opaque)
 {
     struct asi_direct_session *s = opaque;
@@ -167,6 +195,8 @@ static const struct ntasi_asc_ops asc_ops = {
     .dma_read_barrier = asc_read_barrier,
     .dma_write_barrier = asc_write_barrier,
     .service = asc_service,
+    .mailbox_read_pair = asc_mailbox_read_pair,
+    .mailbox_write_pair = asc_mailbox_write_pair,
 };
 
 /* ---- DART streams ---- */
@@ -369,6 +399,11 @@ void asi_direct_session_dart_snapshot(struct asi_direct_session *session,
     snap->batch = batch;
     snap->t10us = (uint32_t)((session->ops.now_us(session->opaque) -
                               session->start_us) / 10u);
+    if (session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+        snap->status = ASI_DIRECT_SESSION_ERR_STATE;
+        return;
+    }
     snap->status = session->ops.dart_errors != NULL
                        ? session->ops.dart_errors(session->opaque, snap)
                        : ASI_DIRECT_SESSION_ERR_STATE;
@@ -813,11 +848,23 @@ static int client_call(void *opaque, const char wire_tag[4],
                        uint8_t *output)
 {
     struct asi_direct_session *s = opaque;
-    return asi_dcp_dcpep_runtime_call(&s->dcpep, wire_tag, input, in_len,
-                                      out_len, output, out_len) ==
-                   ASI_DCP_DCPEP_RUNTIME_OK
-               ? 0
-               : -1;
+    int rc = asi_dcp_dcpep_runtime_call(&s->dcpep, wire_tag, input, in_len,
+                                        out_len, output, out_len);
+    s->s2r_last_call_idx++;
+    s->s2r_last_dcpep_status = rc;
+    return rc == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
+}
+
+static int client_call_oob(void *opaque, const char wire_tag[4],
+                           const void *input, uint32_t in_len, uint32_t out_len,
+                           uint8_t *output)
+{
+    struct asi_direct_session *s = opaque;
+    int rc = asi_dcp_dcpep_runtime_call_oob(&s->dcpep, wire_tag, input, in_len,
+                                            out_len, output, out_len);
+    s->s2r_last_call_idx++;
+    s->s2r_last_dcpep_status = rc;
+    return rc == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
 }
 
 static struct asi_direct_session_buffer *buffer_slot(struct asi_direct_session *s)
@@ -1037,8 +1084,18 @@ static void client_swap_event(void *opaque, uint32_t id, int completed)
         s->scanout_event(s->scanout_opaque, id, completed);
 }
 
+static void client_dart_power(void *opaque, uint32_t on)
+{
+    struct asi_direct_session *s = opaque;
+    s->s2r_d572_seen = 1;
+    s->s2r_d572_on = on;
+    if (s->ops.s2r_disp_dart_streams != NULL)
+        (void)s->ops.s2r_disp_dart_streams(s->opaque, on);
+}
+
 static const struct asi_dcp_h17g_client_ops client_ops = {
     .call = client_call,
+    .call_oob = client_call_oob,
     .alloc_buffer = client_alloc_buffer,
     .map_physical = client_map_physical,
     .release = client_release,
@@ -1049,6 +1106,7 @@ static const struct asi_dcp_h17g_client_ops client_ops = {
     .prop_free = client_prop_free,
     .note = NULL,
     .swap_event = client_swap_event,
+    .dart_power = client_dart_power,
 };
 
 /* ---- Start ---- */
@@ -1080,6 +1138,9 @@ int asi_direct_session_init(struct asi_direct_session *session,
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     board = config->board != NULL ? config->board : &asi_dcp_board_j813;
     if (board->require_range_inv && ops->invalidate_range == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (board->asc_v8_postoffice &&
+        (ops->mailbox_read_pair == NULL || ops->mailbox_write_pair == NULL))
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (config->roots[i] == NULL)
@@ -1154,8 +1215,10 @@ int asi_direct_session_start(struct asi_direct_session *session)
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
         const struct ntasi_dart_params *dart_params =
-            s->board->dart_t8020 ? &ntasi_dart_params_t8020
-                                 : &ntasi_dart_params_t8110;
+            s->board->dart_t8020
+                ? &ntasi_dart_params_t8020
+                : (s->board->dart_gen3 ? &ntasi_dart_params_gen3
+                                       : &ntasi_dart_params_t8110);
 
         status = ntasi_dart_handoff_init_with_params(
             &s->dart[i], roots, s->board->arena_base, s->board->arena_length,
@@ -1170,8 +1233,10 @@ int asi_direct_session_start(struct asi_direct_session *session)
      * then HELLO, placed buffers recorded without a reply, OSLog silent,
      * system endpoints started in ascending order. */
     enter(s, ASI_DIRECT_STEP_RTKIT);
-    status = ntasi_asc_init_variant(&s->asc, &asc_ops, &ntasi_asc_hw_v4, s,
-                                    s->config.poll_limit);
+    status = ntasi_asc_init_variant(
+        &s->asc, &asc_ops,
+        s->board->asc_v8_postoffice ? &ntasi_asc_hw_v8 : &ntasi_asc_hw_v4, s,
+        s->config.poll_limit);
     if (status == NTASI_ASC_OK)
         status = asi_dcp_rtkit_transport_init(
             &s->rtkit, &s->dart[ASI_DIRECT_STREAM_DCP], &s->asc, &rtkit_ops, s,
@@ -1663,16 +1728,23 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
 {
     struct asi_dcp_h17g_swap swap;
     struct asi_dcp_h17g_plane *plane;
+    struct asi_disp_rect dst_rect;
     uint64_t bytes;
+    int dst_ok;
 
     if (session == NULL || fb == NULL || result == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     bytes = (uint64_t)fb->stride * fb->height;
-    /* Item 20: the DCP's own DFB size, a 64-byte stride of 4-byte pixels,
-     * inside the probe's run, inside the DVA window. */
-    if (fb->width == 0 || fb->height == 0 ||
-        fb->width != session->client.dfb_width ||
-        fb->height != session->client.dfb_height ||
+    /* Item 20: the DCP's own DFB size (or a scaled lower source mode within
+     * DCP's hardware scaler limits when a non-identity scaling mode is active),
+     * a 64-byte stride of 4-byte pixels, inside the probe's run and DVA window. */
+    dst_ok = (fb->width >= 32u && fb->height >= 32u &&
+              asi_disp_compute_scaled_dst_rect(
+                  fb->width, fb->height,
+                  session->client.dfb_width, session->client.dfb_height,
+                  (enum asi_disp_scaling)session->scaling_mode,
+                  &dst_rect) == ASI_DISP_OK);
+    if (!dst_ok ||
         fb->stride < fb->width * 4u || (fb->stride & 63u) != 0 ||
         bytes > fb->length || fb->iova < session->board->dva_base ||
         (fb->iova & (ASI_DIRECT_SESSION_PAGE_SIZE - 1u)) != 0 ||
@@ -1734,7 +1806,8 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
                                 : ASI_DCP_H17G_FORMAT_L10R;
     plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
-    plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
+    plane->dst = (struct asi_dcp_h17g_rect){
+        dst_rect.x, dst_rect.y, dst_rect.width, dst_rect.height};
     if (session->cursor_slot_valid &&
         session->cursor_slot < ASI_DCP_H17G_SURFACES &&
         session->cursor_slot != session->board->primary_slot) {
@@ -1759,6 +1832,14 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         swap.edr_peak_nits = session->board->panel_peak_nits;
     }
     return swap_run(session, result, &swap);
+}
+
+void asi_direct_session_set_scaling(struct asi_direct_session *session,
+                                    uint8_t scaling_mode)
+{
+    if (session == NULL)
+        return;
+    session->scaling_mode = scaling_mode;
 }
 
 void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,
@@ -2234,8 +2315,9 @@ int asi_direct_gate_check_probe_ex(const struct asi_dcp_board_config *board,
     if (probe == NULL || root_physical == NULL || !probe->armed ||
         probe->status != ASI_DIRECT_OK || !probe->registers_read ||
         (probe->asc_cpu_control & ASI_J813_ASC_CPU_CONTROL_RUN) == 0 ||
-        (probe->mbox_a2i_control & (empty | full)) != empty ||
-        (probe->mbox_i2a_control & (empty | full)) != empty)
+        (!board->asc_v8_postoffice &&
+         ((probe->mbox_a2i_control & (empty | full)) != empty ||
+          (probe->mbox_i2a_control & (empty | full)) != empty)))
         return ASI_DIRECT_GATE_ERR_PROBE;
     for (unsigned i = 0; i < ASI_DIRECT_PROBE_STREAMS; i++) {
         const struct asi_direct_probe_stream *ps = &probe->streams[i];
@@ -2450,6 +2532,227 @@ static struct asi_direct_rect rect_full(const struct asi_direct_scanout *b);
 static void note_failure(struct asi_direct_owner *o, struct asi_direct_session *s,
                          uint32_t kind, const struct asi_direct_swap_result *r);
 
+
+static int s2r_wait_d572(struct asi_direct_session *s, uint64_t timeout_us)
+{
+    uint64_t deadline = now_us(s) + timeout_us;
+
+    while (!s->s2r_d572_seen) {
+        uint32_t handled = 0;
+        int st = asi_direct_session_service(s, 32u, &handled);
+        if (st != ASI_DIRECT_SESSION_OK)
+            return st;
+        if (s->s2r_d572_seen)
+            return ASI_DIRECT_SESSION_OK;
+        if (now_us(s) >= deadline)
+            return ASI_DIRECT_SESSION_ERR_POWER;
+        if (handled == 0 && s->ops.pump != NULL) {
+            if (s->ops.pump(s->opaque) != 0)
+                return ASI_DIRECT_SESSION_ERR_POWER;
+        }
+    }
+    return ASI_DIRECT_SESSION_OK;
+}
+
+static void s2r_drain_us(struct asi_direct_session *s, uint64_t duration_us)
+{
+    uint64_t deadline = now_us(s) + duration_us;
+
+    while (now_us(s) < deadline) {
+        uint32_t handled = 0;
+        if (asi_direct_session_service(s, 16u, &handled) !=
+            ASI_DIRECT_SESSION_OK)
+            break;
+        if (handled == 0 && s->ops.pump != NULL) {
+            if (s->ops.pump(s->opaque) != 0)
+                break;
+        }
+    }
+}
+
+int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
+{
+    int status;
+
+    if (s == NULL || s->ops.s2r_power_down == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!s->started || s->crashed)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF)
+        return ASI_DIRECT_SESSION_OK;
+    if (s->s2r_state == ASI_DIRECT_S2R_FAULTED)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+
+    s->s2r_d572_seen = 0;
+    s->s2r_d572_on = 0xffffffffu;
+    s->s2r_534_failed = 0;
+
+    /* Step 1: A464(0) -> A539 x2 -> A537(1) -> A539 -> A462 -> A534(0) in-band */
+    s->s2r_last_step = 1;
+    
+    s->dcpep.call_deadline_us = now_us(s) + 1500000ull;
+    status = asi_dcp_h17g_client_s2r_power(&s->client, false, true, false);
+    s->dcpep.call_deadline_us = 0;
+    if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_CLIENT;
+    }
+
+    /* Step 2: Wait for D572(0) callback (disables dart-disp0 streams) */
+    s->s2r_last_step = 2;
+    
+    status = s2r_wait_d572(s, 1500000ull);
+    if (status != ASI_DIRECT_SESSION_OK) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return status;
+    }
+
+    /* Step 3: 5 ms settle, then A550 release (0xaaaa0000) */
+    s2r_drain_us(s, 5000ull);
+    s->s2r_last_step = 3;
+    
+    s->dcpep.call_deadline_us = now_us(s) + 1000000ull;
+    status = asi_dcp_h17g_client_s2r_release(&s->client);
+    s->dcpep.call_deadline_us = 0;
+    if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_CLIENT;
+    }
+
+    /* Step 4: 5 ms settle, then RTKit AP+IOP IDLE (0x201) */
+    s2r_drain_us(s, 5000ull);
+    s->s2r_last_step = 4;
+    
+    status = ntasi_rtkit_runtime_idle(&s->rtkit.rtkit);
+    if (status != NTASI_RTKIT_RUNTIME_OK) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_RTKIT;
+    }
+    s->serviceable = 0;
+    s->s2r_state = ASI_DIRECT_S2R_IDLE_OR_STOPPED;
+
+    /* Step 5: CPU stop (x2), dart-dcp disable+flush+ps-wr-dis clear, PMGR domains off */
+    s->s2r_last_step = 5;
+    
+    status = s->ops.s2r_power_down(s->opaque);
+    if (status != 0) {
+        s->s2r_last_status = status;
+        /* Attempt rollback: power domains back on if we can */
+        if (s->ops.s2r_power_up != NULL) {
+            (void)s->ops.s2r_power_up(s->opaque);
+        }
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_POWER;
+    }
+
+    s->s2r_state = ASI_DIRECT_S2R_DOMAINS_OFF;
+    s->s2r_suspends++;
+    s->s2r_last_step = 6;
+    s->s2r_last_status = ASI_DIRECT_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_session_s2r_resume(struct asi_direct_session *s)
+{
+    int status;
+    int oob_failed = 0;
+
+    if (s == NULL || s->ops.s2r_power_up == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (s->s2r_state == ASI_DIRECT_S2R_RUNNING)
+        return ASI_DIRECT_SESSION_OK;
+    if (s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
+        s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED) {
+        /* Clean power-down before recovery so IRQ/CPU/DART/PMGR are quiescent */
+        if (s->ops.s2r_power_down != NULL) {
+            status = s->ops.s2r_power_down(s->opaque);
+            if (status != 0) {
+                s->s2r_last_status = status;
+                s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+                return ASI_DIRECT_SESSION_ERR_POWER;
+            }
+        }
+        s->s2r_state = ASI_DIRECT_S2R_DOMAINS_OFF;
+    }
+
+    /* Step 11: PMGR domains on, ps-wr-dis set, dart-dcp streams on */
+    s->s2r_last_step = 11;
+    status = s->ops.s2r_power_up(s->opaque);
+    if (status != 0) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_POWER;
+    }
+    s->s2r_state = ASI_DIRECT_S2R_IDLE_OR_STOPPED;
+
+    /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON) */
+    s->s2r_last_step = 12;
+    status = ntasi_rtkit_runtime_warm_restart(&s->rtkit.rtkit);
+    if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_RTKIT;
+    }
+    s->serviceable = 1;
+
+    /* Settle 5 ms after warm RTKit boot to drain any post-boot messages. */
+    s2r_drain_us(s, 5000ull);
+
+    /* Step 13: set_power_state(1) (A464..A534(1) OOB, with in-band fallback) */
+    s->s2r_d572_seen = 0;
+    s->s2r_d572_on = 0xffffffffu;
+    s->s2r_last_call_idx = 0;
+    s->s2r_last_dcpep_status = 0;
+    s->s2r_last_step = 13;
+    s->dcpep.call_quiet_poll_limit = 300000u;
+    s->dcpep.call_deadline_us = now_us(s) + 3000000ull;
+    status = asi_dcp_h17g_client_s2r_power(&s->client, true, true, true);
+    s->dcpep.call_deadline_us = 0;
+    
+    /* Scope in-band A534(1) fallback strictly to OOBCMD A534(1) failure */
+    if (s->s2r_last_call_idx == 7u &&
+        (status != ASI_DCP_H17G_CLIENT_OK || s->crashed)) {
+        oob_failed = 1;
+        s->s2r_534_failed = 1;
+    }
+    
+    if (oob_failed && !s->crashed) {
+        /* A464..A462 succeeded, OOBCMD A534(1) failed -> try in-band A534(1). */
+        s->dcpep.channel_dirty = 0;
+        s->dcpep.call_deadline_us = now_us(s) + 3000000ull;
+        status = asi_dcp_h17g_client_s2r_power(&s->client, true, false, false);
+        s->dcpep.call_deadline_us = 0;
+    }
+    s->dcpep.call_quiet_poll_limit = 0;
+    if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
+        /* Pack (crashed << 24) | (call_idx << 16) | (dcpep_status & 0xFFFF). */
+        s->s2r_last_status = (int32_t)(((uint32_t)(s->crashed ? 1u : 0u) << 24) |
+                                       (s->s2r_last_call_idx << 16) |
+                                       ((uint32_t)s->s2r_last_dcpep_status & 0xffffu));
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_CLIENT;
+    }
+
+    /* Step 14: Wait for D572(1) callback (re-enables dart-disp0 streams) */
+    s->s2r_last_step = 14;
+    status = s2r_wait_d572(s, 1500000ull);
+    if (status != ASI_DIRECT_SESSION_OK) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return status;
+    }
+
+    s->s2r_state = ASI_DIRECT_S2R_RUNNING;
+    s->s2r_resumes++;
+    s->s2r_last_step = 15;
+    s->s2r_last_status = ASI_DIRECT_SESSION_OK;
+    return ASI_DIRECT_SESSION_OK;
+}
+
 int asi_direct_owner_panel_power(struct asi_direct_owner *o,
                                struct asi_direct_session *s,
                                struct asi_direct_gate *g, int on)
@@ -2494,16 +2797,27 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.hold_last_nits = 0;
         g->sleep.hold_mnits_reports = g->sleep.hold_min_millinits = 0;
         s->window = &o->off_window;
-        status = asi_direct_session_blank(s, &g->sleep.blank);
-        if (status != ASI_DIRECT_SESSION_OK) {
-            note_failure(o, s, ASI_DIRECT_FAILURE_POWER, &g->sleep.blank);
-            s->window = &o->on_window;
-            o->blank_failures++;
-            o->last_status = status;
-            return status;
+        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL) {
+            status = asi_direct_session_s2r_suspend(s);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                s->window = &o->on_window;
+                o->blank_failures++;
+                o->last_status = status;
+                /* State machine is FAULTED - do not proceed with panel off */
+                return status;
+            }
+        } else {
+            status = asi_direct_session_blank(s, &g->sleep.blank);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                note_failure(o, s, ASI_DIRECT_FAILURE_POWER, &g->sleep.blank);
+                s->window = &o->on_window;
+                o->blank_failures++;
+                o->last_status = status;
+                return status;
+            }
+            (void)asi_direct_session_wait_swap(s, &g->sleep.blank,
+                                             ASI_DIRECT_SWAP_COMPLETE_US);
         }
-        (void)asi_direct_session_wait_swap(s, &g->sleep.blank,
-                                         ASI_DIRECT_SWAP_COMPLETE_US);
         o->saved_nits = level;
         o->panel_on = 0;
         o->blanks++;
@@ -2511,6 +2825,17 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
+        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF || 
+            s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+            s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+            status = asi_direct_session_s2r_resume(s);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                s->window = &o->off_window;
+                o->restore_failures++;
+                o->last_status = status;
+                return status;
+            }
+        }
         status = asi_direct_session_present_scanout(
             s, o->surface_attached ? &o->surface : &o->scanout, o->saved_nits,
             &g->sleep.restore);

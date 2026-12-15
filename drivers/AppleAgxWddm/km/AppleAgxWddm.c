@@ -721,15 +721,22 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
 /* Pure UMA dedicated VRAM reporting size for Segment 2 (reporting-only,
  * PopulatedFromSystemMemory=0, CpuVisible=0, zero physical RAM reserved).
  * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
- * DXGI adapter with DedicatedVideoMemory == 0 and displays "No dedicated VRAM
- * / No GPU installed", and legacy games/tools expect non-zero VRAM. Default
- * 512 MiB; override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
-static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject)
+ * DXGI adapter with DedicatedVideoMemory == 0, and games/engines check
+ * DedicatedVideoMemory for texture-budget / VRAM-minimum gates. Default scales
+ * to 25% of OS RAM aligned to 64 MiB and clamped [512 MiB, 4096 MiB] (capped
+ * at ApertureSegmentSize); override via driver-key DWORD
+ * AgxwUmaDedicatedVramMb (0 disables). */
+static SIZE_T AgxwComputeUmaDedicatedVramSize(
+    PDEVICE_OBJECT PhysicalDeviceObject,
+    SIZE_T ApertureSegmentSize)
 {
+    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
-    const UINT64 kMinBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinOverrideBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinAutoBytes = UINT64_C(512) * 1024u * 1024u;
     const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
     ULONG overrideMb = 0u;
+    UINT64 target = kDefaultBytes;
 
     if (PhysicalDeviceObject != NULL &&
         AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwUmaDedicatedVramMb",
@@ -739,13 +746,43 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObjec
             return 0u;
         req = (UINT64)overrideMb * 1024u * 1024u;
         req &= ~((UINT64)AGXW_WDDM_LARGE_PAGE_SIZE - 1u);
-        if (req < kMinBytes)
-            req = kMinBytes;
+        if (req < kMinOverrideBytes)
+            req = kMinOverrideBytes;
         if (req > kMaxBytes)
             req = kMaxBytes;
         return (SIZE_T)req;
     }
-    return (SIZE_T)kDefaultBytes;
+
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+        if (ranges != NULL) {
+            UINT64 totalBytes = 0u;
+            for (SIZE_T i = 0u; ; i++) {
+                if (ranges[i].BaseAddress.QuadPart == 0 &&
+                    ranges[i].NumberOfBytes.QuadPart == 0)
+                    break;
+                if (ranges[i].NumberOfBytes.QuadPart > 0) {
+                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
+                    if (totalBytes <= UINT64_MAX - len)
+                        totalBytes += len;
+                }
+            }
+            ExFreePool(ranges);
+            if (totalBytes >= kMinAutoBytes * 4u) {
+                target = (totalBytes / 4u) & ~(kAlign - 1u);
+                if (target < kMinAutoBytes)
+                    target = kMinAutoBytes;
+                if (target > kMaxBytes)
+                    target = kMaxBytes;
+            }
+        }
+    }
+    if (ApertureSegmentSize != 0u && target > (UINT64)ApertureSegmentSize) {
+        target = (UINT64)ApertureSegmentSize & ~(kAlign - 1u);
+        if (target < kMinAutoBytes)
+            target = (UINT64)ApertureSegmentSize;
+    }
+    return (SIZE_T)target;
 }
 
 static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
@@ -772,6 +809,7 @@ static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
 static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 {
     HANDLE key = NULL;
+    WCHAR profileNameBuf[48];
     PCWSTR adapterString = L"Apple Silicon AGX GPU";
     PCWSTR chipType = L"Apple Silicon AGX";
     ULONGLONG reportedBytes = 0u;
@@ -786,45 +824,37 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     profileId = (Adapter->HardwareProfile != NULL)
         ? Adapter->HardwareProfile->id
         : AGXW_PROFILE_G14;
-    switch (profileId) {
-    case AGXW_PROFILE_J313:
-        adapterString = L"Apple M1 G13G";
-        chipType = L"Apple M1 G13G";
-        break;
-    case AGXW_PROFILE_J516C:
+    if (profileId != AGXW_PROFILE_G14 && Adapter->HardwareProfile != NULL) {
+        const char *ascii = agxw_profile_name(Adapter->HardwareProfile);
+        ULONG n = 0u;
+        while (n + 1u < RTL_NUMBER_OF(profileNameBuf) && ascii[n] != '\0') {
+            profileNameBuf[n] = (WCHAR)(unsigned char)ascii[n];
+            n++;
+        }
+        profileNameBuf[n] = L'\0';
+        adapterString = profileNameBuf;
+        chipType = profileNameBuf;
+    } else if (Adapter->Identity.chip_id == 0x6030u) {
+        adapterString = L"Apple M3 Pro G15S";
+        chipType = L"Apple M3 Pro G15S";
+    } else if (Adapter->Identity.chip_id == 0x6031u ||
+               Adapter->Identity.gpu_generation == 15u) {
         adapterString = L"Apple M3 Max G15C";
         chipType = L"Apple M3 Max G15C";
-        break;
-    case AGXW_PROFILE_J813:
+    } else if (Adapter->Identity.chip_id == 0x8142u ||
+               Adapter->Identity.gpu_generation == 17u) {
         adapterString = L"Apple M5 G17G";
         chipType = L"Apple M5 G17G";
-        break;
-    case AGXW_PROFILE_T6000_G13:
+    } else if (Adapter->Identity.chip_id == 0x8103u) {
+        adapterString = L"Apple M1 G13G";
+        chipType = L"Apple M1 G13G";
+    } else if (Adapter->Identity.chip_id == 0x6000u ||
+               Adapter->Identity.gpu_generation == 13u) {
         adapterString = L"Apple M1 Pro G13S";
         chipType = L"Apple M1 Pro G13S";
-        break;
-    case AGXW_PROFILE_G14:
-    default:
-        if (Adapter->Identity.chip_id == 0x6031u ||
-            Adapter->Identity.gpu_generation == 15u) {
-            adapterString = L"Apple M3 Max G15C";
-            chipType = L"Apple M3 Max G15C";
-        } else if (Adapter->Identity.chip_id == 0x8142u ||
-                   Adapter->Identity.gpu_generation == 17u) {
-            adapterString = L"Apple M5 G17G";
-            chipType = L"Apple M5 G17G";
-        } else if (Adapter->Identity.chip_id == 0x8103u) {
-            adapterString = L"Apple M1 G13G";
-            chipType = L"Apple M1 G13G";
-        } else if (Adapter->Identity.chip_id == 0x6000u ||
-                   Adapter->Identity.gpu_generation == 13u) {
-            adapterString = L"Apple M1 Pro G13S";
-            chipType = L"Apple M1 Pro G13S";
-        } else {
-            adapterString = L"Apple M2 Pro G14S";
-            chipType = L"Apple M2 Pro G14S";
-        }
-        break;
+    } else {
+        adapterString = L"Apple M2 Pro G14S";
+        chipType = L"Apple M2 Pro G14S";
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -908,7 +938,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->ApertureSegmentSize =
         AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
     adapter->UmaDedicatedVramSize =
-        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject);
+        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject,
+                                        adapter->ApertureSegmentSize);
     /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
      * capture materially perturbs DWM timing and is not correctness state. */
     adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
@@ -1721,11 +1752,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
             const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ313UnifiedOwner(adapter)
-                    ? &asi_dcp_board_j313
-                    : (AgxwIsJ516cUnifiedOwner(adapter)
-                           ? &asi_dcp_board_j516c
-                           : &asi_dcp_board_j813);
+                AgxwIsJ804UnifiedOwner(adapter)
+                    ? &asi_dcp_board_j804
+                    : (AgxwIsJ313UnifiedOwner(adapter)
+                           ? &asi_dcp_board_j313
+                           : (AgxwIsJ514sUnifiedOwner(adapter)
+                                  ? &asi_dcp_board_j514s
+                                  : (AgxwIsJ516cUnifiedOwner(adapter)
+                                         ? &asi_dcp_board_j516c
+                                         : &asi_dcp_board_j813)));
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
@@ -4917,11 +4952,35 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,
      * use the same permanent fail-stop as TDR. The child D0 path below only
      * orders retained display work; it never powers the panel itself. */
-    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID &&
-        DevicePowerState != PowerDeviceD0) {
-        if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
-            KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
-                         (ULONG_PTR)DevicePowerState, 0u, 0u);
+    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID) {
+        BOOLEAN isShutdown =
+            (ActionType == PowerActionShutdown ||
+             ActionType == PowerActionShutdownReset ||
+             ActionType == PowerActionShutdownOff);
+        if (DevicePowerState != PowerDeviceD0) {
+            if (AgxwUsesAgx3Backend(adapter) && !isShutdown) {
+                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter);
+                if (!NT_SUCCESS(suspendStatus)) {
+                    AgxwG17RenderStopThermal(adapter);
+                    if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                        KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                     (ULONG_PTR)DevicePowerState,
+                                     (ULONG_PTR)suspendStatus, 0u);
+                    }
+                    return suspendStatus;
+                }
+            } else {
+                if (AgxwUsesAgx3Backend(adapter)) {
+                    (VOID)AgxwG17RenderSuspend(adapter);
+                    AgxwG17RenderStopThermal(adapter);
+                }
+                if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                    KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                 (ULONG_PTR)DevicePowerState, 0u, 0u);
+                }
+            }
+        } else if (AgxwUsesAgx3Backend(adapter)) {
+            (VOID)AgxwG17RenderResume(adapter);
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {

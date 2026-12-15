@@ -64,6 +64,11 @@ typedef struct _APPLE_KBL_DEVICE_CONTEXT {
     /* Set only after the PMGR chain has settled ACTIVE; every FPWM MMIO
      * access is gated on it. */
     BOOLEAN PoweredOn;
+    /* Set when GUID_CONSOLE_DISPLAY_STATE reports monitor off (0), forcing
+     * PWM stopped during Modern Standby / display sleep without losing the
+     * user's saved brightness. */
+    BOOLEAN DisplayOff;
+    PVOID DisplayPowerCallback;
 } APPLE_KBL_DEVICE_CONTEXT, *PAPPLE_KBL_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(

@@ -754,6 +754,7 @@ static NTSTATUS AppleIspDeviceAdd(_In_ PKSDEVICE Device)
      * uniformly black" are distinguishable: the second has LumaMin == 0. */
     device->Telemetry.LumaMin = 255;
 
+    KeInitializeMutex(&device->RestartLock, 0);
     KeInitializeMutex(&device->CommandLock, 0);
     KeInitializeSpinLock(&device->StateLock);
     KeInitializeDpc(&device->Dpc, AppleIspDpc, device);
@@ -1129,17 +1130,32 @@ static VOID AppleIspStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
     size_t space = (size_t)Device->Layout.cmd_space;
     size_t length;
     ULONG waited;
+    BOOLEAN wasStreaming;
+    ULONG submitted = 0u;
+    KIRQL irql;
+    ULONG i;
 
     AppleIspPollStop(Device);
 
-    if (!Device->Streaming)
+    wasStreaming = Device->Streaming;
+    Device->Streaming = FALSE;
+    InterlockedExchange(&Device->ResubmitPending, 0);
+
+    KeAcquireSpinLock(&Device->StateLock, &irql);
+    for (i = 0; i < NTASI_ISP_FRAME_BUFFERS; i++)
+        submitted += Device->FrameSlot[i].submitted ? 1u : 0u;
+    for (i = 0; i < NTASI_ISP_META_BUFFERS; i++)
+        submitted += Device->MetaSlot[i].submitted ? 1u : 0u;
+    KeReleaseSpinLock(&Device->StateLock, irql);
+
+    if (!wasStreaming && submitted == 0u)
         return;
 
-    Device->Streaming = FALSE;
-
-    length = ntasi_isp_cmd_ch_stop(block, space, 0u);
-    if (length != 0u)
-        (VOID)AppleIspCommandSend(Device, (ULONG)length, 0u);
+    if (wasStreaming) {
+        length = ntasi_isp_cmd_ch_stop(block, space, 0u);
+        if (length != 0u)
+            (VOID)AppleIspCommandSend(Device, (ULONG)length, 0u);
+    }
 
     length = ntasi_isp_cmd_ch_buffer_return(block, space, 0u);
     if (length != 0u)
@@ -1206,14 +1222,9 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
         if (!NT_SUCCESS(status))
             return status;
 
-        /* Pre-start batch sends META pool only. */
-        status = AppleIspT8152StreamSubmit(Device, TRUE);
-        if (!NT_SUCCESS(status)) {
-            AppleIspT8152StreamRelease(Device);
-            return status;
-        }
-
-        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        /* Defer pre-start BUF_H2T submission to KSSTATE_RUN (right before
+         * CH_START) so ACQUIRE -> PAUSE -> ACQUIRE/STOP format probes never
+         * strand in-flight buffers in the firmware pool. */
         return STATUS_SUCCESS;
     }
 
@@ -1226,13 +1237,9 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
         if (!NT_SUCCESS(status))
             return status;
 
-        status = AppleIspDirectStreamSubmit(Device, TRUE);
-        if (!NT_SUCCESS(status)) {
-            AppleIspDirectStreamRelease(Device);
-            return status;
-        }
-
-        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        /* Defer pre-start BUF_H2T submission to KSSTATE_RUN (right before
+         * CH_START) so ACQUIRE -> PAUSE -> ACQUIRE/STOP probes leave
+         * hPoolMan->InFlight == 0 and RUN -> PAUSE -> RUN resumes cleanly. */
         return STATUS_SUCCESS;
     }
 
@@ -1244,20 +1251,6 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!NT_SUCCESS(status))
         return status;
 
-    /*
-     * The first submission happens here, before CH_START, because that is the
-     * order the firmware expects: a channel started with an empty pool renders
-     * nowhere and reports nothing.  It is also why "could not allocate 16 MiB
-     * of contiguous memory" is a distinct phase from "the firmware refused to
-     * start".
-     */
-    status = AppleIspStreamSubmit(Device);
-    if (!NT_SUCCESS(status)) {
-        AppleIspStreamRelease(Device);
-        return status;
-    }
-
-    AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
     return STATUS_SUCCESS;
 }
 
@@ -1267,6 +1260,8 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
     PKSDEVICE ksDevice = KsPinGetDevice(Pin);
     PNTASI_ISP_DEVICE device;
     NTSTATUS status;
+
+    BOOLEAN queueBgRestart = FALSE;
 
     if (ksDevice == NULL || ksDevice->Context == NULL)
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -1289,6 +1284,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
      * there is no path that takes them the other way round.
      */
     KsPinAcquireProcessingMutex(Pin);
+    (VOID)KeWaitForSingleObject(&device->RestartLock, Executive, KernelMode, FALSE, NULL);
 
     /*
      * Refuse anything above ACQUIRE unless the whole bring-up succeeded, and
@@ -1336,8 +1332,19 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
         break;
 
     case KSSTATE_RUN: {
-        PUCHAR block = device->CommandBlock;
-        size_t length = ntasi_isp_cmd_ch_start(
+        PUCHAR block;
+        size_t length;
+
+        if (device->Backend != NULL && device->Direct.NeedColdRestart) {
+            status = AppleIspPinPrepare(device, Pin->ConnectionFormat);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+        }
+
+        block = device->CommandBlock;
+        length = ntasi_isp_cmd_ch_start(
             block, (size_t)device->Layout.cmd_space, 0u);
 
         if (length == 0u) {
@@ -1348,21 +1355,48 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
         device->StreamStartTime = KeQueryInterruptTime();
 
         if (device->IsT8152) {
+            status = AppleIspT8152StreamSubmit(device, TRUE);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+            AppleIspAdvancePhase(device, NtasiIspPhaseBuffersSubmitted);
+
             status = AppleIspT8152StreamStart(device);
             if (!NT_SUCCESS(status)) {
+                AppleIspT8152StreamHalt(device);
                 AppleIspRecordFailure(device, status);
                 break;
             }
         } else if (device->Backend != NULL) {
             const NTASI_ISP_DIRECT_BACKEND *b = device->Backend;
+
+            /* Pre-start BUF_H2T batch right before CH_START (also handles
+             * RUN -> PAUSE -> RUN resumes cleanly). */
+            status = AppleIspDirectStreamSubmit(device, TRUE);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+            AppleIspAdvancePhase(device, NtasiIspPhaseBuffersSubmitted);
+
+            /* Refresh command block after BUF_H2T used it for the buffer list. */
+            block = device->CommandBlock;
+            length = ntasi_isp_cmd_ch_start(
+                block, (size_t)device->Layout.cmd_space, 0u);
+            if (length == 0u) {
+                AppleIspDirectStreamHalt(device);
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
             if (b->WdtKick != NULL) {
                 b->WdtKick(device);
                 AppleIspPollStart(device);
             }
             status = AppleIspDirectCommandSend(device, (ULONG)length, 0u);
             if (!NT_SUCCESS(status)) {
-                if (b->WdtKick != NULL)
-                    AppleIspPollStop(device);
+                AppleIspDirectStreamHalt(device);
                 AppleIspRecordFailure(device, status);
                 break;
             }
@@ -1371,15 +1405,32 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                     b->WdtKick(device);
                 status = AppleIspDirectStreamSubmit(device, FALSE);
                 if (!NT_SUCCESS(status)) {
-                    if (b->WdtKick != NULL)
-                        AppleIspPollStop(device);
+                    device->Streaming = TRUE;
+                    AppleIspDirectStreamHalt(device);
                     AppleIspRecordFailure(device, status);
                     break;
                 }
             }
         } else {
+            status = AppleIspStreamSubmit(device);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+            AppleIspAdvancePhase(device, NtasiIspPhaseBuffersSubmitted);
+
+            block = device->CommandBlock;
+            length = ntasi_isp_cmd_ch_start(
+                block, (size_t)device->Layout.cmd_space, 0u);
+            if (length == 0u) {
+                AppleIspStreamHalt(device);
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
             status = AppleIspCommandSend(device, (ULONG)length, 0u);
             if (!NT_SUCCESS(status)) {
+                AppleIspStreamHalt(device);
                 AppleIspRecordFailure(device, status);
                 break;
             }
@@ -1404,6 +1455,12 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
         /* Clears device->CapturePin as part of releasing the stream state,
          * under the lock that excludes the service thread. */
         AppleIspStreamRelease(device);
+        if (device->Backend != NULL &&
+            (device->Direct.NeedColdRestart ||
+             device->Telemetry.CommandTimeouts > 0u ||
+             (ToState == KSSTATE_STOP && device->SharedSurfaceCount > 100u))) {
+            queueBgRestart = TRUE;
+        }
         break;
 
     default:
@@ -1411,7 +1468,12 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
     }
 
 done:
+    (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
     KsPinReleaseProcessingMutex(Pin);
+    if (queueBgRestart) {
+        InterlockedExchange(&device->Direct.BgRestartPending, 1);
+        AppleIspServiceSignal(device);
+    }
     return status;
 }
 

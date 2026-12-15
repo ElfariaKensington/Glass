@@ -348,7 +348,7 @@ static bool iomfb_parse_color_modes_ex(struct iomfb_property_ctx *ctx,
         uint32_t pair;
 
         memset(&color, 0, sizeof(color));
-        color.is_virtual = relaxed_v27 ? 0u : 1u;
+        color.is_virtual = (uint8_t)(relaxed_v27 ? 0u : 1u);
         if (!iomfb_property_container(ctx, IOMFB_PROPERTY_DICTIONARY, &pairs))
             return false;
         for (pair = 0u; pair < pairs; pair++) {

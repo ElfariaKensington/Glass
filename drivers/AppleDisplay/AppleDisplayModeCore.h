@@ -252,4 +252,54 @@ int asi_disp_fb_validate(uint32_t width, uint32_t height, uint32_t stride,
  * inherited mode with no native-timing claim). */
 bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t stride);
 
+/* ---- Scaled VidPN source modes and DCP hardware scaler geometry ---- */
+
+#define ASI_DISP_MAX_SCALED_MODES 16u
+
+enum asi_disp_scaling {
+    ASI_DISP_SCALING_IDENTITY = 0,
+    ASI_DISP_SCALING_CENTERED = 1,
+    ASI_DISP_SCALING_STRETCHED = 2,
+    ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX = 3,
+};
+
+struct asi_disp_mode_size {
+    uint32_t width;
+    uint32_t height;
+};
+
+struct asi_disp_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+};
+
+/* Populate supported source modes for a native panel_w x panel_h display.
+ * Index 0 is always the native panel mode; subsequent entries are lower
+ * resolutions with 16-pixel-aligned widths (so BGRA32 packed stride is 64B
+ * aligned for DCP) within DCP's 4x hardware upscale limit. */
+uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
+                                         struct asi_disp_mode_size *out,
+                                         uint32_t max_out);
+
+bool asi_disp_mode_is_supported_for_panel(uint32_t panel_w, uint32_t panel_h,
+                                          uint32_t width, uint32_t height);
+
+/* Compute the DCP destination rectangle inside panel_w x panel_h for a source
+ * surface of size src_w x src_h under `scaling`, enforcing DCP's hardware
+ * scaler ratio limits (at most 2x downscale, 4x upscale). */
+int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
+                                     uint32_t panel_w, uint32_t panel_h,
+                                     enum asi_disp_scaling scaling,
+                                     struct asi_disp_rect *dst);
+
+/* Map a clipped hardware cursor rectangle from logical source coordinates
+ * [0, src_w) x [0, src_h) into physical panel coordinates inside primary_dst,
+ * clamping to DCP's 4x hardware upscale bound. */
+int asi_disp_scale_cursor_rect(uint32_t src_w, uint32_t src_h,
+                               const struct asi_disp_rect *primary_dst,
+                               const struct asi_disp_rect *cursor_in_src,
+                               struct asi_disp_rect *out_panel_dst);
+
 #endif

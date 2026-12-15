@@ -61,7 +61,10 @@ ULONG64 AppleMcaSafetyNow(VOID)
 
 static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
 {
-    return Adapter->IsT8103 ? NTASI_MCA_T8103_GPIO_SPEAKER_RESET
+    if (Adapter->IsT8103) {
+        return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
+    }
+    return Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ
                             : NTASI_MCA_GPIO_SPEAKER_SDZ;
 }
 

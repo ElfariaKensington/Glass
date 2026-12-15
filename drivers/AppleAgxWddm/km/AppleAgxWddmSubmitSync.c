@@ -783,7 +783,10 @@ NTSTATUS AgxwSubmitG17Locked(
             status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
                 Adapter, vm_id, (uint64_t)Submit->DmaBufferVirtualAddress,
                 (uint64_t)Submit->DmaBufferSize);
+            if (NT_SUCCESS(status) && Adapter->ShadowCopyInQueueCount != 0u)
+                status = AgxwFlushShadowCopyInQueueLocked(Adapter);
             if (!NT_SUCCESS(status)) {
+                AgxwDiscardShadowCopyInQueueLocked(Adapter);
                 if (owns_shadow_epoch)
                     (VOID)AgxwEndAllocationShadowCopyEpochLocked(
                         Adapter, submit_shadow_epoch);
@@ -796,6 +799,7 @@ NTSTATUS AgxwSubmitG17Locked(
             Cmdbuf, CmdbufCapacity, &header, &failure_va);
         status = AgxwSubmitDmaStatus(result);
         if (!NT_SUCCESS(status)) {
+            AgxwDiscardShadowCopyInQueueLocked(Adapter);
             if (owns_shadow_epoch)
                 (VOID)AgxwEndAllocationShadowCopyEpochLocked(
                     Adapter, submit_shadow_epoch);
@@ -812,6 +816,8 @@ NTSTATUS AgxwSubmitG17Locked(
             (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
             Submit->DmaBufferUmdPrivateDataSize,
             Submit->SubmissionFenceId, ArmPoll, WakeTaWatch);
+        if (!NT_SUCCESS(status))
+            AgxwDiscardShadowCopyInQueueLocked(Adapter);
         if (owns_shadow_epoch) {
             NTSTATUS epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
                 Adapter, submit_shadow_epoch);

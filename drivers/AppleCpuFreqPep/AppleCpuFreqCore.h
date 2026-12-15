@@ -44,6 +44,8 @@ typedef enum _APPLE_CPUFREQ_ACPI_PATH_KIND {
     AppleCpuFreqAcpiPathDieCl0C0 = 1,
     /* \_SB.[SOC.]CLU<0|1|2>.(CPU<u>|CP<uu>) where CLU1+CLU2 share PCPU0 (T8152) */
     AppleCpuFreqAcpiPathT8152 = 2,
+    /* Accepts \_SB.[SOC.|DIE0.]CLU<d>.(CPU<hex>|CP<dd>) or \_SB.DIE0.CL0<d>.C0<dd> */
+    AppleCpuFreqAcpiPathFlexible = 3,
 } APPLE_CPUFREQ_ACPI_PATH_KIND;
 
 typedef struct _APPLE_CPUFREQ_DOMAIN_DESC {

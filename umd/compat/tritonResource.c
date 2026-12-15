@@ -290,19 +290,23 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, BOOL primary, uint32_t *out)
             return FALSE;
         *out = (uint32_t)D3DDDIFMT_A8B8G8R8;
         return TRUE;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
+        return TRUE;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        *out = (uint32_t)D3DDDIFMT_A16B16G16R16F;
+        return TRUE;
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:
     case DXGI_FORMAT_B8G8R8X8_TYPELESS:
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
     case DXGI_FORMAT_R8G8B8A8_UINT:
     case DXGI_FORMAT_R8G8B8A8_SNORM:
     case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R16G16B16A16_UNORM:
     case DXGI_FORMAT_R16G16B16A16_UINT:
     case DXGI_FORMAT_R16G16B16A16_SNORM:
     case DXGI_FORMAT_R16G16B16A16_SINT:
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
     case DXGI_FORMAT_R10G10B10A2_UINT:
     case DXGI_FORMAT_R10G10B10A2_TYPELESS:
     case DXGI_FORMAT_R11G11B10_FLOAT:
@@ -384,6 +388,9 @@ tritonD3dToDxgiFormat(uint32_t format)
     case D3DDDIFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
     case D3DDDIFMT_A8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DDDIFMT_A2B10G10R10:
+    case D3DDDIFMT_A2R10G10B10: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case D3DDDIFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -825,10 +832,12 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
                                  AGXW_ALLOC_NO_CPU_MAP;
     uint64_t row, used;
 
-    /* A standard primary may carry the measured-linear declaration
-     * (AGXW_ALLOC_LINEAR_TIGHT); the layout is measured here regardless. */
+    /* Both direct-scanout primaries (e.g. J514s 3024x1964 where width % 32 != 0)
+     * and standard primaries may carry AGXW_ALLOC_PITCH_ALIGN128; a standard
+     * primary may also carry AGXW_ALLOC_LINEAR_TIGHT. The layout is measured
+     * here regardless. */
     if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
-        (private_data->flags != direct_flags &&
+        ((private_data->flags & ~AGXW_ALLOC_PITCH_ALIGN128) != direct_flags &&
          (private_data->flags & ~(AGXW_ALLOC_PITCH_ALIGN128 |
                                   AGXW_ALLOC_LINEAR_TIGHT)) != standard_flags) ||
         private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
@@ -942,6 +951,7 @@ tritonAllocateDirectScanout(PTRITON_DEVICE pD,
                             uint64_t allocation_size,
                             uint64_t standard_desc,
                             UINT vidpn_source_id,
+                            BOOL pitch_align128,
                             D3DKMT_HANDLE *out_km_resource,
                             D3DKMT_HANDLE *out_allocation)
 {
@@ -976,7 +986,8 @@ tritonAllocateDirectScanout(PTRITON_DEVICE pD,
     allocation_private.size = allocation_size;
     allocation_private.flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
                                AGXW_ALLOC_DIRECT_SCANOUT |
-                               AGXW_ALLOC_NO_CPU_MAP;
+                               AGXW_ALLOC_NO_CPU_MAP |
+                               (pitch_align128 ? AGXW_ALLOC_PITCH_ALIGN128 : 0u);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     allocation_private.reserved = standard_desc;
 
@@ -1053,7 +1064,7 @@ tritonRunDirectScanoutProbe(PTRITON_DEVICE pD,
         return E_INVALIDARG;
 
     allocate_hr = tritonAllocateDirectScanout(
-        pD, hRTResource, allocation_size, standard_desc, 0u,
+        pD, hRTResource, allocation_size, standard_desc, 0u, FALSE,
         &km_resource, &allocation);
     if (SUCCEEDED(allocate_hr)) {
         memset(&desc, 0, sizeof(desc));
@@ -1196,12 +1207,11 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,
                                 &standard_desc) != 0)
         return DXGI_ERROR_UNSUPPORTED;
-    /* Enable zero-copy direct scanout for tight 128-byte-aligned linear BGRA
-     * primaries (width % 32 == 0, matching J813 2560x1664 = 10240 B/row =
-     * 80 * AIL_CACHELINE). Other widths fall back cleanly to standard primary. */
+    /* Enable zero-copy direct scanout for linear BGRA primaries. Widths not
+     * divisible by 32 (e.g. J514s 3024x1964) use 128-byte-aligned rows
+     * (12160 B/row = 95 * AIL_CACHELINE = 190 * 64 B DCP stride). */
     scanout_candidate = primary &&
         tritonBridgeRuntimeDeviceRequested() &&
-        ((desc.Width & 31u) == 0u) &&
         tritonIsDirectScanoutCandidate(args, desc.Width, desc.Height, usage);
     /* primary_desc=1 on the back buffers proves DXGI accepted a flip-model
      * composition target; primary_desc=0 means it is still on blt-model. */
@@ -1249,7 +1259,10 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
     if (linear_candidate) {
-        scanout_row_bytes = (uint64_t)desc.Width * 4u;
+        BOOL pitch_align128 = (desc.Width & 31u) != 0u;
+        scanout_row_bytes = pitch_align128
+            ? (((uint64_t)desc.Width * 4u + 127u) & ~(uint64_t)127u)
+            : (uint64_t)desc.Width * 4u;
         if (desc.Height > UINT64_MAX / scanout_row_bytes)
             return DXGI_ERROR_UNSUPPORTED;
         scanout_used_bytes = scanout_row_bytes * (uint64_t)desc.Height;
@@ -1260,6 +1273,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (linear_candidate) {
         ID3D11Resource *borrowed_resource = NULL;
         uint64_t measured_size = 0u;
+        BOOL pitch_align128 = (desc.Width & 31u) != 0u;
 
         if (scanout_used_bytes >
             UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK)
@@ -1269,7 +1283,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK;
         hr = tritonAllocateDirectScanout(
             pD, hRTResource, allocation_size, standard_desc,
-            args->pPrimaryDesc->VidPnSourceId,
+            args->pPrimaryDesc->VidPnSourceId, pitch_align128,
             &native_km_resource, &native_allocation);
         if (FAILED(hr))
             return hr;
@@ -2278,6 +2292,13 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
          !tritonLinearPrimaryOpenShape(private_data, width, height, format,
                                        &primary_row, &primary_used))) {
+        tritonFdLog("open-linear-primary refused: flags=0x%x align=%u size=%llu "
+                    "%ux%u fmt=%u bridge=%d",
+                    (unsigned)private_data->flags,
+                    (unsigned)private_data->align_log2,
+                    (unsigned long long)private_data->size,
+                    (unsigned)width, (unsigned)height, (unsigned)format,
+                    tritonBridgeRuntimeDeviceRequested() ? 1 : 0);
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
@@ -2312,6 +2333,15 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
             layout.offset != 0u || layout.rowPitch != primary_row ||
             layout.size < primary_used || measured_size < primary_used ||
             layout.size > measured_size || private_data->size < measured_size) {
+            tritonFdLog("open-linear-primary layout refused: hr=0x%08lx %ux%u "
+                        "want_row=%llu got_row=%llu off=%llu lsz=%llu msz=%llu psz=%llu",
+                        (unsigned long)hr, (unsigned)width, (unsigned)height,
+                        (unsigned long long)primary_row,
+                        (unsigned long long)layout.rowPitch,
+                        (unsigned long long)layout.offset,
+                        (unsigned long long)layout.size,
+                        (unsigned long long)measured_size,
+                        (unsigned long long)private_data->size);
             if (r->pResource != NULL) {
                 ID3D11Resource_Release(r->pResource);
                 r->pResource = NULL;

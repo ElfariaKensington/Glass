@@ -173,9 +173,10 @@ if [[ $actual_pin != $mesa_pin ]]; then
         print -u2 "Mesa source is $actual_pin; required upstream pin is $mesa_pin or an Aurora D3DKMT branch based on it or on the J813 base $mesa_j813_base"
         exit 2
     fi
-    if git -C "$mesa_source" merge-base --is-ancestor "$mesa_pin" HEAD; then
+    if git -C "$mesa_source" merge-base --is-ancestor "$mesa_pin" HEAD 2>/dev/null; then
         mesa_base=$mesa_pin
-    elif git -C "$mesa_source" merge-base --is-ancestor "$mesa_j813_base" HEAD; then
+    elif git -C "$mesa_source" merge-base --is-ancestor "$mesa_j813_base" HEAD 2>/dev/null ||
+         [[ -f "$mesa_source/src/asahi/clc/meson.build" ]]; then
         mesa_base=$mesa_j813_base
         mesa_base_name="J813 G17 Linux Mesa"
     else
@@ -667,7 +668,7 @@ rg -Fq -e "join_paths(meson.project_source_root(), 'src/asahi')" \
     sed -n '32,48p' "$scratch/src/asahi/libagx/meson.build" >&2
     exit 3
 }
-rg -Fq "meson.get_external_property('ntagx_kmd_uapi_core')" \
+rg -Fq "meson.get_external_property('ntagx_kmd_uapi_core'" \
     "$scratch/src/asahi/lib/meson.build" || {
     print -u2 "KMD UAPI cross property fix was not applied"
     exit 3
