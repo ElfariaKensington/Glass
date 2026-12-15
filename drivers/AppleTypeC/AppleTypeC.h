@@ -124,6 +124,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
+    APPLE_TYPEC_SOC_PROFILE        RuntimeProfile;
     const APPLE_TYPEC_SOC_PROFILE *Profile;
     uint32_t        ChipId;
     uint32_t        BoardId;

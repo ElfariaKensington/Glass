@@ -1800,9 +1800,9 @@ static int DispExtAdtScanCallback(
                 Scan->Slots[slot].DcpDartSize = AppleAdtRd64(PropVal + 8u);
                 Scan->Slots[slot].HasDcpDart  = TRUE;
             } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
-                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020")) {
+                if (AppleAdtCompatListContains(PropVal, PropSize, "dart,t8020")) {
                     Scan->Slots[slot].DcpDartIsT8020 = TRUE;
-                } else if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                } else if (AppleAdtCompatListContains(PropVal, PropSize, "dart,t6000")) {
                     Scan->Slots[slot].DcpDartIsT6000 = TRUE;
                 }
             }
@@ -1812,9 +1812,9 @@ static int DispExtAdtScanCallback(
                 Scan->Slots[slot].DispDartSize = AppleAdtRd64(PropVal + 8u);
                 Scan->Slots[slot].HasDispDart  = TRUE;
             } else if (AppleAdtStrEq(PropName, 32u, "compatible")) {
-                if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t8020")) {
+                if (AppleAdtCompatListContains(PropVal, PropSize, "dart,t8020")) {
                     Scan->Slots[slot].DispDartIsT8020 = TRUE;
-                } else if (AppleAdtBufContainsStr(PropVal, PropSize, "dart,t6000")) {
+                } else if (AppleAdtCompatListContains(PropVal, PropSize, "dart,t6000")) {
                     Scan->Slots[slot].DispDartIsT6000 = TRUE;
                 }
             }
