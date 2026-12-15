@@ -36,6 +36,9 @@
 #include <initguid.h>
 #include <vhf.h>
 
+#include <poclass.h>
+
+#include "AppleSmcButtonsCore.h"
 #include "AppleSmcButtonsHidCore.h"
 /* AppleSmcButtonsLink.h pulls ../AppleSmc/AppleSmcIoctl.h, whose
  * DEFINE_GUID(GUID_DEVINTERFACE_APPLE_SMC) allocates storage here because
@@ -85,6 +88,22 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     UINT32 LidPollCount;
     BOOLEAN TelemetryDirty;
 
+    /*
+     * Windows lid switch (GUID_DEVICE_LID).  Off unless the devnode's Device
+     * parameters carry LidSwitch=1 when the device is added: a lid report makes
+     * Windows run its lid-close action (sleep).  Lid holds the arming/debounce
+     * state (AppleSmcButtonsCore.h); LidLock guards it with LidPendingEvent and
+     * the parked IOCTL_GET_SYS_BUTTON_EVENT requests in LidEventQueue.
+     */
+    BOOLEAN LidSwitchEnabled;
+    struct ntasi_smcbtn_lid Lid;
+    WDFQUEUE LidEventQueue;
+    WDFWAITLOCK LidLock;
+    ULONG LidPendingEvent;
+    ULONG LidLastEvent;
+    UINT32 LidEventsReported;
+    UINT32 LidQueries;
+
     /* Transport to the SMC. */
     APPLE_SMC_BUTTONS_LINK Link;
 
@@ -108,6 +127,10 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE AppleSmcButtonsEvtPrepareHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleSmcButtonsEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleSmcButtonsEvtD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP AppleSmcButtonsEvtSelfManagedIoCleanup;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleSmcButtonsEvtIoDeviceControl;
+
+/* AppleSmcButtons.c: feed one MSLD read (TRUE = closed) to the lid switch. */
+VOID AppleSmcButtonsLidReport(PAPPLE_SMC_BUTTONS_CONTEXT Context, BOOLEAN Closed);
 
 /* AppleSmcButtonsHw.c */
 NTSTATUS AppleSmcButtonsCreateVhf(PAPPLE_SMC_BUTTONS_CONTEXT Context);

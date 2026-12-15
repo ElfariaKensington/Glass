@@ -318,6 +318,14 @@ AppleSmcButtonsPublishTelemetry(
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidTransitions);
     RtlInitUnicodeString(&name, L"LidPollCount");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidPollCount);
+    RtlInitUnicodeString(&name, L"LidSwitchActive");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidSwitchEnabled ? 1u : 0u);
+    RtlInitUnicodeString(&name, L"LidEventsReported");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventsReported);
+    RtlInitUnicodeString(&name, L"LidLastEvent");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidLastEvent);
+    RtlInitUnicodeString(&name, L"LidQueries");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidQueries);
     RtlInitUnicodeString(&name, L"LastNotification");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LastNotificationSeen);
     RtlInitUnicodeString(&name, L"NotificationCount");
@@ -373,6 +381,7 @@ AppleSmcButtonsPollOnce(
         BOOLEAN closed = FALSE;
         if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
             Context->LidPollCount++;
+            AppleSmcButtonsLidReport(Context, closed);
             if (!Context->LidStateKnown) {
                 Context->LidStateKnown = TRUE;
                 Context->LidClosed = closed;
