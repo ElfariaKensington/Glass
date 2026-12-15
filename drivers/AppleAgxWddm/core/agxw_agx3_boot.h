@@ -95,7 +95,15 @@ enum agxw_g17_window {
     AGXW_G17_WINDOW_SGX = 0,
     AGXW_G17_WINDOW_GFX = 1,
     AGXW_G17_WINDOW_GFX1 = 2,
-    AGXW_G17_WINDOWS = 3
+    AGXW_G17_WINDOWS = 3,
+    /* G18G (T8152) additional windows: disjoint 0x80 post-office mailboxes and
+     * 0x100 PMGR2 PSD blocks (AGXW_G17_WINDOWS stays 3 for G17/G15/G14 callers). */
+    AGXW_G18_WINDOW_MBOX_GFX = 3,
+    AGXW_G18_WINDOW_MBOX_GFX1 = 4,
+    AGXW_G18_WINDOW_PSD_SGX = 5,
+    AGXW_G18_WINDOW_PSD_GFX = 6,
+    AGXW_G18_WINDOW_PSD_GFX1 = 7,
+    AGXW_G18_WINDOWS = 8
 };
 
 enum agxw_g17_region {
@@ -202,6 +210,10 @@ struct agxw_g17_boot_ops {
      * Required on T6031 G15C where the GPU UAT table walker does not snoop CPU
      * caches (Linux asahi mmu.rs clean_poc: true). NULL-safe on snooping SoCs. */
     void (*clean_poc)(void *context, const void *ptr, size_t len);
+    /* Optional atomic 128-bit MMIO pair access (`ldp`/`stp`) for T8152 G18G
+     * ASCWrap-v8 post-office mailbox windows. NULL on non-G18G SoCs. */
+    void (*read128)(void *context, uint32_t window, uint32_t offset, uint64_t *lo, uint64_t *hi);
+    void (*write128)(void *context, uint32_t window, uint32_t offset, uint64_t lo, uint64_t hi);
 };
 
 struct agxw_g17_boot_config {
@@ -234,8 +246,29 @@ struct agxw_g17_boot_config {
     /* Nonzero selects J313 T8103 G13G 26B131 (g14_v27_2) single-ASC boot &
      * runtime path (agxw_g14_v27_2_boot.c / agxw_g14_v27_2_job.c). */
     uint32_t is_g14_v27_2;
+    /* Nonzero selects T8152 (J804/J873) G18G dual-ASC ASCWrap-v8/Post-Office
+     * boot & runtime path (agxw_g18_boot.c / agxw_g18_job.c). */
+    uint32_t is_g18g;
+    uint32_t g18_26a428; /* 0 = 26B123 (macOS 27.2 default), 1 = 26A428 */
+    uint32_t g18_opp_count; /* 0 = keep default table; 1..16 = patch live ADT OPPs */
+    uint32_t g18_opp_freq_mhz[16];
+    uint32_t g18_opp_core_mv[16];
+    uint32_t g18_opp_sram_mv[16];
     struct agxw_g17_memory_region g15c_text;
     struct agxw_g17_memory_region g15c_shared_ro;
+    /* Multi-GPU backend parameterization (default 0 preserves J813/J516c/J313/J804):
+     *   chip_id:      0 = legacy default for the selected backend (0x8103/0x6031/0x8142/0x8152)
+     *   chip_variant: T6050 variant byte (3='S', 4='C', 6='D'); 0 = auto from ID_VERSION
+     *   is_g16x:      nonzero selects T6040/T6041 M4 Pro/Max single-ASC merged-root + HAL200 DUAL
+     *   g17p_regs:    nonzero selects T8140 A18 Pro HAL200 register layout on dual-ASC agxw_agx3
+     *   m5_graph:     nonzero selects T6050 M5 Pro/Max/Ultra M5_GRAPH + host-port 0x4090/98 + KSM
+     *   board_j704:   nonzero selects J704 M5 MBP 14" 13-OPP board tuning on T8142 */
+    uint32_t chip_id;
+    uint32_t chip_variant;
+    uint32_t is_g16x;
+    uint32_t g17p_regs;
+    uint32_t m5_graph;
+    uint32_t board_j704;
 };
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
@@ -535,6 +568,12 @@ struct agxw_g17_boot {
     /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) boot/runtime state (allocated
      * by agxw_g14_v27_2_boot_run when config.is_g14_v27_2 != 0). */
     void *g14;
+    /* Opaque T8152 G18G boot/runtime state (allocated by agxw_g18_boot_run
+     * when config.is_g18g != 0). */
+    void *g18;
+    /* Opaque T6040/T6041 M4 Pro/Max single-ASC merged-root HAL200 DUAL state
+     * (allocated by agxw_g16x_boot_run when config.is_g16x != 0). */
+    void *g16x;
     /* Firmware profile chosen by the admit from the DATA sizes:
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;
@@ -630,6 +669,16 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *boot, struct agxw_g17_gpu_off_re
 
 /* Send `payload` on the control endpoint (0x21) of `role`. */
 int agxw_g17_boot_send_control(struct agxw_g17_boot *boot, uint32_t role, uint64_t payload);
+/* M5 Pro/Max/Ultra (M5_GRAPH, T6050) SGX KSM host-port (0x4090/0x4098)
+ * queue configuration and kick-advance helpers (Linux g17/fw/m5/queue.rs
+ * HardwareSubmission + regs.rs submit_m5_work_with_gating). No-op on
+ * common26 / J813 / J700 boards. */
+int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *boot, uint8_t frag_qid,
+                                      uint64_t frag_va, uint8_t ta_qid, uint64_t ta_va,
+                                      uint8_t priority, int configured);
+int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, uint64_t va,
+                                       uint8_t priority, int configure);
+int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid);
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);

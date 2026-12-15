@@ -7,6 +7,9 @@
 #define AGXW_UNIFIED_GPU_RESOURCES 9u
 #define AGXW_UNIFIED_RESOURCES (AGXW_UNIFIED_GPU_RESOURCES + ASI_DIRECT_RESOURCE_COUNT)
 #define AGXW_UNIFIED_POOL_RESOURCES (AGXW_UNIFIED_RESOURCES + 1u)
+#define AGXW_J804_EXTRA_RESOURCES 6u
+#define AGXW_J804_UNIFIED_RESOURCES (AGXW_UNIFIED_RESOURCES + AGXW_J804_EXTRA_RESOURCES)
+#define AGXW_UNIFIED_MAX_RESOURCES AGXW_J804_UNIFIED_RESOURCES
 #define AGXW_UNIFIED_MEMORY_COMBINEDWRITE 0x08u
 #define AGXW_UNIFIED_MEMORY_CACHEABLE 0x20u
 /* Option A (j813-mu-gpu-pool): 17th AURA8171 QWordMemory resource is the
@@ -22,6 +25,15 @@ struct agxw_unified_resource {
 struct agxw_unified_inventory {
     struct agxw_unified_resource gpu[AGXW_UNIFIED_GPU_RESOURCES];
     struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
+};
+/* J804 (T8152, M6 G18G) disjoint subpage MMIOs appended to _CRS indices 16..21:
+ * [0]=mbox_gfx (0x316020100+0x80), [1]=mbox_gfx1 (0x316020200+0x80),
+ * [2]=psd_sgx (0x303a10300+0x100), [3]=psd_gfx (0x303a15100+0x100),
+ * [4]=psd_gfx1 (0x303a15200+0x100), [5]=mbox_dcp (0x316020500+0x80).
+ * Kept out of struct agxw_unified_inventory so frozen AGXW_ADAPTER offsets
+ * never move. */
+struct agxw_j804_extra_resources {
+    struct agxw_unified_resource windows[AGXW_J804_EXTRA_RESOURCES];
 };
 /* Return 0 only when the complete range is known not to overlap OS RAM.
  * Unknown/error is negative and refuses admission. No MMIO is touched. */
@@ -104,4 +116,23 @@ int agxw_j514s_unified_resources(const struct agxw_unified_resource *memory,
 int agxw_j313_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out);
+/* J804 (T8152, M6 G18G) unified _CRS walk (22 memory entries + 0..3 IRQs) and
+ * resource validation (3 GPU MMIO + 6 Cacheable 42-bit carveouts + 7 J804
+ * display windows + 6 disjoint subpage post-office/PSD MMIO windows). */
+int agxw_unified_resource_walk_j804(const uint8_t *list, size_t bytes,
+    struct agxw_unified_resource memory[AGXW_J804_UNIFIED_RESOURCES], size_t *count,
+    size_t *interrupt_count, struct agxw_unified_walk_report *report);
+int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
+    void *context, struct agxw_unified_inventory *out,
+    struct agxw_j804_extra_resources *extra_out);
+/* Generic multi-SoC unified _CRS validation for non-pinned profiles (M1 Pro/Max/Ultra,
+ * M2 family, M3/M3 Pro, M4 family, A18 Pro, M5 Pro/Max/Ultra): validates alignment,
+ * non-overlap, OS-RAM disjointness, OAS bounds, and single-ASC (2 MMIO + 7 carveouts)
+ * vs dual-ASC (3 MMIO + 6 carveouts + optional 17th WC local pool) shape. */
+int agxw_multi_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, int single_asc, uint32_t oas_bits,
+    agxw_unified_ram_overlap overlap, void *context,
+    struct agxw_unified_inventory *out, struct agxw_unified_resource *local_pool_out,
+    uint32_t *has_local_pool_out);
 #endif

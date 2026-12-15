@@ -4188,12 +4188,18 @@ struct agxw_va_layout {
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
 
-/* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
- * vm_start/vm_end as the user window and the fixed J813 driver range as the
- * internal range; the reply must contain that range and name a nonzero
- * vm_kernel_min_size no larger than it. Earlier generations take the fixed
- * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
- * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
+/* The layout a GET_PARAMS reply describes. Native AGX3 parts (G15, G16, and
+ * G17P / T8140 when gpu_variant == 'P') take vm_start/vm_end minus the two
+ * native-AGX3 driver windows [AGXW_J516C_DRIVER_START, END) and
+ * [AGXW_J516C_DRIVER2_START, END); HAL300 parts (M5 G17G/S/C/D and M6 G18G)
+ * take vm_start/vm_end minus [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END).
+ * Earlier generations (< 15) take the fixed G14 layout whatever the reply says.
+ * Returns 0, or -1 (and a zeroed `out`) for an ill-formed 42-bit reply. */
+int agxw_va_layout_from_params_ex(uint32_t gpu_generation, uint32_t gpu_variant,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t vm_kernel_min_size,
+                                  struct agxw_va_layout *out);
+
 int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
                                uint64_t vm_end, uint64_t vm_kernel_min_size,
                                struct agxw_va_layout *out);

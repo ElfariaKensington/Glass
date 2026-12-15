@@ -46,6 +46,10 @@
 #include "agxw_g15_job.h"
 #include "agxw_g14_v27_2_boot.h"
 #include "agxw_g14_v27_2_job.h"
+#include "agxw_g16x_boot.h"
+#include "agxw_g16x_job.h"
+#include "agxw_g18_boot.h"
+#include "agxw_g18_job.h"
 
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
@@ -698,7 +702,8 @@ static BOOLEAN AgxwG17rComputeTouchesQueries(const uint8_t *Payload, size_t Byte
 
 static BOOLEAN AgxwG17rIsV27Recoverable(const struct agxw_g17_boot *Boot)
 {
-    return Boot != NULL && (Boot->config.is_g15c != 0u || Boot->config.is_g14_v27_2 != 0u);
+    return Boot != NULL && (Boot->config.is_g15c != 0u || Boot->config.is_g14_v27_2 != 0u ||
+                            Boot->config.is_g16x != 0u || Boot->config.is_g18g != 0u);
 }
 
 static struct agxw_g15_recover_diag *AgxwG17rV27RecoverDiag(struct agxw_g17_boot *Boot)
@@ -738,6 +743,10 @@ static int AgxwG17rV27BootRecover(struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
+    if (Boot->config.is_g18g != 0u)
+        return agxw_g18_boot_recover(Boot, 1, NULL, NULL);
+    if (Boot->config.is_g16x != 0u)
+        return agxw_g16x_boot_recover(Boot, 0, NULL, NULL);
     if (Boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_boot_recover(Boot, 0, NULL, NULL);
     if (Boot->config.is_g15c != 0u)
@@ -749,6 +758,10 @@ static int AgxwG17rV27JobRecover(struct agxw_g17_job *Job)
 {
     if (Job == NULL || Job->boot == NULL)
         return AGXW_G17_JOB_ERR_STATE;
+    if (Job->boot->config.is_g18g != 0u)
+        return agxw_g18_job_recover(Job);
+    if (Job->boot->config.is_g16x != 0u)
+        return agxw_g16x_job_recover(Job);
     if (Job->boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_job_recover(Job);
     if (Job->boot->config.is_g15c != 0u)
@@ -770,6 +783,10 @@ static int AgxwG17rV27JobService(struct agxw_g17_job *Job, uint64_t *Tag)
 {
     if (Job == NULL || Job->boot == NULL)
         return AGXW_G17_JOB_ERR_STATE;
+    if (Job->boot->config.is_g18g != 0u)
+        return agxw_g18_job_service(Job, Tag);
+    if (Job->boot->config.is_g16x != 0u)
+        return agxw_g16x_job_service(Job, Tag);
     if (Job->boot->config.is_g14_v27_2 != 0u)
         return agxw_g14_v27_2_job_service(Job, Tag);
     if (Job->boot->config.is_g15c != 0u)
@@ -7728,7 +7745,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     BOOLEAN multiStandardPrepped = FALSE;
     struct agxw_g17_job *deferJob = NULL;
     if (cmdCount > 1u && vm->Job != NULL && !vm->Job->defer_doorbell &&
-        st->Boot != NULL && !st->Boot->config.is_g15c && !st->Boot->config.is_g14_v27_2)
+        st->Boot != NULL && !st->Boot->config.is_g15c && !st->Boot->config.is_g14_v27_2 &&
+        !st->Boot->config.is_g16x && !st->Boot->config.is_g18g)
     {
         deferJob = vm->Job;
         deferJob->defer_doorbell = 1u;
@@ -8573,7 +8591,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         return 0;
     if (!vm->Job->defer_doorbell &&
         St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
-        St->PendingCount > 1u)
+        !St->Boot->config.is_g16x && !St->Boot->config.is_g18g && St->PendingCount > 1u)
     {
         deferJob = vm->Job;
         deferJob->defer_doorbell = 1u;
@@ -8733,7 +8751,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             if (NT_SUCCESS(status) && St->PendingCount > 0u &&
                 p->Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
                 nextVm->Job != NULL && !nextVm->Job->defer_doorbell &&
-                St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2)
+                St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
+                !St->Boot->config.is_g16x && !St->Boot->config.is_g18g)
             {
                 deferJob = nextVm->Job;
                 deferJob->defer_doorbell = 1u;

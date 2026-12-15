@@ -194,8 +194,12 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     {
         const bool is_t8020 =
             b->session->board != NULL && b->session->board->dart_t8020 != 0u;
+        const bool is_gen3 =
+            b->session->board != NULL && b->session->board->dart_gen3 != 0u;
         const struct ntasi_dart_params *dart_params =
-            is_t8020 ? &ntasi_dart_params_t8020 : &ntasi_dart_params_t8110;
+            is_t8020 ? &ntasi_dart_params_t8020
+                     : (is_gen3 ? &ntasi_dart_params_gen3
+                                : &ntasi_dart_params_t8110);
         for (i = 0; i < count; i++)
             if (pages[i] == 0 ||
                 (is_t8020 && (pages[i] >> 36u) != 0u) ||

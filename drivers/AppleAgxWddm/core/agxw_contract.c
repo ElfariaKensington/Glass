@@ -151,9 +151,10 @@ void agxw_va_layout_g14(struct agxw_va_layout *out)
     out->internal2_end = 0u;
 }
 
-int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
-                               uint64_t vm_end, uint64_t vm_kernel_min_size,
-                               struct agxw_va_layout *out)
+int agxw_va_layout_from_params_ex(uint32_t gpu_generation, uint32_t gpu_variant,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t vm_kernel_min_size,
+                                  struct agxw_va_layout *out)
 {
     uint64_t drv_start, drv_end, drv2_start = 0u, drv2_end = 0u;
 
@@ -164,7 +165,8 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
         return 0;
     }
 
-    if (gpu_generation == 15u) {
+    if (gpu_generation == 15u || gpu_generation == 16u ||
+        (gpu_generation == 17u && gpu_variant == 0x50u /* 'P' (T8140 G17P) */)) {
         drv_start = AGXW_J516C_DRIVER_START;
         drv_end = AGXW_J516C_DRIVER_END;
         drv2_start = AGXW_J516C_DRIVER2_START;
@@ -192,6 +194,14 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
     out->internal2_start = drv2_start;
     out->internal2_end = drv2_end;
     return 0;
+}
+
+int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+                               uint64_t vm_end, uint64_t vm_kernel_min_size,
+                               struct agxw_va_layout *out)
+{
+    return agxw_va_layout_from_params_ex(gpu_generation, 0u, vm_start, vm_end,
+                                         vm_kernel_min_size, out);
 }
 
 int agxw_va_layout_range_is_user(const struct agxw_va_layout *layout,

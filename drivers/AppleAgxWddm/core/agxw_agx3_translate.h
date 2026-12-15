@@ -266,6 +266,15 @@ int agxw_g17_translate_render_command(const struct agxw_g17_render_command *comm
                                       const struct agxw_g17_render_parameters *internal,
                                       struct agxw_g17_translated_render *out);
 
+/* G18 variant: 128 KiB wide-single (40/56/72B or 48..128B%16), 96 KiB MSAA2/4,
+ * and sub-page (128B) layered ZLS stride support. */
+int agxw_g18_translate_render_command(const struct agxw_g17_render_command *command,
+                                      const struct agxw_g17_attachment_list *vertex_attachments,
+                                      const struct agxw_g17_attachment_list *fragment_attachments,
+                                      const struct agxw_g17_translate_space *space,
+                                      const struct agxw_g17_render_parameters *internal,
+                                      struct agxw_g17_translated_render *out);
+
 /* The drm.rs M5Queue::submit render path for one render payload: parse,
  * the G17 exact-prior refusal, admit_reference_render, validate_m5_reference_depth, translate with the
  * reference profile (`profile`, `profile_controls`: graphics_job.rs

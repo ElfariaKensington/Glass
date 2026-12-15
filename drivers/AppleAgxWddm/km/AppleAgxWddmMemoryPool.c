@@ -1471,13 +1471,15 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     pool->TotalPages =
-        (profile->id == AGXW_PROFILE_J313)
+        agxw_profile_is_g14_v27_2(profile)
             ? AGXW_G17_PRIMARY_PAGES_J313
-            : (profile->id == AGXW_PROFILE_J516C
-                   ? AGXW_G17_PRIMARY_PAGES_J516C
-                   : (profile->id == AGXW_PROFILE_J514S
-                          ? AGXW_G17_PRIMARY_PAGES_J514S
-                          : AGXW_G17_PRIMARY_PAGES_J813));
+            : (profile->id == AGXW_PROFILE_J514S
+                   ? AGXW_G17_PRIMARY_PAGES_J514S
+                   : ((agxw_profile_is_g15(profile) || agxw_profile_is_g16x(profile))
+                          ? AGXW_G17_PRIMARY_PAGES_J516C
+                          : (agxw_profile_is_g18(profile)
+                                 ? AGXW_G17_PRIMARY_PAGES_J804
+                                 : AGXW_G17_PRIMARY_PAGES_J813)));
     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(paLimit - 1u);

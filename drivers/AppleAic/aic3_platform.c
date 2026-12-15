@@ -320,3 +320,83 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count)
     *count = sizeof(t6030_aliases) / sizeof(t6030_aliases[0]);
     return t6030_aliases;
 }
+
+/*
+ * T8152 / J804 (MacBook Pro 14-inch, M6, Mac18,1, Board-ID 0x22, 12 cores).
+ * Live T8152 AIC3 readback & 27.2 J804 ADT:
+ *   controller_base   0x301000000, size 0x1cc000
+ *   event_base        0x301040000 (aic-iack-offset 0x40000), size 0x4000
+ *   cap0              nr_irq = 2400, nr_die = 1
+ *   maxnumirq         max_irq = 4096, max_die = 4
+ *   config_offset     0x10000
+ *   strides           0x4a00 (extintrcfg, intmaskset, intmaskclear, hwstate)
+ *   reserved[0]       12 CPUs (6 E + 2 P + 4 M)
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t8152_fixture(void)
+{
+    return (struct ntasi_aic3_csrt_v1){
+        .signature = NTASI_AIC3_CSRT_SIGNATURE,
+        .length = sizeof(struct ntasi_aic3_csrt_v1),
+        .abi_major = NTASI_AIC3_CSRT_ABI_MAJOR,
+        .abi_minor = NTASI_AIC3_CSRT_ABI_MINOR,
+        .aic_version = 3,
+        .flags = NTASI_AIC3_CSRT_FLAG_VALUES_RESOLVED,
+        .chip_id = UINT32_C(0x8152),
+        .board_id = UINT32_C(0x22), /* J804 */
+        .controller_base = UINT64_C(0x301000000),
+        .controller_size = UINT64_C(0x1cc000),
+        .event_base = UINT64_C(0x301040000),
+        .event_size = UINT64_C(0x4000),
+        .event_offset = 0,
+        .cap0_offset = 4,
+        .maxnumirq_offset = 12,
+        .config_offset = UINT32_C(0x10000),
+        .nr_irq = 2400,
+        .max_irq = 4096,
+        .nr_die = 1,
+        .max_die = 4,
+        .extintrcfg_stride = UINT32_C(0x4a00),
+        .intmaskset_stride = UINT32_C(0x4a00),
+        .intmaskclear_stride = UINT32_C(0x4a00),
+        .hwstate_stride = UINT32_C(0x4a00),
+        .aic_die_offset_stride = 0,
+        .aic_soc_offset_stride = 0,
+        .reserved = {12, 0, 0, 0},
+    };
+}
+
+/*
+ * T8152 / J804 published-GSIV <-> physical-AIC-line aliases for lines >= 1024.
+ * All published GSIVs lie in [980, 998] (verified unused in live 27.2 J804 ADT)
+ * and skip 990/991/992 so they never collide with carrier AHCI/Input/Scanout.
+ * Must stay bit-identical to aura src/hv/windows/hv_aic_alias.c and Mu's
+ * T8152FamilyPkg/AcpiTables/CSRT.aslc.
+ */
+static const struct ntasi_csrt_alias_entry_v1 t8152_aliases[] = {
+    {995, 1692}, /* usb-drd1: left-rear USB-C, dwc3 xHCI */
+    {996, 1349}, /* ans: internal NVMe storage */
+    {997, 1834}, /* usb-drd3: right USB-C, dwc3 xHCI */
+    {994, 1500}, /* mtp: ASCWrap-v8 recv-not-empty */
+    {998, 1501}, /* mtp: ASCWrap-v8 send-empty */
+    {993, 1397}, /* uart0: serial console */
+    {989, 1679}, /* dart-usb1: USB1 DART fault */
+    {988, 1821}, /* dart-usb3: USB3 DART fault */
+    {987, 1712}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {986, 1700}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {985, 1727}, /* dart-acio1: ACIO1 DART fault */
+    {984, 1681}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {983, 1854}, /* acio3: USB4/TBT NHI TX ring 0 */
+    {982, 1842}, /* acio3: USB4/TBT NHI RX ring 0 */
+    {981, 1869}, /* dart-acio3: ACIO3 DART fault */
+    {980, 1823}, /* dart-apciec3: TBT PCIe3 DART fault */
+};
+
+_Static_assert(sizeof(t8152_aliases) / sizeof(t8152_aliases[0]) ==
+                   NTASI_AIC3_T8152_ALIAS_COUNT,
+               "T8152 alias count must match the declared constant");
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8152_aliases(size_t *count)
+{
+    *count = sizeof(t8152_aliases) / sizeof(t8152_aliases[0]);
+    return t8152_aliases;
+}
