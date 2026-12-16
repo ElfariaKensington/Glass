@@ -491,7 +491,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
-    if(b->Closing){BusMark(b,0x30,STATUS_SUCCESS);b->Closing=FALSE;}
+    if(b->Closing){BusMark(b,0x30,STATUS_SUCCESS);b->Closing=FALSE;(void)InterlockedExchange(&b->RecoveryRequested,0);}
     count=WdfCmResourceListGetCount(Translated);
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
     for(i=0;i<count;i++) {
