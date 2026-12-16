@@ -1743,7 +1743,10 @@ VOID AppleTypeCEvtIoDeviceControl(
         IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_DRIVE ||
         IoControlCode == IOCTL_APPLE_TYPEC_DP_XBAR_LINK) {
         WdfWaitLockAcquire(ctx->DpLock, NULL);
-        if (IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_RATE) {
+        if (ctx->Stopping) {
+            /* Out of D0: the queue is not power-managed (README Q3). */
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_RATE) {
             APPLE_TYPEC_DP_RATE_REQUEST *in = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
             if (NT_SUCCESS(status)) {
@@ -1877,6 +1880,12 @@ VOID AppleTypeCEvtIoDeviceControl(
     }
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Stopping) {
+        /* Out of D0: the queue is not power-managed (README Q3). */
+        WdfWaitLockRelease(ctx->Lock);
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
 
     switch (IoControlCode) {
 
@@ -2147,12 +2156,43 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     return STATUS_SUCCESS;
 }
 
+/* After S4 the SoC was cold-booted: put each port back to what PrepareHardware
+ * leaves (README "Hibernation", H1-H6). Soft state only; no MMIO. */
+static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present) {
+            continue;
+        }
+        port->HpmAwake              = FALSE;
+        port->ActivePhyMode         = APPLE_TYPEC_MODE_OFF;
+        port->ActiveFlipped         = FALSE;
+        port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
+        port->ReconfigCount         = 0u;
+        port->ModeRetryCooldown     = 0u;
+        port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+        port->DpAuxOn               = FALSE;
+        port->DpXbarRouted          = FALSE;
+        port->DpXbarLinkUp          = FALSE;
+        port->DpActivePairs         = 0u;
+        port->DpLinkRateMbps        = 0u;
+        port->DpXbarState           = 0u;
+        port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+    }
+}
+
 NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->Stopping = FALSE;
+    if (PreviousState == WdfPowerDeviceD3 && ctx->HibernateExit) {
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "resume from S4: resetting port state to first-start values\n");
+        WdfWaitLockAcquire(ctx->DpLock, NULL);
+        ResetPortsAfterColdBootLocked(ctx);
+        WdfWaitLockRelease(ctx->DpLock);
+    }
+    ctx->HibernateExit = FALSE;
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
@@ -2184,7 +2224,6 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
 
 NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
-    UNREFERENCED_PARAMETER(TargetState);
 
     ctx->Stopping = TRUE;
     if (ctx->PollTimer != NULL) {
@@ -2193,6 +2232,14 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    /* Fence: a hardware IOCTL already past its Stopping check finishes here (README Q4). */
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    WdfWaitLockAcquire(ctx->DpLock, NULL);
+    WdfWaitLockRelease(ctx->DpLock);
+    WdfWaitLockRelease(ctx->Lock);
+    ctx->HibernateExit =
+        (TargetState == WdfPowerDeviceD3 &&
+         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -2274,6 +2321,7 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     ctx = AppleTypeCGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->Stopping = TRUE; /* no hardware IOCTLs before the first D0Entry (README Q3) */
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
@@ -2319,6 +2367,9 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
     queueCfg.EvtIoDeviceControl = AppleTypeCEvtIoDeviceControl;
+    /* Not power-managed: AppleUsb4 calls in synchronously from its own D0Exit
+     * path, and a held request would hang sleep (README Q1/Q2). */
+    queueCfg.PowerManaged = WdfFalse;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &queueCfg, &attrs, WDF_NO_HANDLE);
