@@ -1050,44 +1050,20 @@ ThermalMonitorThread(PVOID Context)
                         InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
                     }
                     if (lpmOn && gLowPowerTargetMw > 0u && pkgMw > 0u) {
-                        ULONG loThresh = (gLowPowerTargetMw * 90u) / 100u;
-                        ULONG hiDom = (gProfile->DomainCount > 1u) ? (gProfile->DomainCount - 1u) : 0u;
-                        if (pkgMw > gLowPowerTargetMw) {
-                            /* Step down P-cluster first, then E-cluster if P is already at MinState. */
-                            ULONG dIdx = hiDom;
-                            ULONG curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
-                            if (curCap <= gDomains[dIdx].MinState && dIdx > 0u) {
-                                dIdx = 0u;
-                                curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
-                            }
-                            if (curCap > gDomains[dIdx].MinState) {
-                                ULONG prevCap = DomainCapState(dIdx);
-                                ULONG nextCap = curCap - 1u;
-                                while (nextCap > gDomains[dIdx].MinState &&
-                                       (gProfile->Domains[dIdx].SkipStateMask & (1u << nextCap)) != 0u)
-                                    nextCap--;
-                                InterlockedExchange(&gDomains[dIdx].PowerCapState, (LONG)nextCap);
-                                ReapplyDomainCap(dIdx, prevCap);
-                            }
-                        } else if (pkgMw < loThresh) {
-                            /* Recover E-cluster first, then P-cluster back up to LpmMaxState. */
-                            ULONG dIdx = 0u;
-                            ULONG ceiling = gDomains[0].LpmMaxState;
-                            ULONG curCap = (ULONG)InterlockedCompareExchange(&gDomains[0].PowerCapState, 0, 0);
-                            if (curCap >= ceiling && hiDom > 0u) {
-                                dIdx = hiDom;
-                                ceiling = gDomains[dIdx].LpmMaxState;
-                                curCap = (ULONG)InterlockedCompareExchange(&gDomains[dIdx].PowerCapState, 0, 0);
-                            }
-                            if (curCap < ceiling) {
-                                ULONG prevCap = DomainCapState(dIdx);
-                                ULONG nextCap = curCap + 1u;
-                                while (nextCap < ceiling &&
-                                       (gProfile->Domains[dIdx].SkipStateMask & (1u << nextCap)) != 0u)
-                                    nextCap++;
-                                InterlockedExchange(&gDomains[dIdx].PowerCapState, (LONG)nextCap);
-                                ReapplyDomainCap(dIdx, prevCap);
-                            }
+                        uint32_t caps[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+                        uint32_t ceilings[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+                        uint32_t dIdx = 0u;
+                        uint32_t nextCap = 0u;
+
+                        for (i = 0; i < gProfile->DomainCount; i++) {
+                            caps[i] = (uint32_t)InterlockedCompareExchange(&gDomains[i].PowerCapState, 0, 0);
+                            ceilings[i] = gDomains[i].LpmMaxState;
+                        }
+                        if (AppleCpuFreqLpmBudgetStep(gProfile, caps, ceilings, pkgMw,
+                                                      gLowPowerTargetMw, &dIdx, &nextCap)) {
+                            ULONG prevCap = DomainCapState(dIdx);
+                            InterlockedExchange(&gDomains[dIdx].PowerCapState, (LONG)nextCap);
+                            ReapplyDomainCap(dIdx, prevCap);
                         }
                     } else if (!lpmOn) {
                         for (i = 0; i < gProfile->DomainCount; i++) {

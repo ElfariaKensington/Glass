@@ -170,6 +170,45 @@ int main(int argc, char **argv) {
     CHECK(AppleCpuFreqStateMhz(&rp.Profile, 1u, 20u) == 4464u, "t8142 P20 == 4464 MHz");
     free(buf);
 
+    /* 1a. Low Power Mode package power limiter on the T8142 ladders
+     *     (E 2..9, P 2..20 with dominated P19), 5 W budget. */
+    {
+        uint32_t caps[2], lpm[2] = {9u, 16u}, dom = 99u, cap = 99u;
+        caps[0] = 9u; caps[1] = 16u;
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 6000u, 5000u, &dom, &cap) &&
+              dom == 1u && cap == 15u, "LPM over budget steps P down first");
+        caps[1] = 20u;
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 6000u, 5000u, &dom, &cap) &&
+              dom == 1u && cap == 18u, "LPM step down skips dominated P19");
+        caps[1] = 2u;
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 6000u, 5000u, &dom, &cap) &&
+              dom == 0u && cap == 8u, "LPM steps E down once P is at MinState");
+        caps[0] = 2u;
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 6000u, 5000u, &dom, &cap),
+              "LPM holds when both clusters are at MinState");
+        caps[0] = 5u;
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4600u, 5000u, &dom, &cap),
+              "LPM holds inside the 90-100% band");
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4000u, 5000u, &dom, &cap) &&
+              dom == 0u && cap == 6u, "LPM under budget recovers E first");
+        caps[0] = 9u;
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4000u, 5000u, &dom, &cap) &&
+              dom == 1u && cap == 3u, "LPM recovers P once E is at its ceiling");
+        caps[1] = 16u;
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4000u, 5000u, &dom, &cap),
+              "LPM recovery stops at the Energy Saver ceiling");
+        lpm[1] = 20u; caps[1] = 18u;
+        CHECK(AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4000u, 5000u, &dom, &cap) &&
+              dom == 1u && cap == 20u, "LPM step up skips dominated P19");
+        lpm[1] = 30u; caps[1] = 20u;
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 4000u, 5000u, &dom, &cap),
+              "LPM ceiling above MaxState is clamped");
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 6000u, 0u, &dom, &cap),
+              "LPM without a budget does nothing");
+        CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 0u, 5000u, &dom, &cap),
+              "LPM without a power reading does nothing");
+    }
+
     /* 1b. Simulated T8142 hardware transitions: ramp up step-by-step, jump down,
      *     boot handoff P1->P2, reject TargetState=1, APSC_BUSY allowed, corrupt-bit fail-stop */
     {
