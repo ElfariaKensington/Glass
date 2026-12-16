@@ -334,6 +334,46 @@ void agxw_g17_boot_invalidate_asid(struct agxw_g17_boot *b, uint32_t asid)
     (void)asid;
 }
 
+int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *boot, uint8_t frag_qid,
+                                      uint64_t frag_va, uint8_t ta_qid, uint64_t ta_va,
+                                      uint8_t priority, int configured)
+{
+    (void)boot;
+    (void)frag_qid;
+    (void)frag_va;
+    (void)ta_qid;
+    (void)ta_va;
+    (void)priority;
+    (void)configured;
+    return 0;
+}
+
+int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, uint64_t va,
+                                       uint8_t priority, int configure)
+{
+    (void)boot;
+    (void)qid;
+    (void)va;
+    (void)priority;
+    (void)configure;
+    return 0;
+}
+
+int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid)
+{
+    (void)boot;
+    (void)qid;
+    return 0;
+}
+
+uint64_t agxw_g17_initdata_doorbell(uint64_t va, int *valid)
+{
+    (void)va;
+    if (valid != NULL)
+        *valid = 0;
+    return 0u;
+}
+
 /* ---- Build a valid drm_asahi_cmd_render payload ---- */
 
 static void build_render_cmd(uint8_t out[AGXW_G17_UAPI_RENDER_SIZE], uint16_t width,
@@ -887,8 +927,11 @@ static void test_target_geometry_cache(void)
     check(agxw_g17_job_can_pipeline(&e->job, cmds[1], sizeof(cmds[1])) == 1,
           "target cache: can_pipeline admits cached geometry slot 1 while slot 0 runs");
     check(agxw_g17_job_can_pipeline(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS],
+                                    sizeof(cmds[0])) == 1,
+          "target cache: can_pipeline admits zero-growth idle LRU reuse while in flight");
+    check(agxw_g17_job_can_pipeline(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u],
                                     sizeof(cmds[0])) == 0,
-          "target cache: can_pipeline refuses uncached geometry while in flight");
+          "target cache: can_pipeline refuses oversized geometry needing growth while in flight");
     gen++;
     check(agxw_g17_job_prepare_graphics(&e->job, cmds[1], sizeof(cmds[1])) == 0 &&
               agxw_g17_job_submit(&e->job, cmds[1], sizeof(cmds[1]), 0x2000u + gen, NULL) == 0 &&
@@ -1285,7 +1328,11 @@ static void test_compute_matrix_descriptor_and_sksm(void)
 {
     uint8_t *desc = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES);
     uint8_t *sigs = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES);
-    struct agxw_g17_compute_owner owner = {UINT64_C(0x1000200000), 5u, UINT64_C(0xfffffc20c101c000)};
+    struct agxw_g17_compute_owner owner = {
+        .storage = UINT64_C(0x1000200000),
+        .context_id = 5u,
+        .usc_control = UINT64_C(0xfffffc20c101c000),
+    };
     struct agxw_g17_translated_compute cmd;
     struct agxw_g17_sksm_prepared sksm_plain, sksm_mat;
 

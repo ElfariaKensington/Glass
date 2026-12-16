@@ -51,10 +51,16 @@ extern "C" NTSTATUS WifiWdiParseConnect(const UCHAR *Message, ULONG Length, ULON
     Out->HiddenNetwork = c.ConnectionSettings.HiddenNetwork ? TRUE : FALSE;
     Out->Roam = c.ConnectionSettings.RoamRequest ? TRUE : FALSE;
     Out->MfpEnabled = c.ConnectionSettings.MFPEnabled ? TRUE : FALSE;
+    /* WEP is also "open" authentication, so an open network needs both. */
+    bool openAuth = false, noCipher = false;
     for (UINT32 i = 0; i < c.AuthenticationAlgorithms.ElementCount; ++i)
         if (c.AuthenticationAlgorithms.pElements[i] == WDI_AUTH_ALGO_RSNA_PSK) Out->RsnaPsk = TRUE;
+        else if (c.AuthenticationAlgorithms.pElements[i] == WDI_AUTH_ALGO_RSNA) Out->Rsna = TRUE;
+        else if (c.AuthenticationAlgorithms.pElements[i] == WDI_AUTH_ALGO_80211_OPEN) openAuth = true;
     for (UINT32 i = 0; i < c.UnicastCipherAlgorithms.ElementCount; ++i)
         if (c.UnicastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_CCMP) Out->Ccmp = TRUE;
+        else if (c.UnicastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_NONE) noCipher = true;
+    Out->Open = openAuth && noCipher ? TRUE : FALSE;
     for (UINT32 i = 0; i < parsed.PreferredBSSEntryList.ElementCount && Out->BssCount < CEN_WDI_CONNECT_BSS_LIMIT; ++i) {
         const WDI_CONNECT_BSS_ENTRY_CONTAINER &e = parsed.PreferredBSSEntryList.pElements[i];
         bool disallowed = false;
@@ -314,9 +320,13 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
     p.AssociationStatus = A->Success ? WDI_ASSOC_STATUS_SUCCESS : (WDI_ASSOC_STATUS)A->Status;
     p.StatusCode = A->StatusCode;
     p.ReAssociation = FALSE;
-    p.AuthAlgorithm = WDI_AUTH_ALGO_RSNA_PSK;
-    p.UnicastCipherAlgorithm = WDI_CIPHER_ALGO_CCMP;
-    p.MulticastDataCipherAlgorithm = WDI_CIPHER_ALGO_CCMP;
+    /* RSNA (802.1X) makes WlanSvc run EAP over EAPOL before the 4-way
+     * handshake; RSNA_PSK runs the 4-way handshake alone. */
+    const bool open = A->AuthAlgorithm == WDI_AUTH_ALGO_80211_OPEN;
+    p.AuthAlgorithm = open ? WDI_AUTH_ALGO_80211_OPEN
+                      : A->AuthAlgorithm == WDI_AUTH_ALGO_RSNA ? WDI_AUTH_ALGO_RSNA : WDI_AUTH_ALGO_RSNA_PSK;
+    p.UnicastCipherAlgorithm = open ? WDI_CIPHER_ALGO_NONE : WDI_CIPHER_ALGO_CCMP;
+    p.MulticastDataCipherAlgorithm = open ? WDI_CIPHER_ALGO_NONE : WDI_CIPHER_ALGO_CCMP;
     p.MulticastMgmtCipherAlgorithm = A->Pmf ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
     p.FourAddressSupported = FALSE;
     /* Connect command 131072 is keyless (spec 3.2): the firmware runs no
@@ -339,8 +349,12 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
         entry.AssociationRequestFrame.pElements = const_cast<UCHAR *>(A->Request);
         entry.AssociationRequestFrame.MemoryInternallyAllocated = FALSE;
     }
+    WDI_PHY_TYPE active[1] = {A->Band ? phy5[0] : phy24[0]};
+    if (A->Phy == WDI_PHY_TYPE_HT || A->Phy == WDI_PHY_TYPE_VHT || A->Phy == WDI_PHY_TYPE_HE ||
+        A->Phy == WDI_PHY_TYPE_EHT)
+        active[0] = (WDI_PHY_TYPE)A->Phy;
     entry.ActivePhyTypeList.ElementCount = 1;
-    entry.ActivePhyTypeList.pElements = const_cast<WDI_PHY_TYPE *>(A->Band ? phy5 : phy24);
+    entry.ActivePhyTypeList.pElements = active;
     entry.ActivePhyTypeList.MemoryInternallyAllocated = FALSE;
     list.AssociationResults.ElementCount = 1;
     list.AssociationResults.pElements = &entry;
@@ -420,7 +434,7 @@ extern "C" NTSTATUS WifiWdiEncodeStatistics(const CEN_WDI_STATISTICS *S, ULONG P
     RtlCopyMemory(mac.MACAddress.Address, S->Peer, 6);
     mac.TransmittedFrameCount = S->TxFrames;
     mac.ReceivedFrameCount = S->RxFrames;
-    phy.PhyType = WDI_PHY_TYPE_VHT;
+    phy.PhyType = S->Phy ? static_cast<WDI_PHY_TYPE>(S->Phy) : WDI_PHY_TYPE_VHT;
     phy.TransmittedFrameCount = S->TxFrames;
     phy.ReceivedFrameCount = S->RxFrames;
     phy.FailedCount = S->TxFailed;

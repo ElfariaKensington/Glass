@@ -22,6 +22,10 @@
 #include "AppleAgxWddm.h"
 #include <ntstrsafe.h>
 #include "agxw_agx3_boot.h"
+#include "agxw_g15_boot.h"
+#include "agxw_g14_v27_2_boot.h"
+#include "agxw_g16x_boot.h"
+#include "agxw_g18_boot.h"
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
@@ -84,8 +88,10 @@ struct agxw_g17_prewarm
 struct agxw_g17_platform
 {
     PAGXW_ADAPTER adapter;
-    PUCHAR windows[AGXW_G17_WINDOWS];
-    SIZE_T window_lengths[AGXW_G17_WINDOWS];
+    PUCHAR windows[AGXW_G18_WINDOWS];
+    SIZE_T window_lengths[AGXW_G18_WINDOWS];
+    uint64_t g18_extra_base[5];
+    uint64_t g18_extra_size[5];
     /* The GPU off confirmed (AgxwG17SessionGpuOffLocked): no register window
      * is touched again, whatever calls the accessors. */
     volatile LONG dead;
@@ -137,6 +143,23 @@ static const uint64_t AgxwG15cWindowBase[2] = {
     AGXW_G15C_SGX_BASE, AGXW_G15C_ASC_BASE};
 static const uint64_t AgxwG15cWindowSize[2] = {
     AGXW_G15C_SGX_SIZE, AGXW_G15C_ASC_SIZE};
+static const uint64_t AgxwG15sWindowBase[2] = {
+    AGXW_G15S_SGX_BASE, AGXW_G15S_ASC_BASE};
+static const uint64_t AgxwG15sWindowSize[2] = {
+    AGXW_G15S_SGX_SIZE, AGXW_G15S_ASC_SIZE};
+static const uint64_t AgxwG14V27WindowBase[3] = {
+    G14V27_SGX_BASE, G14V27_ASC_BASE, G14V27_PMGR_BASE};
+static const uint64_t AgxwG14V27WindowSize[3] = {
+    G14V27_SGX_SIZE, G14V27_ASC_SIZE, G14V27_PMGR_SIZE};
+static const uint64_t AgxwG18WindowBase[AGXW_G18_WINDOWS] = {
+    AGXW_G18_SGX_BASE,       AGXW_G18_GFX_WRAPPER_BASE, AGXW_G18_GFX1_WRAPPER_BASE,
+    AGXW_G18_MBOX_GFX_BASE,  AGXW_G18_MBOX_GFX1_BASE,   AGXW_G18_PSD_SGX_BASE,
+    AGXW_G18_PSD_GFX_BASE,   AGXW_G18_PSD_GFX1_BASE};
+static const uint64_t AgxwG18WindowSize[AGXW_G18_WINDOWS] = {
+    AGXW_G18_SGX_SIZE,     AGXW_G18_WRAPPER_SIZE, AGXW_G18_WRAPPER_SIZE,
+    AGXW_G18_MBOX_SIZE,    AGXW_G18_MBOX_SIZE,    AGXW_G18_PSD_SIZE,
+    AGXW_G18_PSD_SIZE,     AGXW_G18_PSD_SIZE};
+static uint64_t g_AgxwG17PaLimit = (UINT64_C(1) << 42) - 1u;
 
 /* ---- Memory ------------------------------------------------------------------ */
 
@@ -150,7 +173,7 @@ static PUCHAR AgxwG17AllocateContiguous(SIZE_T Size, BOOLEAN WriteCombined,
 
     *Physical = 0;
     low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+    high.QuadPart = (LONGLONG)g_AgxwG17PaLimit;
     boundary.QuadPart = 0;
     base = (PUCHAR)MmAllocateContiguousNodeMemory(
         Size + AGXW_G17_ALIGN, low, high, boundary,
@@ -174,7 +197,7 @@ static PUCHAR AgxwG17Reg(struct agxw_g17_platform *P, uint32_t Window, uint32_t 
                          SIZE_T Width)
 {
     if (InterlockedCompareExchange(&P->dead, 0, 0) != 0 ||
-        Window >= AGXW_G17_WINDOWS || P->windows[Window] == NULL ||
+        Window >= AGXW_G18_WINDOWS || P->windows[Window] == NULL ||
         (SIZE_T)Offset > P->window_lengths[Window] ||
         Width > P->window_lengths[Window] - (SIZE_T)Offset)
         return NULL;
@@ -205,6 +228,61 @@ static void AgxwG17Write64(void *Context, uint32_t Window, uint32_t Offset, uint
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
     if (reg)
         WRITE_REGISTER_ULONG64((volatile ULONG64 *)reg, Value);
+}
+
+static VOID AgxwG17RawRead128(PUCHAR Reg, uint64_t *Lo, uint64_t *Hi)
+{
+    uint64_t lo = 0, hi = 0;
+#if defined(_M_ARM64)
+    __asm__ __volatile__("ldp %0, %1, [%2]"
+                         : "=&r"(lo), "=&r"(hi)
+                         : "r"(Reg)
+                         : "memory");
+#else
+    lo = READ_REGISTER_ULONG64((volatile ULONG64 *)Reg);
+    hi = READ_REGISTER_ULONG64((volatile ULONG64 *)(Reg + 8u));
+#endif
+    *Lo = lo;
+    *Hi = hi;
+}
+
+static VOID AgxwG17RawWrite128(PUCHAR Reg, uint64_t Lo, uint64_t Hi)
+{
+#if defined(_M_ARM64)
+    __asm__ __volatile__("stp %0, %1, [%2]"
+                         :
+                         : "r"(Lo), "r"(Hi), "r"(Reg)
+                         : "memory");
+#else
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)Reg, Lo);
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Reg + 8u), Hi);
+#endif
+}
+
+static void AgxwG17Read128(void *Context, uint32_t Window, uint32_t Offset,
+                           uint64_t *Lo, uint64_t *Hi)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 16);
+    if (reg != NULL && Lo != NULL && Hi != NULL) {
+        AgxwG17RawRead128(reg, Lo, Hi);
+    } else {
+        if (Lo != NULL) *Lo = UINT64_MAX;
+        if (Hi != NULL) *Hi = UINT64_MAX;
+    }
+}
+
+static void AgxwG17Write128(void *Context, uint32_t Window, uint32_t Offset,
+                            uint64_t Lo, uint64_t Hi)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 16);
+    if (reg != NULL)
+        AgxwG17RawWrite128(reg, Lo, Hi);
+}
+
+static __forceinline BOOLEAN AgxwIsG18gAdapter(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
 
 /* ---- 0.45.0.0 Pillar 1: G17 hardware GPU completion IRQ & SPSC rings -------------- */
@@ -304,13 +382,22 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
     }
     for (;;)
     {
+        BOOLEAN is_g18g = AgxwIsG18gAdapter(Adapter);
         while (count < AGXW_G17_IRQ_DRAIN_LIMIT &&
-               (READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
-                AGXW_G17_I2A_EMPTY) == 0u)
+               (is_g18g
+                    ? ((READ_REGISTER_ULONG((volatile ULONG *)(base + 0x20u)) & 0xfu) != 0u)
+                    : ((READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+                        AGXW_G17_I2A_EMPTY) == 0u)))
         {
-            uint64_t low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
-            uint64_t high = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
-            uint8_t ep = (uint8_t)(high & 0xffu);
+            uint64_t low = 0, high = 0;
+            uint8_t ep;
+            if (is_g18g) {
+                AgxwG17RawRead128(base, &low, &high);
+            } else {
+                low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+                high = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+            }
+            ep = (uint8_t)(high & 0xffu);
             claimed = TRUE;
             count++;
             if (Armed == 2)
@@ -321,16 +408,19 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
             /* Wave 3: runtime GFX1 app-endpoint (>= 0x20) ticks are periodic
              * notifications discarded by handle(); pop and count them at DIRQL
              * without pushing to G17IrqRings[1], issuing dsb sy, or triggering
-             * watermark DPC wakes. Always push and wake immediately for GFX
-             * (role 0) and all RTKit system/crash endpoints (< 0x20) or boot. */
+             * watermark DPC wakes. On G18G, keep up to 32 buffered GFX1 reports
+             * so stats-ring telemetry updates remain fresh without waking DPC. */
             if (!in_boot && Role == AGXW_G17_ROLE_GFX1 && ep >= 0x20u)
-                continue;
+            {
+                if (!is_g18g || AgxwG17IrqRingDepth(ring) >= 32u)
+                    continue;
+            }
             /* J516c (T6031 G15C single-ASC): runtime EP 0x20 ring-service wakes
              * (0x0042...) arrive on Role 0 for periodic statistics/log records as
              * well as completions. Always wake the completion DPC immediately,
              * and coalesce duplicate ring-service wakes once the ring already has
              * pending wakes so periodic statistics never overflow G17IrqRings[0]. */
-            if (!in_boot && AgxwIsJ516cUnifiedOwner(Adapter) &&
+            if (!in_boot && AgxwIsSingleAscUnifiedOwner(Adapter) &&
                 Role == AGXW_G17_ROLE_GFX && ep == 0x20u &&
                 low == UINT64_C(0x0042000000000000))
             {
@@ -354,6 +444,12 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                 {
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].Low = low;
                     ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].High = high;
+                    /* Stamp G17LastIrqQpc BEFORE advancing ring->Tail so any
+                     * consumer that pops this entry sees the stamp and clears
+                     * it if drained within an already-running service pass. */
+                    if (!in_boot && Role == AGXW_G17_ROLE_GFX)
+                        (VOID)InterlockedCompareExchange64(
+                            &Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
                     __dsb(_ARM64_BARRIER_SY);
                     (VOID)InterlockedExchange(&ring->Tail, (LONG)next);
                 }
@@ -503,7 +599,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
      * GPU ASC), drain both GPU roles when J813InterruptCount >= 2. On J516c
      * (single GPU ASC), MessageNumber 1 is DCP IRQ 993 (already drained above),
      * so never drain AGXW_G17_ROLE_GFX1. */
-    if (!AgxwIsJ516cUnifiedOwner(Adapter) && MessageNumber == 1u)
+    if (!AgxwIsSingleAscUnifiedOwner(Adapter) && MessageNumber == 1u)
     {
         BOOLEAN c1, c0;
         if (diag)
@@ -527,7 +623,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
         c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
-        if (!AgxwIsJ516cUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
+        if (!AgxwIsSingleAscUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
         {
             if (diag)
                 (VOID)InterlockedExchange(
@@ -546,8 +642,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
             (VOID)InterlockedExchange(
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (4u << 8) | ((ULONG)depth & 0xffu)));
-        if (gfx_claimed)
-            (VOID)InterlockedCompareExchange64(&Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
+        AGXW_UNUSED(gfx_claimed);
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
         if (diag)
             (VOID)InterlockedExchange(
@@ -608,6 +703,12 @@ static BOOLEAN AgxwG17SynchronizedDrainOne(PVOID Context)
     base = ctx->Adapter->G17IrqWindows[ctx->Role];
     if (base == NULL)
         return FALSE;
+    if (AgxwIsG18gAdapter(ctx->Adapter)) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(base + 0x20u)) & 0xfu) == 0u)
+            return FALSE;
+        AgxwG17RawRead128(base, &ctx->Low, &ctx->High);
+        return TRUE;
+    }
     if ((READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
          AGXW_G17_I2A_EMPTY) != 0u)
         return FALSE;
@@ -750,8 +851,8 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
         needSync = TRUE;
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
-                                         : Adapter->J813InterruptCount >= 3u)
+    if (AgxwIsSingleAscUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
+                                             : Adapter->J813InterruptCount >= 3u)
     {
         AppleDisplayDirectIrqSilence();
         needSync = TRUE;
@@ -804,13 +905,23 @@ static int AgxwG17RxPop(void *Context, uint32_t Role, uint64_t *Low, uint64_t *H
         {
             PUCHAR base = adapter->G17IrqWindows[Role];
             if (base != NULL &&
-                InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) != 0 &&
-                (READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
-                 AGXW_G17_I2A_EMPTY) == 0u)
+                InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) != 0)
             {
-                *Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
-                *High = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
-                return 1;
+                if (AgxwIsG18gAdapter(adapter))
+                {
+                    if ((READ_REGISTER_ULONG((volatile ULONG *)(base + 0x20u)) & 0xfu) != 0u)
+                    {
+                        AgxwG17RawRead128(base, Low, High);
+                        return 1;
+                    }
+                }
+                else if ((READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+                          AGXW_G17_I2A_EMPTY) == 0u)
+                {
+                    *Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+                    *High = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+                    return 1;
+                }
             }
         }
     }
@@ -1014,7 +1125,9 @@ static int32_t AgxwG17UatWrite(void *Context, const struct agxw_kernel_uat_page 
         return -1;
     dst = (volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
     *dst = Value;
-    if (p != NULL && p->config.is_g15c != 0u)
+    if (p != NULL &&
+        (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u ||
+         p->config.is_g16x != 0u || p->config.m5_graph != 0u))
         AgxwCleanDcachePoc((const VOID *)dst, sizeof(uint64_t));
     return 0;
 }
@@ -1096,18 +1209,64 @@ static int AgxwG17GraphSync(void *Context, const struct agxw_g17_buffer *Buffer)
 
 /* ---- Admission ------------------------------------------------------------------- */
 
+static VOID AgxwG17PopulateBackendConfig(const struct agxw_hardware_profile *Profile,
+                                         struct agxw_g17_boot_config *Config)
+{
+    if (Profile == NULL || Config == NULL)
+        return;
+    Config->is_g15c = (Profile->id == AGXW_PROFILE_J514S)
+                          ? 2u
+                          : (agxw_profile_is_g15(Profile) ? 1u : 0u);
+    Config->is_g14_v27_2 = agxw_profile_is_g14_v27_2(Profile) ? 1u : 0u;
+    Config->is_g16x = agxw_profile_is_g16x(Profile) ? 1u : 0u;
+    Config->is_g18g = agxw_profile_is_g18(Profile) ? 1u : 0u;
+    Config->chip_id = agxw_profile_chip_id(Profile);
+    Config->chip_variant = agxw_profile_chip_variant(Profile);
+    Config->g17p_regs = Profile->id == AGXW_PROFILE_T8140 ? 1u : 0u;
+    Config->board_j704 = Profile->id == AGXW_PROFILE_J704 ? 1u : 0u;
+    Config->m5_graph = (Profile->id == AGXW_PROFILE_T6050_S ||
+                        Profile->id == AGXW_PROFILE_T6050_C ||
+                        Profile->id == AGXW_PROFILE_T6050_D)
+                           ? 1u
+                           : 0u;
+}
+
 static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
 {
     if (P->resources.count != AGXW_G17_RESOURCES)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (P->config.is_g15c != 0u)
+    if (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u ||
+        P->config.is_g16x != 0u)
     {
-        for (uint32_t w = 0; w < 2u; w++)
-            if (P->resources.base[w] != AgxwG15cWindowBase[w] ||
-                P->resources.size[w] != AgxwG15cWindowSize[w])
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
-        /* J516c _CRS indices 2..8: handoff, ttbs, pagetables, shared_l2, text,
-         * data, shared_ro. */
+        BOOLEAN is_g15s_pinned =
+            (P->config.is_g15c == 2u ||
+             (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u));
+        BOOLEAN pinned = (P->config.chip_id == 0u || P->config.chip_id == 0x8103u ||
+                          P->config.chip_id == 0x6031u || is_g15s_pinned);
+        if (pinned)
+        {
+            const uint64_t *wb = P->config.is_g14_v27_2 != 0u
+                                     ? AgxwG14V27WindowBase
+                                     : (is_g15s_pinned ? AgxwG15sWindowBase
+                                                       : AgxwG15cWindowBase);
+            const uint64_t *ws = P->config.is_g14_v27_2 != 0u
+                                     ? AgxwG14V27WindowSize
+                                     : (is_g15s_pinned ? AgxwG15sWindowSize
+                                                       : AgxwG15cWindowSize);
+            for (uint32_t w = 0; w < 2u; w++)
+                if (P->resources.base[w] != wb[w] || P->resources.size[w] != ws[w])
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        else
+        {
+            for (uint32_t w = 0; w < 2u; w++)
+                if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
+                    P->resources.size[w] > (64u << 20) ||
+                    ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        /* Single-ASC unified _CRS indices 2..8: handoff, ttbs, pagetables,
+         * shared_l2, text, data, shared_ro (positional parity across G13/G14/G15/G16). */
         P->config.regions[AGXW_G17_REGION_HANDOFF].physical = P->resources.base[2];
         P->config.regions[AGXW_G17_REGION_HANDOFF].size = P->resources.size[2];
         P->config.regions[AGXW_G17_REGION_TTBS].physical = P->resources.base[3];
@@ -1126,10 +1285,38 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
         P->config.regions[AGXW_G17_REGION_DATA_GFX1].size = 0u;
         return STATUS_SUCCESS;
     }
-    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
-        if (P->resources.base[w] != AgxwG17WindowBase[w] ||
-            P->resources.size[w] != AgxwG17WindowSize[w])
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (P->config.is_g18g != 0u)
+    {
+        for (uint32_t w = 0; w < 3u; w++)
+            if (P->resources.base[w] != AgxwG18WindowBase[w] ||
+                P->resources.size[w] != AgxwG18WindowSize[w])
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (uint32_t e = 0; e < 5u; e++)
+            if (P->g18_extra_base[e] != AgxwG18WindowBase[3u + e] ||
+                P->g18_extra_size[e] != AgxwG18WindowSize[3u + e])
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
+        {
+            P->config.regions[r].physical = P->resources.base[3u + r];
+            P->config.regions[r].size = P->resources.size[3u + r];
+        }
+        return STATUS_SUCCESS;
+    }
+    if (P->config.chip_id == 0u || P->config.chip_id == 0x8142u)
+    {
+        for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
+            if (P->resources.base[w] != AgxwG17WindowBase[w] ||
+                P->resources.size[w] != AgxwG17WindowSize[w])
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    else
+    {
+        for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
+            if (P->resources.base[w] == 0u || P->resources.size[w] == 0u ||
+                P->resources.size[w] > (64u << 20) ||
+                ((P->resources.base[w] | P->resources.size[w]) & 0x3fffu) != 0u)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     /* _CRS order after the windows: handoff, ttbs, pagetables, shared L2,
      * GFX DATA, GFX1 DATA (core validates sizes, alignment and overlap). */
     for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
@@ -1152,6 +1339,12 @@ static NTSTATUS AgxwG17AdmitUnifiedResources(struct agxw_g17_platform *P,
         P->resources.base[i] = Adapter->J813UnifiedResources.gpu[i].start;
         P->resources.size[i] = Adapter->J813UnifiedResources.gpu[i].length;
     }
+    if (Adapter->IsJ804Unified) {
+        for (ULONG e = 0; e < 5u; e++) {
+            P->g18_extra_base[e] = Adapter->J804ExtraResources.windows[e].start;
+            P->g18_extra_size[e] = Adapter->J804ExtraResources.windows[e].length;
+        }
+    }
     P->resources.count = AGXW_UNIFIED_GPU_RESOURCES;
     return AgxwG17FinalizeResources(P);
 }
@@ -1162,6 +1355,7 @@ static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
     DXGK_DEVICE_INFO info;
     PCM_RESOURCE_LIST list;
     uint32_t count = 0;
+    uint32_t extra = 0;
     NTSTATUS status;
 
     if (DxgkSize < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbGetDeviceInformation) ||
@@ -1182,15 +1376,31 @@ static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
             if (d->Type == CmResourceTypeDevicePrivate)
                 continue;
-            /* Memory only: this probe owns no interrupt and no port. */
-            if (d->Type != CmResourceTypeMemory || count >= AGXW_G17_RESOURCES ||
+            if (P->config.is_g18g != 0u && d->Type == CmResourceTypeInterrupt)
+                continue;
+            if (d->Type != CmResourceTypeMemory ||
                 d->u.Memory.Start.QuadPart <= 0 || d->u.Memory.Length == 0u)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
-            P->resources.base[count] = (uint64_t)d->u.Memory.Start.QuadPart;
-            P->resources.size[count] = d->u.Memory.Length;
-            count++;
+            if (count < AGXW_G17_RESOURCES)
+            {
+                P->resources.base[count] = (uint64_t)d->u.Memory.Start.QuadPart;
+                P->resources.size[count] = d->u.Memory.Length;
+                count++;
+            }
+            else if (P->config.is_g18g != 0u && extra < 5u)
+            {
+                P->g18_extra_base[extra] = (uint64_t)d->u.Memory.Start.QuadPart;
+                P->g18_extra_size[extra] = d->u.Memory.Length;
+                extra++;
+            }
+            else
+            {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
         }
     }
+    if (P->config.is_g18g != 0u && extra != 5u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     P->resources.count = count;
     return AgxwG17FinalizeResources(P);
 }
@@ -1198,12 +1408,53 @@ static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
 static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
 {
     PHYSICAL_ADDRESS pa;
-    uint32_t win_count = P->config.is_g15c != 0u ? 2u : AGXW_G17_WINDOWS;
+    BOOLEAN is_j313_pinned = (P->config.is_g14_v27_2 != 0u &&
+                              (P->config.chip_id == 0u || P->config.chip_id == 0x8103u));
+    BOOLEAN is_single_asc =
+        (P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u || P->config.is_g16x != 0u);
+    uint32_t win_count = P->config.is_g18g != 0u
+                             ? AGXW_G18_WINDOWS
+                             : (is_j313_pinned
+                                    ? AGXW_G17_WINDOWS
+                                    : (is_single_asc ? 2u : AGXW_G17_WINDOWS));
 
     for (uint32_t w = 0; w < win_count; w++)
     {
-        uint64_t base = P->config.is_g15c != 0u ? AgxwG15cWindowBase[w] : AgxwG17WindowBase[w];
-        uint64_t size = P->config.is_g15c != 0u ? AgxwG15cWindowSize[w] : AgxwG17WindowSize[w];
+        uint64_t base;
+        uint64_t size;
+        if (P->config.is_g18g != 0u)
+        {
+            base = AgxwG18WindowBase[w];
+            size = AgxwG18WindowSize[w];
+        }
+        else if (is_j313_pinned)
+        {
+            base = AgxwG14V27WindowBase[w];
+            size = AgxwG14V27WindowSize[w];
+        }
+        else if (P->config.is_g15c == 2u ||
+                 (P->config.is_g15c != 0u && P->config.chip_id == 0x6030u))
+        {
+            base = AgxwG15sWindowBase[w];
+            size = AgxwG15sWindowSize[w];
+        }
+        else if (P->config.is_g15c != 0u &&
+                 (P->config.chip_id == 0u || P->config.chip_id == 0x6031u))
+        {
+            base = AgxwG15cWindowBase[w];
+            size = AgxwG15cWindowSize[w];
+        }
+        else if (!is_single_asc &&
+                 (P->config.chip_id == 0u || P->config.chip_id == 0x8142u))
+        {
+            base = AgxwG17WindowBase[w];
+            size = AgxwG17WindowSize[w];
+        }
+        else
+        {
+            base = P->resources.base[w];
+            size = P->resources.size[w];
+        }
         pa.QuadPart = (LONGLONG)base;
         P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)size,
                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -1211,15 +1462,19 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             return STATUS_INSUFFICIENT_RESOURCES;
         P->window_lengths[w] = (SIZE_T)size;
     }
-    /* Linux maps handoff/ttbs/pagetables write-back cacheable and does no
-     * cache maintenance: the UAT walker is coherent. DATA is never mapped. */
+    /* Map handoff/ttbs/pagetables/shared_l2: WB cacheable on coherent G17/G15C,
+     * Write-Combine on non-coherent J313 (T8103) so CPU reads of firmware-written
+     * HANDOFF_MAGIC_FW and PAGETABLES L1[2] never hit stale cache lines. */
     for (uint32_t r = AGXW_G17_REGION_HANDOFF; r <= AGXW_G17_REGION_SHARED_L2; r++)
     {
         struct agxw_g17_memory_region *g = &P->config.regions[r];
         if (g->size == 0u || g->size > (16u << 20))
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         pa.QuadPart = (LONGLONG)g->physical;
-        g->cpu = (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size, PAGE_READWRITE);
+        g->cpu = (P->config.is_g14_v27_2 != 0u)
+                     ? (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size,
+                                                 PAGE_READWRITE | PAGE_WRITECOMBINE)
+                     : (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size, PAGE_READWRITE);
         if (g->cpu == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1232,14 +1487,36 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         PAGE_READONLY | PAGE_NOCACHE);
     if (P->gfx_data_view == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (P->config.is_g15c != 0u && P->config.g15c_shared_ro.physical != 0u &&
+    if ((P->config.is_g15c != 0u || P->config.is_g14_v27_2 != 0u ||
+         P->config.is_g16x != 0u) &&
+        P->config.g15c_shared_ro.physical != 0u &&
         P->config.g15c_shared_ro.size != 0u && P->config.g15c_shared_ro.size <= (16u << 20))
     {
         pa.QuadPart = (LONGLONG)P->config.g15c_shared_ro.physical;
         P->config.g15c_shared_ro.cpu = (uint8_t *)MmMapIoSpaceEx(
             pa, (SIZE_T)P->config.g15c_shared_ro.size, PAGE_READONLY | PAGE_NOCACHE);
     }
-    if (P->config.is_g15c == 0u && (P->job_armed || P->pmc_floor != 0u))
+    /* macOS 27.2 vs 27.3 detection: briefly map gfx-text read-only whenever
+     * supplied to inspect the +0x200 image-info header RTKit version
+     * (3514.41 vs 3514.60+). */
+    if (P->config.g15c_text.physical != 0u &&
+        P->config.g15c_text.size >= 0x210u && P->config.g15c_text.size <= (16u << 20))
+    {
+        uint8_t *text_view;
+        pa.QuadPart = (LONGLONG)P->config.g15c_text.physical;
+        text_view = (uint8_t *)MmMapIoSpaceEx(
+            pa, (SIZE_T)P->config.g15c_text.size, PAGE_READONLY | PAGE_NOCACHE);
+        if (text_view != NULL)
+        {
+            P->config.fw_v27_3 =
+                agxw_g17_fw_text_is_v27_3(text_view, P->config.g15c_text.size);
+            MmUnmapIoSpace(text_view, (SIZE_T)P->config.g15c_text.size);
+        }
+    }
+    if (P->config.is_g15c == 0u && P->config.is_g14_v27_2 == 0u &&
+        P->config.is_g16x == 0u && P->config.is_g18g == 0u &&
+        (P->config.chip_id == 0u || P->config.chip_id == 0x8142u) &&
+        (P->job_armed || P->pmc_floor != 0u))
     {
         /* Inside Aura's /arm-io passthrough (0x210000000..0x600000000). */
         pa.QuadPart = (LONGLONG)AGXW_G17_PMC_VOTERS_PA;
@@ -1489,6 +1766,12 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     /* Every wait's figures on success as well as on expiry. */
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    if (P->boot.roles[0].crashed != 0u)
+    {
+        RtlInitUnicodeString(&name, L"AgxwReportLog");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
+                            sizeof(P->boot.report_log));
+    }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -1510,6 +1793,24 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
                         sizeof(P->boot.trace));
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    if (Step == 3u)
+    {
+        /* Reset prior-boot fault scalars when a clean GPU boot begins so stale
+         * faults from earlier boots never masquerade as current-boot faults. */
+        static const PCWSTR kClearFaultScalars[] = {
+            L"AgxwFaultInfoLo", L"AgxwFaultInfoHi",
+            L"AgxwFaultAddrLo", L"AgxwFaultAddrHi",
+            L"AgxwFaultGen",    L"AgxwFaultGeom",
+            L"AgxwFaultSlotMeta",
+            L"AgxwJobResult",
+        };
+        ULONG zero = 0u;
+        for (ULONG ci = 0u; ci < RTL_NUMBER_OF(kClearFaultScalars); ci++)
+        {
+            RtlInitUnicodeString(&name, kClearFaultScalars[ci]);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
+        }
+    }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -1892,7 +2193,8 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwFaultAddrHi");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrHi, sizeof(fAddrHi));
     }
-    if (P->job != NULL && P->job->faulted)
+    if (P->job != NULL &&
+        (P->job->faulted || *(const uint32_t *)P->job->word_scan_buf == 0x4644564du))
     {
         ULONG fGen = P->job->submitted_generation != 0u ? P->job->submitted_generation
                                                         : P->job->generation;
@@ -1909,7 +2211,7 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         if (*(const uint32_t *)P->job->word_scan_buf == 0x4644564du)
         {
             RtlInitUnicodeString(&name, L"AgxwFaultVdm");
-            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 2048u);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 4096u);
         }
     }
     if (P->job != NULL && P->job->generation_count != 0u)
@@ -1955,13 +2257,44 @@ static int AgxwG17ServicedPause(struct agxw_g17_platform *P, ULONG Ms)
 /* AGXW_START_MODE_G17_RENDER (checkpoint 2): the probe's admission, mapping
  * and startup, but the session is kept on the adapter for the WDDM paths.
  * Nothing is freed after the first firmware-visible allocation. */
+#if APPLE_DISPLAY_DIRECT_SESSION
+uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p;
+
+    if (Adapter == NULL || Adapter->G17Session == NULL)
+        return ASI_DCP_PROTO_OVERRIDE_NONE;
+    p = Adapter->G17Session;
+    if (p->config.fw_v27_3 != 0u)
+        return ASI_DCP_PROTO_OVERRIDE_V27_3;
+    if (p->config.is_g18g != 0u)
+    {
+        if (p->config.regions[AGXW_G17_REGION_DATA_GFX].size ==
+            AGXW_G18_DATA_SIZE_GFX_26C62)
+            return ASI_DCP_PROTO_OVERRIDE_V27_3;
+        return ASI_DCP_PROTO_OVERRIDE_NONE;
+    }
+    if (p->config.is_g15c == 0u && p->config.is_g14_v27_2 == 0u &&
+        p->config.is_g16x == 0u)
+    {
+        if (agxw_g17_profile_is_26c62(p->boot.profile))
+            return ASI_DCP_PROTO_OVERRIDE_V27_3;
+        if (p->boot.profile == AGXW_G17_PROFILE_26B123 ||
+            p->boot.profile == AGXW_G17_PROFILE_J704_26B123)
+            return ASI_DCP_PROTO_OVERRIDE_V27_2;
+    }
+    return ASI_DCP_PROTO_OVERRIDE_NONE;
+}
+#endif
+
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
 {
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
         AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
-        NULL,           NULL,          AgxwG17CleanPoc};
+        NULL,           NULL,          AgxwG17CleanPoc, AgxwG17Read128,
+        AgxwG17Write128};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -1972,14 +2305,17 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         return STATUS_INVALID_PARAMETER;
     if (Adapter->G17Session != NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)))
+    if (!agxw_profile_is_unified(AgxwHardwareProfile(Adapter)))
         return STATUS_NOT_SUPPORTED;
+    g_AgxwG17PaLimit = (AgxwHardwareProfile(Adapter)->uat.oas != 0u)
+                           ? ((UINT64_C(1) << AgxwHardwareProfile(Adapter)->uat.oas) - 1u)
+                           : ((UINT64_C(1) << 42) - 1u);
     p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
                                                     AGXW_G17_TAG);
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->adapter = Adapter;
-    p->config.is_g15c = AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ? 1u : 0u;
+    AgxwG17PopulateBackendConfig(AgxwHardwareProfile(Adapter), &p->config);
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -1999,8 +2335,14 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * Overridable via driver-key DWORD AgxwPmcFloor (0 = off, 1 = on).
      * T6031 (J516c) has no T8142 PMC voter window; keep pmc_floor = 0. */
     AgxwG17PersistLive(p, 1u);
-    p->pmc_floor = p->config.is_g15c != 0u ? 0u : 1u;
-    if (p->config.is_g15c == 0u &&
+    p->pmc_floor = (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u ||
+                    p->config.is_g16x != 0u || p->config.is_g18g != 0u ||
+                    (p->config.chip_id != 0u && p->config.chip_id != 0x8142u))
+                       ? 0u
+                       : 1u;
+    if (p->config.is_g15c == 0u && p->config.is_g14_v27_2 == 0u &&
+        p->config.is_g16x == 0u && p->config.is_g18g == 0u &&
+        (p->config.chip_id == 0u || p->config.chip_id == 0x8142u) &&
         AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         p->pmc_floor = value != 0u;
     status = AgxwG17Map(p);
@@ -2020,8 +2362,14 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         Adapter->G17IrqRings = rings;
-        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] = p->windows[AGXW_G17_WINDOW_GFX];
-        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] = p->windows[AGXW_G17_WINDOW_GFX1];
+        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] =
+            p->config.is_g18g != 0u ? p->windows[AGXW_G18_WINDOW_MBOX_GFX]
+                                    : p->windows[AGXW_G17_WINDOW_GFX];
+        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] =
+            AgxwIsSingleAscUnifiedOwner(Adapter)
+                ? NULL
+                : (p->config.is_g18g != 0u ? p->windows[AGXW_G18_WINDOW_MBOX_GFX1]
+                                           : p->windows[AGXW_G17_WINDOW_GFX1]);
         (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
         __dsb(_ARM64_BARRIER_SY);
     }
@@ -2138,7 +2486,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
         AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
-        NULL,           NULL,          AgxwG17CleanPoc};
+        NULL,           NULL,          AgxwG17CleanPoc, AgxwG17Read128,
+        AgxwG17Write128};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -2154,7 +2503,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     status = AgxwSelectHardwareProfile(Adapter);
     if (!NT_SUCCESS(status))
         return status;
-    if (AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813)
+    if (!agxw_profile_is_agx3_dual(AgxwHardwareProfile(Adapter)) &&
+        !agxw_profile_is_g18(AgxwHardwareProfile(Adapter)))
         return STATUS_NOT_SUPPORTED;
 
     p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
@@ -2162,6 +2512,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     p->adapter = Adapter;
+    AgxwG17PopulateBackendConfig(AgxwHardwareProfile(Adapter), &p->config);
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -2308,7 +2659,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         }
         /* Items 48-50: after any stop, the read-only register snapshot (G15C only;
          * G17+ GFX1 idle power-gating can clock-gate SGX +0x21168 and SError). */
-        if (p->boot.faulted && p->boot.config.is_g15c != 0u)
+        if (p->boot.faulted &&
+            (p->boot.config.is_g15c != 0u || p->boot.config.is_g14_v27_2 != 0u))
             agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
         AgxwG17PersistJob(Adapter, p, jobResult);
         /* The image is evidence either way: on a failure past publication it is
@@ -2447,8 +2799,10 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
      * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
      * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if ((p->boot.config.is_g15c != 0u &&
+         (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot))) ||
+        (p->boot.config.is_g14_v27_2 != 0u &&
+         (p->boot.faulted || agxw_g14_v27_2_boot_has_fault_snapshot(&p->boot))))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
@@ -2492,6 +2846,12 @@ PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter)
     return p != NULL ? &p->render : NULL;
 }
 
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)PlatformContext;
+    return p != NULL ? p->adapter : NULL;
+}
+
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
@@ -2526,7 +2886,8 @@ VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter)
         return;
     KeInitializeSpinLock(&w->lock);
     w->adapter = Adapter;
-    if (p->config.is_g15c != 0u)
+    if (p->config.is_g15c != 0u || p->config.is_g14_v27_2 != 0u ||
+        p->config.is_g16x != 0u || p->config.is_g18g != 0u)
     {
         w->status = STATUS_SUCCESS;
         KeMemoryBarrier();
@@ -2662,8 +3023,10 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
         return;
     if (Job != NULL)
         p->job = Job;
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if ((p->boot.config.is_g15c != 0u &&
+         (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot))) ||
+        (p->boot.config.is_g14_v27_2 != 0u &&
+         (p->boot.faulted || agxw_g14_v27_2_boot_has_fault_snapshot(&p->boot))))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);

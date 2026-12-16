@@ -105,8 +105,14 @@ MSI programming. The Control/DART model separately covers 26 scenarios.
 and deterministic-artifact checks for all three `.sys` images, the library,
 the Wi-Fi control utility, and their mandatory PE validation receipts.
 
-The WDF bus and PnP lifecycle remain unexecuted. Mu must publish the exclusive
-ownership handoff before this driver can bind. General suspend/resume, reusable
-radio epochs and recovery of quarantined allocations are not implemented.
-Do not install this source build on a generic PCI N1 root or describe the model
-as evidence of Windows wireless operation.
+The bus runs on J815 (T8142, Windows 11 ARM64 26100) and brings up both radios.
+Mu must publish the exclusive ownership handoff before this driver can bind.
+When a radio asks for it, the bus restarts itself and reloads the chip, once
+per start and at most three times per hour. A radio asks when it is started a
+second time in one firmware load (a driver restart or update, or disabling and
+enabling the device). On J815 restarting the Wi-Fi device reloaded the chip and
+Wi-Fi was back online 11.5 s later, with Bluetooth reloaded alongside it.
+Reloading after a firmware fault is not proven: on J815 a fault injected into
+Wi-Fi (`AppleCentauriWifiTestFaultV1`) hung the machine during the reload, with
+no bugcheck. Suspend/resume and recovery of quarantined allocations are not
+implemented. Do not install this build on a generic PCI N1 root.

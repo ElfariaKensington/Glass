@@ -515,16 +515,20 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
-                                       Info->Pitch)
+                                       Info->Pitch) &&
+        !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
+                                     Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
-        /* J813 / J815 / J516c gate 6: board native framebuffer. */
+        /* J813 / J815 / J516c / J313 gate 6: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j815_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
-                                          Info->Pitch)))
+                                          Info->Pitch) ||
+              asi_disp_fb_is_j313_native(Info->Width, Info->Height,
+                                         Info->Pitch)))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2004,18 +2008,30 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
          * guessed address: m1n1 retained the same physically contiguous
          * framebuffer at the same DVA in DCP SID5 and DISP0 SID0. Accept
          * exactly one common run large enough for the pinned mode. */
-        Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
-            &Device->DcpPlatform, ASI_DISP_J414S_FB_SIZE,
-            &RetainedPhysical, &RetainedDva, &RetainedLength);
-        Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
-        Device->StartTelemetry.retained_device_address = RetainedDva;
-        Device->StartTelemetry.retained_mapped_length = RetainedLength;
+        {
+            BOOLEAN IsT6000 = Device->DcpPlatform.DcpDart.IsT6000;
+            uint64_t MinFbSize = IsT6000
+                                     ? ((uint64_t)ASI_DISP_J516C_STRIDE *
+                                        ASI_DISP_J516C_HEIGHT)
+                                     : ASI_DISP_J414S_FB_SIZE;
+            Status = AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+                &Device->DcpPlatform, MinFbSize,
+                &RetainedPhysical, &RetainedDva, &RetainedLength);
+            Device->StartTelemetry.retained_discovery_status = (int32_t)Status;
+            Device->StartTelemetry.retained_device_address = RetainedDva;
+            Device->StartTelemetry.retained_mapped_length = RetainedLength;
+            if (NT_SUCCESS(Status)) {
+                RtlZeroMemory(&Device->PostDisplayInfo,
+                              sizeof(Device->PostDisplayInfo));
+                Device->PostDisplayInfo.Width =
+                    IsT6000 ? ASI_DISP_J516C_WIDTH : ASI_DISP_J414S_WIDTH;
+                Device->PostDisplayInfo.Height =
+                    IsT6000 ? ASI_DISP_J516C_HEIGHT : ASI_DISP_J414S_HEIGHT;
+                Device->PostDisplayInfo.Pitch =
+                    IsT6000 ? ASI_DISP_J516C_STRIDE : ASI_DISP_J414S_STRIDE;
+            }
+        }
         if (NT_SUCCESS(Status)) {
-            RtlZeroMemory(&Device->PostDisplayInfo,
-                          sizeof(Device->PostDisplayInfo));
-            Device->PostDisplayInfo.Width = ASI_DISP_J414S_WIDTH;
-            Device->PostDisplayInfo.Height = ASI_DISP_J414S_HEIGHT;
-            Device->PostDisplayInfo.Pitch = ASI_DISP_J414S_STRIDE;
             Device->PostDisplayInfo.ColorFormat = D3DDDIFMT_A8R8G8B8;
             Device->PostDisplayInfo.PhysicAddress = RetainedPhysical;
             Device->PostDisplayInfo.TargetId = D3DDDI_ID_UNINITIALIZED;
@@ -2430,7 +2446,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoardPre != NULL &&
-            OwnerBoardPre->board_id == ASI_DCP_BOARD_J516C) {
+            (OwnerBoardPre->board_id == ASI_DCP_BOARD_J516C ||
+             OwnerBoardPre->board_id == ASI_DCP_BOARD_J514S)) {
             J516cOwner = TRUE;
         }
 #endif
@@ -2467,14 +2484,24 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * attach the CTA-861 Display P3 + BT.2020 + ST 2084 HDR extension block.
      */
     {
-        uint32_t PanelWidthMm = ASI_DISP_J414S_WIDTH_MM;
-        uint32_t PanelHeightMm = ASI_DISP_J414S_HEIGHT_MM;
+        BOOLEAN Panel16 = asi_disp_fb_is_j516c_native(
+            Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
+            Device->PostDisplayInfo.Pitch);
+        uint32_t PanelWidthMm =
+            Panel16 ? ASI_DISP_J516C_WIDTH_MM : ASI_DISP_J414S_WIDTH_MM;
+        uint32_t PanelHeightMm =
+            Panel16 ? ASI_DISP_J516C_HEIGHT_MM : ASI_DISP_J414S_HEIGHT_MM;
         int EdidRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoard =
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoard != NULL &&
-            OwnerBoard->board_id == ASI_DCP_BOARD_J516C) {
+            (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
+             OwnerBoard->board_id == ASI_DCP_BOARD_J514S)) {
+            PanelWidthMm = OwnerBoard->panel_width_mm;
+            PanelHeightMm = OwnerBoard->panel_height_mm;
+        } else if (OwnerBoard != NULL &&
+                   OwnerBoard->board_id == ASI_DCP_BOARD_J313) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
         } else if (asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
@@ -2482,11 +2509,17 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                                               Device->PostDisplayInfo.Pitch)) {
             PanelWidthMm = ASI_DISP_J815_WIDTH_MM;
             PanelHeightMm = ASI_DISP_J815_HEIGHT_MM;
+        } else if (asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                              Device->PostDisplayInfo.Height,
+                                              Device->PostDisplayInfo.Pitch)) {
+            PanelWidthMm = ASI_DISP_J313_WIDTH_MM;
+            PanelHeightMm = ASI_DISP_J313_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
-         * keeping the J516c 256-byte HDR/P3 EDID alongside the 128-byte base. */
+         * keeping the J516c/J514s 256-byte HDR/P3 EDID alongside the 128-byte base. */
         if (OwnerBoard != NULL &&
-            OwnerBoard->board_id == ASI_DCP_BOARD_J516C &&
+            (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
+             OwnerBoard->board_id == ASI_DCP_BOARD_J514S) &&
             OwnerBoard->panel_peak_nits > OwnerBoard->panel_max_nits) {
             EdidRc = asi_disp_edid_build_hdr_p3(
                 Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
@@ -2522,10 +2555,22 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
         if (
 #if APPLE_DISPLAY_DIRECT_SESSION
-            /* J813 / J815 / J516c gate 6: the raster of its own geometry. */
+            /* J813 / J815 / J516c / J514s / J313 gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
               OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
                  ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
+                 : (OwnerBoard != NULL &&
+                    OwnerBoard->board_id == ASI_DCP_BOARD_J514S)
+                       ? asi_disp_timing_j414s_fixed(RefreshHz,
+                                                     &Device->NativeTiming)
+                 : ((OwnerBoard != NULL &&
+                     OwnerBoard->board_id == ASI_DCP_BOARD_J313) ||
+                    (AppleDisplayDirectOwnerActive() &&
+                     asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                                Device->PostDisplayInfo.Height,
+                                                Device->PostDisplayInfo.Pitch)))
+                       ? asi_disp_timing_j313_fixed(RefreshHz,
+                                                    &Device->NativeTiming)
                  : (AppleDisplayDirectOwnerActive() &&
                     asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
                                                Device->PostDisplayInfo.Height,
@@ -2535,12 +2580,18 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                  : AppleDisplayDirectOwnerActive()
                        ? asi_disp_timing_j813_fixed(RefreshHz,
                                                     &Device->NativeTiming)
+                 : Panel16
+                       ? asi_disp_timing_j516c_fixed(RefreshHz,
+                                                     &Device->NativeTiming)
                        : asi_disp_timing_j414s_fixed(RefreshHz,
                                                      &Device->NativeTiming)) !=
                 ASI_DISP_OK ||
 #else
-            asi_disp_timing_j414s_fixed(RefreshHz,
-                                        &Device->NativeTiming) != ASI_DISP_OK ||
+            (Panel16 ? asi_disp_timing_j516c_fixed(RefreshHz,
+                                                   &Device->NativeTiming)
+                     : asi_disp_timing_j414s_fixed(RefreshHz,
+                                                   &Device->NativeTiming)) !=
+                ASI_DISP_OK ||
 #endif
             asi_disp_fixed_refresh_period_100ns(
                 RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
@@ -3178,7 +3229,9 @@ static NTSTATUS AppleDisplayQueryAdapterInfo(
                 Cursor->CapabilityReady && Cursor->AdmissionOpen) {
                 Caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
                 Caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
-                Caps->PointerCaps.Color = 1;
+                Caps->PointerCaps.Monochrome = 1;
+        Caps->PointerCaps.Color = 1;
+        Caps->PointerCaps.MaskedColor = 1;
             }
         }
         KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
@@ -3505,16 +3558,68 @@ static NTSTATUS AppleDisplayDirectPresentFlip(
 #define AppleDisplayFillDmmSignalInfo AppleDisplayFillSignalInfo
 #endif
 
-static BOOLEAN AppleDisplaySourceModeMatches(
+static volatile LONG g_AppleDisplayActiveSourceWidth = 0;
+static volatile LONG g_AppleDisplayActiveSourceHeight = 0;
+static volatile LONG g_AppleDisplayActiveScaling =
+    (LONG)ASI_DISP_SCALING_IDENTITY;
+
+static BOOLEAN AppleDisplayScaledModesEnabled(
+    const PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL || Device->FrameBuffer.width < 640u ||
+        Device->FrameBuffer.height < 480u) {
+        return FALSE;
+    }
+#if APPLE_DISPLAY_DIRECT_SESSION
+    return AppleDisplayDirectOwnerActive();
+#else
+    return FALSE;
+#endif
+}
+
+static enum asi_disp_scaling AppleDisplayNormalizeScaling(
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling, BOOLEAN IsNative)
+{
+    if (IsNative) {
+        return ASI_DISP_SCALING_IDENTITY;
+    }
+    switch (Scaling) {
+    case D3DKMDT_VPPS_CENTERED:
+        return ASI_DISP_SCALING_CENTERED;
+    case D3DKMDT_VPPS_STRETCHED:
+        return ASI_DISP_SCALING_STRETCHED;
+    case D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX:
+    case D3DKMDT_VPPS_NOTSPECIFIED:
+    case D3DKMDT_VPPS_UNINITIALIZED:
+    default:
+        return ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX;
+    }
+}
+
+static BOOLEAN AppleDisplaySourceModeMatchesForScaling(
     const PAPPLE_DISPLAY_DEVICE Device,
-    const D3DKMDT_VIDPN_SOURCE_MODE *Mode)
+    const D3DKMDT_VIDPN_SOURCE_MODE *Mode,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling)
 {
     const D3DKMDT_GRAPHICS_RENDERING_FORMAT *Format;
+    BOOLEAN SizeOk;
 
-    if (Mode == NULL || Mode->Type != D3DKMDT_RMT_GRAPHICS) {
+    if (Device == NULL || Mode == NULL || Mode->Type != D3DKMDT_RMT_GRAPHICS) {
         return FALSE;
     }
     Format = &Mode->Format.Graphics;
+    if (Format->PrimSurfSize.cx == Device->FrameBuffer.width &&
+        Format->PrimSurfSize.cy == Device->FrameBuffer.height) {
+        SizeOk = TRUE;
+    } else if (AppleDisplayScaledModesEnabled(Device) &&
+               PathScaling != D3DKMDT_VPPS_IDENTITY &&
+               asi_disp_mode_is_supported_for_panel(
+                   Device->FrameBuffer.width, Device->FrameBuffer.height,
+                   Format->PrimSurfSize.cx, Format->PrimSurfSize.cy)) {
+        SizeOk = TRUE;
+    } else {
+        SizeOk = FALSE;
+    }
     /* DMM owns the constraining mode set and can canonicalize the pixel format
      * and color basis independently.  In particular, the live WDDM 2.0 CCD
      * solver supplies A8R8G8B8/sRGB and X8R8G8B8/scRGB representations even
@@ -3526,20 +3631,30 @@ static BOOLEAN AppleDisplaySourceModeMatches(
      * UNINITIALIZED is the legal undetermined color-basis representation.
      * Likewise, DMM may leave Stride zero or choose a larger CPU-copy pitch;
      * neither changes the color/rendering modality. */
-    return Format->PrimSurfSize.cx == Device->FrameBuffer.width &&
-           Format->PrimSurfSize.cy == Device->FrameBuffer.height &&
-           Format->VisibleRegionSize.cx == Device->FrameBuffer.width &&
-           Format->VisibleRegionSize.cy == Device->FrameBuffer.height &&
+    return SizeOk &&
+           Format->VisibleRegionSize.cx == Format->PrimSurfSize.cx &&
+           Format->VisibleRegionSize.cy == Format->PrimSurfSize.cy &&
            (Format->Stride == 0 ||
-            Format->Stride >= Device->FrameBuffer.width * 4) &&
+            Format->Stride >= Format->PrimSurfSize.cx * 4) &&
            (Format->PixelFormat == D3DDDIFMT_A8R8G8B8 ||
             Format->PixelFormat == D3DDDIFMT_X8R8G8B8 ||
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+            Format->PixelFormat == D3DDDIFMT_A8B8G8R8 ||
+#endif
             (g_AppleDisplayHdrEdidValid &&
              Format->PixelFormat == D3DDDIFMT_A2R10G10B10)) &&
            (Format->ColorBasis == D3DKMDT_CB_SCRGB ||
             Format->ColorBasis == D3DKMDT_CB_SRGB ||
             Format->ColorBasis == D3DKMDT_CB_UNINITIALIZED) &&
            Format->PixelValueAccessMode == D3DKMDT_PVAM_DIRECT;
+}
+
+static BOOLEAN AppleDisplaySourceModeMatches(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const D3DKMDT_VIDPN_SOURCE_MODE *Mode)
+{
+    return AppleDisplaySourceModeMatchesForScaling(
+        Device, Mode, D3DKMDT_VPPS_UNPINNED);
 }
 
 static BOOLEAN AppleDisplaySignalInfosEqual(
@@ -3871,11 +3986,15 @@ static VOID AppleDisplayPublishTargetModeCensus(
     }
 }
 
-static NTSTATUS AppleDisplayValidatePath(
-    const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN AllowUnpinned)
+static NTSTATUS AppleDisplayValidatePathForSource(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN AllowUnpinned,
+    BOOLEAN HasSourcePin, UINT SourceWidth, UINT SourceHeight)
 {
     BOOLEAN ScalingOk;
     BOOLEAN RotationOk;
+    BOOLEAN ScaledEnabled;
+    BOOLEAN IsScaledPin;
 
     if (Path == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -3896,8 +4015,18 @@ static NTSTATUS AppleDisplayValidatePath(
         Path->VidPnTargetColorBasis != D3DKMDT_CB_UNINITIALIZED) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
-    ScalingOk = Path->ContentTransformation.Scaling == D3DKMDT_VPPS_IDENTITY ||
+    ScaledEnabled = AppleDisplayScaledModesEnabled(Device);
+    IsScaledPin = (BOOLEAN)(ScaledEnabled && HasSourcePin && Device != NULL &&
+                            (SourceWidth != Device->FrameBuffer.width ||
+                             SourceHeight != Device->FrameBuffer.height));
+    ScalingOk = (!IsScaledPin &&
+                 Path->ContentTransformation.Scaling == D3DKMDT_VPPS_IDENTITY) ||
                 Path->ContentTransformation.Scaling == D3DKMDT_VPPS_CENTERED ||
+                (ScaledEnabled &&
+                 (Path->ContentTransformation.Scaling ==
+                      D3DKMDT_VPPS_STRETCHED ||
+                  Path->ContentTransformation.Scaling ==
+                      D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX)) ||
                 Path->ContentTransformation.Scaling == D3DKMDT_VPPS_NOTSPECIFIED ||
                 Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNINITIALIZED ||
                 (AllowUnpinned && Path->ContentTransformation.Scaling ==
@@ -3916,10 +4045,19 @@ static NTSTATUS AppleDisplayValidatePath(
                : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
 }
 
-static BOOLEAN AppleDisplayPathMatches(
+static NTSTATUS AppleDisplayValidatePath(
+    const PAPPLE_DISPLAY_DEVICE Device,
     const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN AllowUnpinned)
 {
-    return NT_SUCCESS(AppleDisplayValidatePath(Path, AllowUnpinned));
+    return AppleDisplayValidatePathForSource(
+        Device, Path, AllowUnpinned, FALSE, 0u, 0u);
+}
+
+static BOOLEAN AppleDisplayPathMatches(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN AllowUnpinned)
+{
+    return NT_SUCCESS(AppleDisplayValidatePath(Device, Path, AllowUnpinned));
 }
 
 static enum asi_disp_rotation AppleDisplayCoreRotation(
@@ -3940,6 +4078,7 @@ static enum asi_disp_rotation AppleDisplayCoreRotation(
 static NTSTATUS AppleDisplayPinnedModesMatch(
     const PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPN_INTERFACE *VidPnInterface, D3DKMDT_HVIDPN VidPn,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling,
     BOOLEAN *Matches, BOOLEAN *BothPinned)
 {
     D3DKMDT_HVIDPNSOURCEMODESET hSourceModeSet = 0;
@@ -3976,11 +4115,13 @@ static NTSTATUS AppleDisplayPinnedModesMatch(
          * probe never erases the evidence. */
         AppleDisplayWriteDiagValue(
             Device, L"AgxDiagDesiredSrcPinned",
-            AppleDisplaySourceModeMatches(Device, SourceMode) ? 1u : 2u,
+            AppleDisplaySourceModeMatchesForScaling(
+                Device, SourceMode, PathScaling) ? 1u : 2u,
             FALSE);
     }
     if (NT_SUCCESS(Status) && SourceMode != NULL &&
-        !AppleDisplaySourceModeMatches(Device, SourceMode)) {
+        !AppleDisplaySourceModeMatchesForScaling(
+            Device, SourceMode, PathScaling)) {
         Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     if (SourceMode != NULL) {
@@ -4121,6 +4262,7 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
     }
     if (NumPaths == 1) {
         const D3DKMDT_VIDPN_PRESENT_PATH *Path = NULL;
+        D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling = D3DKMDT_VPPS_UNPINNED;
         BOOLEAN ModesMatch = FALSE;
         BOOLEAN BothPinned = FALSE;
 
@@ -4128,8 +4270,9 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
+        PathScaling = Path->ContentTransformation.Scaling;
         pIsSupportedVidPn->IsVidPnSupported =
-            AppleDisplayPathMatches(Path, TRUE);
+            AppleDisplayPathMatches(Device, Path, TRUE);
         Status = TopologyInterface->pfnReleasePathInfo(hTopology, Path);
         if (!NT_SUCCESS(Status)) {
             pIsSupportedVidPn->IsVidPnSupported = FALSE;
@@ -4138,7 +4281,7 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
         if (pIsSupportedVidPn->IsVidPnSupported) {
             Status = AppleDisplayPinnedModesMatch(
                 Device, VidPnInterface, pIsSupportedVidPn->hDesiredVidPn,
-                &ModesMatch, &BothPinned);
+                PathScaling, &ModesMatch, &BothPinned);
             if (!NT_SUCCESS(Status)) {
                 pIsSupportedVidPn->IsVidPnSupported = FALSE;
                 return Status;
@@ -4162,10 +4305,11 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
 
 /* Defined below; RecommendFunctionalVidPn builds and pins the native VidPN from
  * the same source and target modes the cofunctional enumeration publishes. */
-static NTSTATUS AppleDisplayAddSourceModes(
+static NTSTATUS AppleDisplayAddSourceModesForScaling(
     const PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
-    D3DKMDT_HVIDPNSOURCEMODESET hModeSet);
+    D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling);
 static NTSTATUS AppleDisplayAddSingleTargetMode(
     PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
@@ -4174,6 +4318,7 @@ static NTSTATUS AppleDisplaySourceModeSetNeedsRebuild(
     PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
     D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling,
     BOOLEAN *NeedsRebuild);
 static NTSTATUS AppleDisplayTargetModeSetNeedsRebuild(
     PAPPLE_DISPLAY_DEVICE Device,
@@ -4259,6 +4404,11 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     Path->ImportanceOrdinal = D3DKMDT_VPPI_PRIMARY;
     Path->ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
     Path->ContentTransformation.ScalingSupport.Identity = 1;
+    if (AppleDisplayScaledModesEnabled(Device)) {
+        Path->ContentTransformation.ScalingSupport.Centered = 1;
+        Path->ContentTransformation.ScalingSupport.Stretched = 1;
+        Path->ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
+    }
     Path->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
     /* Identity uses the paired content/offset support bits in dxgkrnl's BML
      * contract.  This initializes a newly created non-live path; it is not the
@@ -4290,8 +4440,8 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
         goto Done;
     }
     sourceSetOwned = TRUE;
-    Status = AppleDisplayAddSourceModes(Device, SourceModeSetInterface,
-                                        hSourceModeSet);
+    Status = AppleDisplayAddSourceModesForScaling(
+        Device, SourceModeSetInterface, hSourceModeSet, D3DKMDT_VPPS_UNPINNED);
     if (!NT_SUCCESS(Status)) {
         goto Done;
     }
@@ -4374,10 +4524,10 @@ Done:
     return Status;
 }
 
-static NTSTATUS AppleDisplayAddSourceModes(
-    const PAPPLE_DISPLAY_DEVICE Device,
+static NTSTATUS AppleDisplayAddSourceModePair(
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
-    D3DKMDT_HVIDPNSOURCEMODESET hModeSet)
+    D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    UINT Width, UINT Height, UINT Stride)
 {
     D3DKMDT_VIDPN_SOURCE_MODE *Mode;
     NTSTATUS Status;
@@ -4387,10 +4537,10 @@ static NTSTATUS AppleDisplayAddSourceModes(
         return Status;
     }
     Mode->Type = D3DKMDT_RMT_GRAPHICS;
-    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Device->FrameBuffer.width;
-    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Device->FrameBuffer.height;
+    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
+    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
     Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Device->FrameBuffer.stride;
+    Mode->Format.Graphics.Stride = Stride;
     Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
     Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
     Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -4411,10 +4561,10 @@ static NTSTATUS AppleDisplayAddSourceModes(
         return Status;
     }
     Mode->Type = D3DKMDT_RMT_GRAPHICS;
-    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Device->FrameBuffer.width;
-    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Device->FrameBuffer.height;
+    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
+    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
     Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Device->FrameBuffer.stride;
+    Mode->Format.Graphics.Stride = Stride;
     Mode->Format.Graphics.PixelFormat = D3DDDIFMT_X8R8G8B8;
     Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
     Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -4422,8 +4572,72 @@ static NTSTATUS AppleDisplayAddSourceModes(
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
     if (!NT_SUCCESS(Status)) {
         (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+        return Status;
     }
+
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+    /* Expose D3DDDIFMT_A8B8G8R8 (DXGI_FORMAT_R8G8B8A8_UNORM / _SRGB) for full
+     * WDDM2 callers that query RGBA8 display modes via DXGI GetDisplayModeList.
+     * Added after A8R8G8B8/X8R8G8B8 so RecommendFunctionalVidPn continues to
+     * pin native BGRA32 as the default desktop mode; non-fatal if DMM declines
+     * the additional pixel format. */
+    Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
+    if (NT_SUCCESS(Status)) {
+        Mode->Type = D3DKMDT_RMT_GRAPHICS;
+        Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
+        Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
+        Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
+        Mode->Format.Graphics.Stride = Stride;
+        Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8B8G8R8;
+        Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
+        Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+        Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
+        if (!NT_SUCCESS(Status)) {
+            (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+        }
+    }
+    return STATUS_SUCCESS;
+#else
     return Status;
+#endif
+}
+
+static NTSTATUS AppleDisplayAddSourceModesForScaling(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
+    D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling)
+{
+    NTSTATUS Status;
+
+    /* Native resolution is always added first so RecommendFunctionalVidPn
+     * pins native panel resolution as the default boot mode. */
+    Status = AppleDisplayAddSourceModePair(
+        ModeSetInterface, hModeSet,
+        Device->FrameBuffer.width, Device->FrameBuffer.height,
+        Device->FrameBuffer.stride);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    if (AppleDisplayScaledModesEnabled(Device) &&
+        PathScaling != D3DKMDT_VPPS_IDENTITY) {
+        struct asi_disp_mode_size Modes[ASI_DISP_MAX_SCALED_MODES];
+        uint32_t Count = asi_disp_scaled_modes_for_panel(
+            Device->FrameBuffer.width, Device->FrameBuffer.height,
+            Modes, ASI_DISP_MAX_SCALED_MODES);
+        uint32_t Index;
+
+        for (Index = 1u; Index < Count; Index++) {
+            Status = AppleDisplayAddSourceModePair(
+                ModeSetInterface, hModeSet,
+                Modes[Index].width, Modes[Index].height,
+                Modes[Index].width * 4u);
+            if (!NT_SUCCESS(Status)) {
+                return Status;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AppleDisplayAddSingleTargetMode(
@@ -4493,16 +4707,21 @@ static NTSTATUS AppleDisplaySourceModeSetNeedsRebuild(
     PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
     D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING PathScaling,
     BOOLEAN *NeedsRebuild)
 {
     const D3DKMDT_VIDPN_SOURCE_MODE *Mode = NULL;
     struct apple_display_source_mode_census_v1 Census;
     struct apple_display_source_mode_expectation_v1 Expected;
+    BOOLEAN WantScaled;
+    BOOLEAN HasScaled = FALSE;
     NTSTATUS Status;
 
     if (Device == NULL || ModeSetInterface == NULL || NeedsRebuild == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    WantScaled = (BOOLEAN)(AppleDisplayScaledModesEnabled(Device) &&
+                           PathScaling != D3DKMDT_VPPS_IDENTITY);
     AppleDisplayInitializeSourceModeCensus(&Census);
     RtlZeroMemory(&Expected, sizeof(Expected));
     Expected.graphics_type = (uint32_t)D3DKMDT_RMT_GRAPHICS;
@@ -4532,7 +4751,13 @@ static NTSTATUS AppleDisplaySourceModeSetNeedsRebuild(
         BOOLEAN Matches;
         NTSTATUS ReleaseStatus;
 
-        Matches = AppleDisplaySourceModeMatches(Device, Mode);
+        Matches = AppleDisplaySourceModeMatchesForScaling(
+            Device, Mode, PathScaling);
+        if (Matches && Mode->Type == D3DKMDT_RMT_GRAPHICS &&
+            (Mode->Format.Graphics.PrimSurfSize.cx != Device->FrameBuffer.width ||
+             Mode->Format.Graphics.PrimSurfSize.cy != Device->FrameBuffer.height)) {
+            HasScaled = TRUE;
+        }
         AppleDisplayPackSourceModeFields(Mode, &Fields);
         AppleDisplayRecordSourceModeCensus(
             &Census, &Fields, &Expected, Matches);
@@ -4550,6 +4775,9 @@ static NTSTATUS AppleDisplaySourceModeSetNeedsRebuild(
             return ReleaseStatus;
         }
         if (Status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+            if (WantScaled && !HasScaled) {
+                *NeedsRebuild = TRUE;
+            }
             AppleDisplayPublishSourceModeCensus(Device, &Census);
             return STATUS_SUCCESS;
         }
@@ -4807,12 +5035,16 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
         }
 
         *FailStep = APPLE_DISPLAY_ENUM_STEP_VALIDATE_PATH;
-        Status = AppleDisplayValidatePath(Path, TRUE);
+        Status = AppleDisplayValidatePath(Device, Path, TRUE);
         if (!NT_SUCCESS(Status)) {
             goto ReleasePath;
         }
 
-        /* Source: publish the native cofunctional modes if this path's source
+        BOOLEAN SourcePinned = FALSE;
+        UINT PinnedSourceW = 0u;
+        UINT PinnedSourceH = 0u;
+
+        /* Source: publish the cofunctional modes if this path's source
          * is not the enumeration pivot and has no pinned mode yet. */
         {
             D3DKMDT_HVIDPNSOURCEMODESET hSourceModeSet;
@@ -4832,6 +5064,9 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
             if (NT_SUCCESS(Status)) {
                 if (PinnedMode != NULL) {
                     Diagnostics->SourcePinnedSeen++;
+                    SourcePinned = TRUE;
+                    PinnedSourceW = (UINT)PinnedMode->Format.Graphics.PrimSurfSize.cx;
+                    PinnedSourceH = (UINT)PinnedMode->Format.Graphics.PrimSurfSize.cy;
                 } else {
                     Diagnostics->SourceUnpinnedSeen++;
                 }
@@ -4846,7 +5081,7 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
                 *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_PINNED_QUERY;
                 Status = AppleDisplaySourceModeSetNeedsRebuild(
                     Device, SourceModeSetInterface, hSourceModeSet,
-                    &NeedsRebuild);
+                    Path->ContentTransformation.Scaling, &NeedsRebuild);
                 if (!NT_SUCCESS(Status)) {
                     (VOID)VidPnInterface->pfnReleaseSourceModeSet(
                         pEnumCofuncModality->hConstrainingVidPn,
@@ -4890,8 +5125,9 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
                     goto ReleasePath;
                 }
                 *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_ADD_MODE;
-                Status = AppleDisplayAddSourceModes(Device, NewModeSetInterface,
-                                                    hNewModeSet);
+                Status = AppleDisplayAddSourceModesForScaling(
+                    Device, NewModeSetInterface, hNewModeSet,
+                    Path->ContentTransformation.Scaling);
                 if (NT_SUCCESS(Status)) {
                     *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_ASSIGN;
                     Status = VidPnInterface->pfnAssignSourceModeSet(
@@ -5093,7 +5329,9 @@ TargetModeSetDone:
          * that write non-persisting and unnecessary). */
         {
             D3DKMDT_VIDPN_PRESENT_PATH ModifiedPath = *Path;
-            BOOLEAN SupportFieldsChanged = FALSE;
+            BOOLEAN ScalingSupportChanged = FALSE;
+            BOOLEAN RotationSupportChanged = FALSE;
+            BOOLEAN ScaledEnabled = AppleDisplayScaledModesEnabled(Device);
 
             if (ModifiedPath.ContentTransformation.Scaling ==
                     D3DKMDT_VPPS_UNPINNED &&
@@ -5105,13 +5343,30 @@ TargetModeSetDone:
                 RtlZeroMemory(
                     &ModifiedPath.ContentTransformation.ScalingSupport,
                     sizeof(ModifiedPath.ContentTransformation.ScalingSupport));
-                ModifiedPath.ContentTransformation.ScalingSupport.Identity = 1;
+                if (!ScaledEnabled) {
+                    ModifiedPath.ContentTransformation.ScalingSupport.Identity = 1;
+                } else if (SourcePinned &&
+                           PinnedSourceW == Device->FrameBuffer.width &&
+                           PinnedSourceH == Device->FrameBuffer.height) {
+                    ModifiedPath.ContentTransformation.ScalingSupport.Identity = 1;
+                } else if (SourcePinned) {
+                    ModifiedPath.ContentTransformation.ScalingSupport.Centered = 1;
+                    ModifiedPath.ContentTransformation.ScalingSupport.Stretched = 1;
+                    ModifiedPath.ContentTransformation.ScalingSupport
+                        .AspectRatioCenteredMax = 1;
+                } else {
+                    ModifiedPath.ContentTransformation.ScalingSupport.Identity = 1;
+                    ModifiedPath.ContentTransformation.ScalingSupport.Centered = 1;
+                    ModifiedPath.ContentTransformation.ScalingSupport.Stretched = 1;
+                    ModifiedPath.ContentTransformation.ScalingSupport
+                        .AspectRatioCenteredMax = 1;
+                }
                 Diagnostics->LastScalingSupportAfter =
                     AppleDisplayScalingSupportMask(
                         &ModifiedPath.ContentTransformation.ScalingSupport);
                 if (Diagnostics->LastScalingSupportAfter !=
                     Diagnostics->LastScalingSupportBefore) {
-                    SupportFieldsChanged = TRUE;
+                    ScalingSupportChanged = TRUE;
                 }
             }
             if (ModifiedPath.ContentTransformation.Rotation ==
@@ -5124,36 +5379,6 @@ TargetModeSetDone:
                 RtlZeroMemory(
                     &ModifiedPath.ContentTransformation.RotationSupport,
                     sizeof(ModifiedPath.ContentTransformation.RotationSupport));
-                /* 0.1.205 KERNEL-vs-USER LIVENESS DISTINGUISHER.  Complete matrix
-                 * (all hardware-proven): clear Offset0 (0x1) -> DMM FINALIZES/
-                 * renders but 0x113s if the path is LIVE; keep Offset0 (0x11) ->
-                 * NEVER 0x113 but DMM won't finalize -> black (0.1.204).  So no
-                 * single mask works: convergence needs Offset0 cleared, and that
-                 * is fatal only on a live path.  The hv-stacks show the fatal
-                 * cofunc is ALWAYS the win32k SetVidPnSourceOwner path (a USER
-                 * syscall: KiSystemServiceException -> win32k -> dxgkrnl -> us) on
-                 * the already-committed live path, whereas the BOOT negotiation
-                 * that actually converges+renders (0.1.200) runs in dxgkrnl's
-                 * KERNEL init/PnP context (no user syscall frame).  ExGetPrevious
-                 * Mode() distinguishes them: KernelMode == boot negotiation (non-
-                 * live) -> clear Offset0 (0x1) so DMM finalizes -> render; UserMode
-                 * == win32k re-config (live) -> keep Offset0 (0x11, benign) so we
-                 * never bugcheck.  Scaling stays narrowed to Identity in both. */
-                /* 0.1.207 CORRECT CONTRACT (dxgkrnl public-symbol RE): DMM's
-                 * BmlIsSupportedPathRotation (dxgkrnl 0x245a50) deems a rotation R
-                 * realizable IFF BOTH its content-rotation bit AND its offset-
-                 * rotation bit are set.  For the default un-rotated desktop
-                 * (D3DKMDT_VPPR_IDENTITY) that is bit0 (Identity, content) AND bit4
-                 * (Offset0, offset) -> mask 0x11 is the exact committable response.
-                 * KEEP Offset0 (clearing it => the fatal LIVE-path guard in
-                 * DMMVIDPNPRESENTPATH::SetRotationSupport @0x24888 -> 0x113).  Do
-                 * NOT advertise Rotate90/180/270 (bits1-3) without their Offset90/
-                 * 180/270 (bits5-7): a content bit without its offset bit is
-                 * UNREALIZABLE and DMM rejects the whole set -> black (that was
-                 * 0.1.206's 0x1F).  dxgkrnl SEEDS Offset0 for every WDDM 2.0 path
-                 * and force-re-sets it if a driver omits it, so 0x11 is exactly
-                 * what a correct WDDM 2.0 driver reports for an identity-only
-                 * panel: realizable AND never trips the guard, on any liveness. */
                 ModifiedPath.ContentTransformation.RotationSupport.Identity = 1;
                 ModifiedPath.ContentTransformation.RotationSupport.Offset0 = 1;
                 Diagnostics->LastRotationSupportAfter =
@@ -5161,28 +5386,19 @@ TargetModeSetDone:
                         &ModifiedPath.ContentTransformation.RotationSupport);
                 if (Diagnostics->LastRotationSupportAfter !=
                     Diagnostics->LastRotationSupportBefore) {
-                    SupportFieldsChanged = TRUE;
+                    RotationSupportChanged = TRUE;
                 }
             }
-            /* Publish only an actual support change.  pfnUpdatePathSupportInfo
-             * mutates the constraining VidPN even when the support bytes are
-             * unchanged.  Hardware telemetry on 0.1.268 proved that repeatedly
-             * writing the already-stable 0x1/0x11 masks restarted BML on every
-             * pivot (718 successful enums, 572 no-op updates), after a valid
-             * CommitVidPn and visibility-on had already succeeded.  Initial
-             * determination still calls the setter whenever either incoming
-             * mask differs; a fixed-point enumeration is now read-only. */
-            /* PathEverLive gate, finally wired (2026-08-19). AppleDisplay.h
-             * documents pfnUpdatePathSupportInfo as FATAL once the path is
-             * live -- dxgkrnl bugchecks 0x113/0x1c on any call to a live path
-             * -- and names PathEverLive as the gate that fixes it. The flag
-             * was written in three places and READ NOWHERE, so the only thing
-             * standing between us and that bugcheck was the "did the mask
-             * actually change" check, which this file's own comment at ~3999
-             * records DMM defeating by presenting 0x3 on some pivots and 0x1
-             * on others. Exclusive fullscreen is exactly the live-path
-             * re-enumeration this guards. */
-            if (SupportFieldsChanged && !Device->PathEverLive) {
+            /* Publish only an actual support change. When PathEverLive is TRUE,
+             * never mutate RotationSupport (guarding DMM's live Offset0 rule),
+             * while still updating realizable ScalingSupport on unpinned
+             * candidate VidPNs so Display Settings and fullscreen apps can
+             * select scaled modes. */
+            if ((!Device->PathEverLive &&
+                 (ScalingSupportChanged || RotationSupportChanged)) ||
+                (ScaledEnabled && ScalingSupportChanged &&
+                 !RotationSupportChanged &&
+                 ModifiedPath.ContentTransformation.RotationSupport.Offset0 != 0)) {
                 *FailStep = APPLE_DISPLAY_ENUM_STEP_PATH_UPDATE;
                 Diagnostics->PathUpdates++;
                 Status = TopologyInterface->pfnUpdatePathSupportInfo(
@@ -5279,8 +5495,18 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
             Device->FullscreenPresentPending = FALSE;
             InterlockedExchange(&Device->CurrentRotation,
                                 (LONG)D3DKMDT_VPPR_IDENTITY);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceWidth, 0);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceHeight, 0);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
+                                      (LONG)ASI_DISP_SCALING_IDENTITY);
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (NT_SUCCESS(Status) && AppleDisplayDirectOwnerActive()) {
+            AppleDisplayDirectOwnerSetActiveSourceMode(
+                0u, 0u, (uint8_t)ASI_DISP_SCALING_IDENTITY);
+        }
+#endif
         return Status;
     }
     if (NumPaths != 1) {
@@ -5299,11 +5525,17 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
     if (!NT_SUCCESS(Status)) {
         goto ReleaseSourceModeSet;
     }
+    UINT CommittedSrcW = Device->FrameBuffer.width;
+    UINT CommittedSrcH = Device->FrameBuffer.height;
+    enum asi_disp_scaling CommittedScaling = ASI_DISP_SCALING_IDENTITY;
+
     if (PinnedSourceMode == NULL ||
         !AppleDisplaySourceModeMatches(Device, PinnedSourceMode)) {
         Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         goto ReleasePinnedSourceMode;
     }
+    CommittedSrcW = (UINT)PinnedSourceMode->Format.Graphics.PrimSurfSize.cx;
+    CommittedSrcH = (UINT)PinnedSourceMode->Format.Graphics.PrimSurfSize.cy;
 
     Status = VidPnInterface->pfnAcquireTargetModeSet(
         pCommitVidPn->hFunctionalVidPn,
@@ -5329,10 +5561,20 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
     if (!NT_SUCCESS(Status)) {
         goto ReleasePinnedTargetMode;
     }
-    Status = AppleDisplayValidatePath(Path, FALSE);
+    Status = AppleDisplayValidatePathForSource(
+        Device, Path, FALSE, TRUE, CommittedSrcW, CommittedSrcH);
     if (!NT_SUCCESS(Status)) {
         goto ReleasePath;
     }
+    if (!AppleDisplaySourceModeMatchesForScaling(
+            Device, PinnedSourceMode, Path->ContentTransformation.Scaling)) {
+        Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        goto ReleasePath;
+    }
+    CommittedScaling = AppleDisplayNormalizeScaling(
+        Path->ContentTransformation.Scaling,
+        (BOOLEAN)(CommittedSrcW == Device->FrameBuffer.width &&
+                  CommittedSrcH == Device->FrameBuffer.height));
     Rotation = Path->ContentTransformation.Rotation;
     if (Rotation == D3DKMDT_VPPR_NOTSPECIFIED ||
         Rotation == D3DKMDT_VPPR_UNINITIALIZED) {
@@ -5382,6 +5624,7 @@ ReleaseSourceModeSet:
         Status = ReleaseStatus;
     }
     if (NT_SUCCESS(Status)) {
+        BOOLEAN DidWakePanel = FALSE;
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         /* The pinned modes and path validated above: dxgkrnl will now treat
          * source0/target0 as a LIVE committed path, so the cofunc rotation
@@ -5401,14 +5644,37 @@ ReleaseSourceModeSet:
         } else {
             Device->CommittedSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
             InterlockedExchange(&Device->CurrentRotation, (LONG)Rotation);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceWidth,
+                                      (LONG)CommittedSrcW);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceHeight,
+                                      (LONG)CommittedSrcH);
+            (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
+                                      (LONG)CommittedScaling);
             Device->Committed = TRUE;
             Device->HasEverCommitted = TRUE;
             /* The first frame (and every new orientation below) must rebuild
              * the complete physical image; move/dirty deltas describe the
              * old orientation and are not sufficient by themselves. */
             Device->FullscreenPresentPending = TRUE;
+#if APPLE_DISPLAY_DIRECT_SESSION
+            if (Device->BlankedForTopologyRelease &&
+                AppleDisplayDirectOwnerActive()) {
+                Device->BlankedForTopologyRelease = FALSE;
+                (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+                DidWakePanel = TRUE;
+            }
+#endif
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (NT_SUCCESS(Status) && AppleDisplayDirectOwnerActive()) {
+            AppleDisplayDirectOwnerSetActiveSourceMode(
+                CommittedSrcW, CommittedSrcH, (uint8_t)CommittedScaling);
+        }
+        if (DidWakePanel && AppleDisplayDirectOwnerActive()) {
+            AppleDisplayDirectOwnerDeliverPending();
+        }
+#endif
     }
     return Status;
 }
@@ -5425,8 +5691,17 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
         return STATUS_INVALID_PARAMETER;
     }
     Path = &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
+    UINT ActiveSrcW = (UINT)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceWidth, 0, 0);
+    UINT ActiveSrcH = (UINT)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceHeight, 0, 0);
+    if (ActiveSrcW == 0u || ActiveSrcH == 0u) {
+        ActiveSrcW = Device->FrameBuffer.width;
+        ActiveSrcH = Device->FrameBuffer.height;
+    }
     {
-        NTSTATUS Status = AppleDisplayValidatePath(Path, FALSE);
+        NTSTATUS Status = AppleDisplayValidatePathForSource(
+            Device, Path, FALSE, TRUE, ActiveSrcW, ActiveSrcH);
 
         if (!NT_SUCCESS(Status)) {
             return Status;
@@ -5438,6 +5713,10 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    enum asi_disp_scaling UpdatedScaling = AppleDisplayNormalizeScaling(
+        Path->ContentTransformation.Scaling,
+        (BOOLEAN)(ActiveSrcW == Device->FrameBuffer.width &&
+                  ActiveSrcH == Device->FrameBuffer.height));
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!Device->Started || !Device->Committed) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
@@ -5451,8 +5730,16 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
         InterlockedExchange(&Device->CurrentRotation,
                             (LONG)Path->ContentTransformation.Rotation);
     }
+    (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
+                              (LONG)UpdatedScaling);
     Device->FullscreenPresentPending = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (AppleDisplayDirectOwnerActive()) {
+        AppleDisplayDirectOwnerSetActiveSourceMode(
+            ActiveSrcW, ActiveSrcH, (uint8_t)UpdatedScaling);
+    }
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -5903,6 +6190,8 @@ static NTSTATUS AppleDisplayQueryVidPnHWCapability(
          * seeds Offset0), but advertising 0 here removes the last rotation signal
          * so no code path can reintroduce it. */
         pVidPnHWCaps->VidPnHWCaps.DriverRotation = 0;
+        pVidPnHWCaps->VidPnHWCaps.DriverScaling =
+            AppleDisplayScaledModesEnabled(Device) ? 1 : 0;
         /* KMDOD presents BGRA scanout while the monitor mode is sRGB and the
          * VidPN source/target path is scRGB.  Both Microsoft's display-only
          * samples and the proven UTM/Neptune implementation advertise this
@@ -6535,6 +6824,36 @@ BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context)
     return Device->DcpPlatform.Rtkit.PanelPowered != FALSE;
 }
 
+BOOLEAN AppleDisplayLibraryIsCommitted(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    return (Device != NULL && Device->Committed) ? TRUE : FALSE;
+}
+
+VOID AppleDisplayLibraryBlankForTopologyRelease(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    BOOLEAN DidBlank = FALSE;
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (Device->Started && !Device->Committed && !Device->BlankedForTopologyRelease) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (AppleDisplayDirectOwnerActive()) {
+            (VOID)AppleDisplayDirectOwnerSetPanelPower(FALSE);
+            Device->BlankedForTopologyRelease = TRUE;
+            DidBlank = TRUE;
+        }
+#endif
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (DidBlank && AppleDisplayDirectOwnerActive()) {
+        AppleDisplayDirectOwnerDeliverPending();
+    }
+#endif
+}
+
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)
 {
     AppleDisplayResetDevice(Context);
@@ -6733,5 +7052,27 @@ VOID AppleDisplayLibraryQuiesceChildConnect(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
     AppleDisplayQuiesceChildConnect(Device);
+}
+
+VOID AppleDisplayLibraryGetActiveSourceMode(
+    _In_ const VOID *Context, _Out_ UINT *Width, _Out_ UINT *Height)
+{
+    const APPLE_DISPLAY_DEVICE *Device =
+        (const APPLE_DISPLAY_DEVICE *)AppleDisplayFromContext((PVOID)Context);
+    UINT ActiveW = (UINT)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceWidth, 0, 0);
+    UINT ActiveH = (UINT)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceHeight, 0, 0);
+
+    if (Width != NULL) {
+        *Width = (ActiveW != 0u)
+                     ? ActiveW
+                     : (Device != NULL ? Device->FrameBuffer.width : 0u);
+    }
+    if (Height != NULL) {
+        *Height = (ActiveH != 0u)
+                      ? ActiveH
+                      : (Device != NULL ? Device->FrameBuffer.height : 0u);
+    }
 }
 #endif

@@ -24,6 +24,7 @@
 #include "triton.h"
 #include "tritonDxgi.h"
 #include "tritonFirstDraw.h"
+#include "agxw_contract.h"
 #include "tritonPresent.h"
 #include "triton_log.h"
 
@@ -350,6 +351,37 @@ tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
         goto done;
     }
 
+    if (src->IsPresentable && pD->KTCallbacks.pfnEscapeCb != NULL &&
+        pD->pAdapter != NULL && pD->pAdapter->hRTAdapter.handle != NULL) {
+        struct {
+            struct agxw_escape_header hdr;
+            struct agxw_g13_present_fb fb;
+        } blob;
+        D3DDDICB_ESCAPE esc;
+        HRESULT esc_hr;
+
+        memset(&blob, 0, sizeof(blob));
+        blob.hdr.magic = AGXW_ESCAPE_MAGIC;
+        blob.hdr.version = AGXW_ESCAPE_VERSION;
+        blob.hdr.op = AGXW_ESC_G13_PRESENT_FB;
+        blob.hdr.payload_size = sizeof(blob.fb);
+        blob.fb.user_va = (uint64_t)(uintptr_t)mapped.pData;
+        blob.fb.width = src->Width;
+        blob.fb.height = src->Height;
+        blob.fb.row_pitch = mapped.RowPitch;
+        blob.fb.allocation = (uint32_t)src->hKMAllocation;
+        memset(&esc, 0, sizeof(esc));
+        esc.hDevice = pD->hRTDevice.handle;
+        esc.pPrivateDriverData = &blob;
+        esc.PrivateDriverDataSize = sizeof(blob);
+        esc_hr = pD->KTCallbacks.pfnEscapeCb(
+            pD->pAdapter->hRTAdapter.handle, &esc);
+        if (SUCCEEDED(esc_hr) && blob.hdr.status == 0) {
+            hr = S_OK;
+            goto done;
+        }
+    }
+
     lock.hAllocation = src->hKMAllocation;
     TR_LOG("present: Lock2 begin allocation=%u",
            (unsigned)src->hKMAllocation);
@@ -634,10 +666,11 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout) {
+    if ((src->IsLinearScanout || (pD->GpuGeneration == 13u && !src->UsesCpuPresentCopy)) &&
+        (pD->GpuGeneration >= 15u || pD->GpuGeneration == 13u)) {
         *stage = FD_P_PUBLISH_DIRECT;
         hr = tritonPresentPublishDirect(pD);
-    } else {
+    } else if (!src->UsesCpuPresentCopy) {
         *stage = FD_P_FLUSH_WAIT;
         hr = tritonPresentFlushAndWait(pD);
     }
@@ -1291,8 +1324,13 @@ tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
         *stage = FD_P_CPU_COPY;
         hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
         if (SUCCEEDED(hr)) {
-            *stage = FD_P_PUBLISH_DIRECT;
-            hr = tritonPresentPublishDirect(pD);
+            if (pD->GpuGeneration >= 15u || pD->GpuGeneration == 13u) {
+                *stage = FD_P_PUBLISH_DIRECT;
+                hr = tritonPresentPublishDirect(pD);
+            } else {
+                *stage = FD_P_FLUSH_WAIT;
+                hr = tritonPresentFlushAndWait(pD);
+            }
         }
         if (FAILED(hr))
             goto Done;

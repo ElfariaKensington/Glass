@@ -15,13 +15,17 @@
 
 #define APPLE_NVME_MAILBOX_OFFSET       0x8000u
 #define APPLE_NVME_MAILBOX_REQUIRED     0x8840u
+#define APPLE_NVME_POSTOFFICE_MIN_SIZE  0x80u
+#define APPLE_NVME_T8152_CPU_REQUIRED   0x100u
 #define APPLE_NVME_NVME_REQUIRED        0x28124u
+#define APPLE_NVME_T8152_NVME_REQUIRED  0x28140u
 /* Mu publishes reg[9] from an ASC wrapper v6 `nvme-secure-bar` node as the
  * fourth ACPI memory range.  Require the complete firmware-described BAR so
  * a truncated resource can never be mistaken for this hardware contract. */
 #define APPLE_NVME_NVME_CTRL_REQUIRED   0x10000u
 #define APPLE_NVME_SART_V02_REQUIRED    0x80u
 #define APPLE_NVME_SART_V3_REQUIRED     0xc0u
+#define APPLE_NVME_SART_V4_REQUIRED     0x100u
 #define APPLE_NVME_PMGR_RESET_REQUIRED  0x4u
 /* One 4 KiB page covers every pmgr_east ANS domain word: the block base is
  * page-aligned and the largest offset in ntasi_ans_pmgr_power_sequence[] is
@@ -73,6 +77,7 @@ enum apple_nvme_profile {
     AppleNvmeProfileT8015Sart0,
     AppleNvmeProfileModernSart2,
     AppleNvmeProfileModernSart3,
+    AppleNvmeProfileModernSart4,
 };
 
 /*
@@ -124,13 +129,16 @@ typedef struct _APPLE_NVME_DMA_POOL {
 typedef struct _APPLE_NVME_ADAPTER {
     PUCHAR CpuBase;
     PUCHAR MailboxBase;
+    PUCHAR MailboxMappingBase;
     PUCHAR NvmeBase;
     PUCHAR NvmeCtrlBase;
     PUCHAR SartBase;
     PUCHAR PmgrPowerBase[APPLE_NVME_PMGR_DOMAIN_COUNT];
     /* Physical addresses, retained so bring-up can validate them pre-write. */
     ULONGLONG PmgrPowerPhysical[APPLE_NVME_PMGR_DOMAIN_COUNT];
+    ULONGLONG MailboxAperturePhysical;
     ULONG CpuLength;
+    ULONG MailboxLength;
     ULONG NvmeLength;
     ULONG NvmeCtrlLength;
     ULONG SartLength;
@@ -274,6 +282,9 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     PUCHAR PmgrPageBase;
     ULONGLONG PmgrPagePhysical;
+    PUCHAR PmgrAuxPageBase;
+    ULONGLONG PmgrAuxPagePhysical;
+    BOOLEAN PmgrAuxMappedByMm;
     ULONG PmgrDeriveFlags;
     ULONG PmgrAns2VaOffset;
     /* ps_ans2 sampled at the two points that decide the diagnosis: after the

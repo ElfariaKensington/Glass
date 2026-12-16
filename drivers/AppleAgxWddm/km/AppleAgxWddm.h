@@ -61,10 +61,10 @@
  * AppleAgxWddmHwSched.c now holds that family behind a 2.2 guard so the next
  * uplift is a change to this one number rather than new code.
  */
-#define AGXW_DDI_INTERFACE_VERSION 0x6003
+#define AGXW_DDI_INTERFACE_VERSION 0x9006
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != AGXW_DDI_INTERFACE_VERSION
-#error AppleAgxWddm must be compiled with the WDDM 2.1 DDI interface
+#error AppleAgxWddm must be compiled with the WDDM 2.4 DDI interface
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION AGXW_DDI_INTERFACE_VERSION
@@ -74,8 +74,8 @@
 #include <dispmprt.h>
 
 _Static_assert(DXGKDDI_INTERFACE_VERSION ==
-                   DXGKDDI_INTERFACE_VERSION_WDDM2_1,
-               "AppleAgxWddm DDI table must be WDDM 2.1");
+                   DXGKDDI_INTERFACE_VERSION_WDDM2_4,
+               "AppleAgxWddm DDI table must be WDDM 2.4");
 
 #include "agxw_contract.h"
 #include "agxw_dma_copy.h"
@@ -862,6 +862,15 @@ typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     ULONG64 LastUseGeneration;
 } AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
 
+typedef struct _AGXW_DISPLAY_SURFACE_COLOR_CACHE {
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle;
+    uint32_t EdrHeadroomX1000;
+    uint8_t Colorspace;
+    uint8_t XferFunc;
+    uint8_t Valid;
+    uint8_t Pad;
+} AGXW_DISPLAY_SURFACE_COLOR_CACHE, *PAGXW_DISPLAY_SURFACE_COLOR_CACHE;
+
 typedef struct _AGXW_DISPLAY_PENDING_PRESENT {
     volatile LONG InUse;
     uint32_t SwapId;
@@ -1152,6 +1161,56 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
  * such entries so far, detail = the newest << 32 | fence. */
 #define AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER 0x15
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
+
+/* Auxiliary WDDM engine node state (Nodes 1..AGXW_NODE_COUNT-1: Video Decode,
+ * Video Encode, Copy, Video Processing). Protected by per-node non-paged
+ * KSPIN_LOCK; zero paged pool at DISPATCH. */
+#define AGXW_VIDEO_NODE_COUNT          (AGXW_NODE_COUNT - 1u)
+#define AGXW_VIDEO_NODE_RING_CAPACITY  32u
+#define AGXW_VIDEO_NODE_MIN_TIMEOUT_MS 50u
+#define AGXW_VIDEO_NODE_MAX_TIMEOUT_MS 1500u
+
+static __forceinline BOOLEAN AgxwNodeIsAuxiliary(UINT NodeOrdinal)
+{
+    return NodeOrdinal >= 1u && NodeOrdinal < AGXW_NODE_COUNT;
+}
+
+typedef struct _AGXW_VIDEO_NODE_SLOT {
+    BOOLEAN Active;
+    BOOLEAN Done;
+    UCHAR Reserved[2];
+    ULONG SubmissionFenceId;
+    PVOID OwnerContext;
+    UINT64 Tag;
+    LONGLONG DeadlineQpc;
+} AGXW_VIDEO_NODE_SLOT, *PAGXW_VIDEO_NODE_SLOT;
+
+typedef struct _AGXW_VIDEO_NODE_STATE {
+    KSPIN_LOCK Lock;
+    AGXW_VIDEO_NODE_SLOT Ring[AGXW_VIDEO_NODE_RING_CAPACITY];
+    ULONG Head;
+    ULONG Count;
+    ULONG LastSubmittedFence;
+    ULONG PendingCompletedFence;
+    volatile LONG LastCompletedFence;
+    ULONG PreemptFenceId;
+    ULONG LastPreemptedFence;
+    ULONG NodeOrdinal;
+    BOOLEAN HasPendingComplete;
+    BOOLEAN HasCompletedFence;
+    BOOLEAN PreemptPending;
+    BOOLEAN HasPreemptedFence;
+    BOOLEAN Initialized;
+    BOOLEAN Active;
+    UCHAR Reserved[2];
+    volatile LONG NotifyWorkState;
+    ULONG ReservedPad;
+    KTIMER WatchdogTimer;
+    KDPC WatchdogDpc;
+    WORK_QUEUE_ITEM NotifyWorkItem;
+    struct _AGXW_ADAPTER *Adapter;
+    LONGLONG QpcFrequency;
+} AGXW_VIDEO_NODE_STATE, *PAGXW_VIDEO_NODE_STATE;
 
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
@@ -1456,6 +1515,7 @@ typedef struct _AGXW_ADAPTER {
     SIZE_T AllocationLeafTransactionStorageSize;
     volatile LONG AllocationLeafTransactionInUse;
     volatile LONG AllocationShadowBoundPages;
+    volatile LONG AllocationNonPrimaryShadowBoundPages;
     volatile LONG AllocationShadowDirtyPages;
     volatile LONG64 AllocationShadowCopyInBytes;
     volatile LONG64 AllocationShadowCopyOutBytes;
@@ -3985,7 +4045,8 @@ typedef struct _AGXW_ADAPTER {
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
     BOOLEAN IsJ516cUnified;
-    UCHAR J813NoProducerReserved[2];
+    BOOLEAN IsJ313Unified;
+    BOOLEAN IsJ804Unified;
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -4277,6 +4338,11 @@ typedef struct _AGXW_ADAPTER {
     PVOID DisplayFlipThread;
     /* Pure UMA reporting-only dedicated VRAM size (default 512 MiB, zero RAM). */
     SIZE_T UmaDedicatedVramSize;
+    PUCHAR T6000PmgrAfrPage;
+    PUCHAR T6000PmgrGfxPage;
+    volatile LONG G13DirectFbPresentSeq;
+    volatile LONG G13DirectFbConsumedSeq;
+    volatile LONG AllocationNonPrimaryShadowPagesByVm[AGXW_VM_CONTEXT_COUNT];
     /* 0.1.879.0 (J815): AGXW_VAPROT_SINGLE_PAGE updates that are not a fill
      * (writable, non-repeating, mixed or 64 KiB source PTEs) and passed the
      * ordinary allocation-range check, so they were encoded as an ordinary
@@ -4286,7 +4352,103 @@ typedef struct _AGXW_ADAPTER {
     LONG PagingSinglePageFallbackFirstCount;
     LONG PagingSinglePageFallbackReserved;
     LONG64 PagingSinglePageFallbackFirstVa;
+    /* Non-primary CPU-authoritative (AGXW_VAPROT_USC) bound shadow list (DeviceLock). */
+    PAGXW_ALLOCATION CpuAuthShadowHead;
+    ULONG CpuAuthShadowAllocCount;
+    ULONG CpuAuthShadowPageCount;
+    /* Non-primary, non-scanout, CPU-visible live shadow page counts (DeviceLock). */
+    ULONG NonPrimaryCpuVisibleShadowCount;
+    ULONG ExplicitCpuSyncShadowPageCount;
+    /* Boot 15: in-flight hardware flip VSync suppression timestamps and per-surface
+     * DCP color-state cache (appended at 0x5c040; all earlier crash-decoder offsets unchanged). */
+    volatile LONG64 DisplayVsyncLastHwQpc;
+    volatile LONG64 DisplayPendingSubmitQpc;
+    volatile LONG DisplayPresentSubmitting;
+    ULONG DisplayVsyncSuppressionPad;
+    AGXW_DISPLAY_SURFACE_COLOR_CACHE DisplaySurfaceColorCache[
+        AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+    /* G15H (agxw_g15_hang_diag, appended at 0x5c0d8; every earlier offset
+     * unchanged): DxgkDdiCreateDevice admission evidence and DestroyDevice
+     * entry/exit times (KeQueryInterruptTime), all interlocked. */
+    volatile LONG64 DeviceCreateLastFailTime;
+    volatile LONG64 DeviceCreateLastOkTime;
+    volatile LONG64 DeviceDestroyLastEntryTime;
+    volatile LONG64 DeviceDestroyLastExitTime;
+    volatile LONG DeviceCreateCalls;
+    volatile LONG DeviceCreateFailures;
+    volatile LONG DeviceCreateLastFailDetail;
+    volatile LONG DeviceCreateLastFailStatus;
+    /* Auxiliary WDDM engine nodes: Video Decode (1), Video Encode (2), Copy (3),
+     * Video Processing (4) at indices 0..3 (appended at 0x5c108; all earlier
+     * crash-forensics offsets unchanged). */
+    AGXW_VIDEO_NODE_STATE VideoNodes[AGXW_VIDEO_NODE_COUNT];
+    /* Topology-release blanking state (appended after VideoNodes so all
+     * earlier crash-forensics offsets remain frozen). */
+    KTIMER TopoBlankTimer;
+    KDPC TopoBlankDpc;
+    WORK_QUEUE_ITEM TopoBlankWork;
+    KEVENT TopoBlankIdleEvent;
+    BOOLEAN TopoBlankInit;
+    volatile LONG TopoBlankStopping;
+    volatile LONG TopoBlankSeq;
+    volatile LONG TopoBlankExpectedSeq;
+    volatile LONG TopoBlankWorkQueued;
+    /* Event-driven wake for display aperture removal (appended at tail;
+     * all earlier crash-forensics offsets unchanged). */
+    KEVENT DisplayApertureRemovalEvent;
+    /* 0.1.922.0: Submit-wide scattered shadow copy-in gather queue (DeviceLock).
+     * Collects isolated and cross-allocation shadow pages across the submit
+     * epoch and flushes them in a single source-only reserved mapping without
+     * BackingMapping or cross-CPU KeFlushIoBuffers IPIs. */
+    struct _AGXW_SHADOW_COPY_IN_ITEM *ShadowCopyInQueue;
+    ULONG ShadowCopyInQueueCapacity;
+    ULONG ShadowCopyInQueueCount;
+    MEMORY_CACHING_TYPE ShadowCopyInQueueCache;
+    volatile LONG64 SubmitSyncTotalUs;
+    volatile LONG64 SubmitSyncCount;
+    volatile LONG64 ShadowCopyInFlushes;
+    volatile LONG64 ShadowCopyInQueuedPages;
+    volatile LONG64 ShadowCopyInCpuAuthPages;
+    volatile LONG64 ShadowCopyInSyncExplicitHits;
+    volatile LONG64 ShadowCopyInBatchFallbacks;
+    struct _AGXW_SHADOW_COPY_WORKERS *ShadowCopyWorkers;
+    /* 0.1.946.0: Allocation-targeted display eviction for UPDATE_PAGE_TABLE on
+     * a cached direct primary (mode switch / VidMm eviction). Appended at tail
+     * so all earlier crash-forensics offsets remain frozen. */
+    PVOID volatile DisplayRevokeAllocation;
+    /* J804 (T8152, M6 G18G) extra subpage post-office & PSD MMIOs (appended at
+     * tail; all earlier crash-forensics offsets unchanged). */
+    struct agxw_j804_extra_resources J804ExtraResources;
+    /* Unified ACPI HWID-selected profile ID (AGXW_PROFILE_*, appended at tail;
+     * 0 when non-unified or legacy J813 fallback; all earlier offsets frozen). */
+    uint32_t UnifiedProfileId;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+#define AGXW_SHADOW_COPY_HELPER_THREADS 5u
+
+typedef struct _AGXW_SHADOW_COPY_IN_ITEM {
+    PAGXW_ALLOCATION Allocation;
+    SIZE_T PageIndex;
+} AGXW_SHADOW_COPY_IN_ITEM, *PAGXW_SHADOW_COPY_IN_ITEM;
+
+typedef struct _AGXW_SHADOW_COPY_WORKERS {
+    PAGXW_ADAPTER Adapter;
+    ULONG HelperCount;
+    volatile LONG Stop;
+    volatile LONG Remaining;
+    KEVENT DoneEvent;
+    KEVENT WakeEvents[AGXW_SHADOW_COPY_HELPER_THREADS];
+    KEVENT ExitedEvents[AGXW_SHADOW_COPY_HELPER_THREADS];
+    PKTHREAD Threads[AGXW_SHADOW_COPY_HELPER_THREADS];
+    ULONG SliceStart[AGXW_SHADOW_COPY_HELPER_THREADS];
+    ULONG SliceEnd[AGXW_SHADOW_COPY_HELPER_THREADS];
+    const UCHAR *SourceMapping;
+    PAGXW_SHADOW_COPY_IN_ITEM Items;
+    struct {
+        struct _AGXW_SHADOW_COPY_WORKERS *Workers;
+        ULONG Index;
+    } Ctx[AGXW_SHADOW_COPY_HELPER_THREADS];
+} AGXW_SHADOW_COPY_WORKERS, *PAGXW_SHADOW_COPY_WORKERS;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
 {
@@ -4347,12 +4509,15 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
 BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set);
+BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
+/* TRUE once AgxwPrimaryWritesPublishedLocked ran on Set (FALSE for NULL). */
+BOOLEAN AgxwPrimaryWritesPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
  * That stage is the admission close for every submit DDI, including deferred
@@ -4702,76 +4867,102 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
- *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bf10u,
-               "AGXW_ADAPTER crash snapshot size");
+ *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit);
+ * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
+ * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
+ * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad;
+ * -> 0x5c0d8 (+0x98) for Boot 15 DisplayVsyncLastHwQpc, DisplayPendingSubmitQpc,
+ *    DisplayPresentSubmitting/Pad, and DisplaySurfaceColorCache[8];
+ * -> 0x5c108 (+0x30) for the G15H CreateDevice/DestroyDevice evidence;
+ * -> 0x5d4a8 (+0x13a0) for VideoNodes[4] (Decode / Encode / Copy / VideoProc);
+ * -> +0x18 across Display-following fields for J313 AppleDisplay/AppleDart
+ *    direct-session T8020 DART params & stream-aware invalidate (+0x08 in
+ *    asi_direct_session_ops + 2 * 0x08 in ntasi_dart_handoff_runtime);
+ * -> +0x100 across all post-Display fields for WDDM 2.1 (0x6003) -> WDDM 2.4
+ *    (0x9006) uplift (2 * +0x80 for AGXW_ADAPTER::DxgkInterface and embedded
+ *    APPLE_DISPLAY_DEVICE::DxgkInterface, 16 callbacks added in 2.2/2.3/2.4);
+ * -> +0x58 after DisplayApertureRemovalEvent for 0.1.922.0/0.1.923.0 submit-wide
+ *    ShadowCopyInQueue, shadow copy telemetry, and ShadowCopyWorkers pointer;
+ * -> +0x20 at TdrInPlaceRecoveryStage/Identity and +0x40 across post-Display
+ *    fields after PR #121 DCP S2R fields and ASCWrap v8 mailbox_read/write_pair
+ *    in asi_direct_session_ops. */
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c260u,
+               "AGXW_ADAPTER VideoNodes append offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
+                   0x5c260u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+               "AGXW_ADAPTER TopoBlank append offset");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
+               "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
+               "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc50u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
                "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b188u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2e0u,
     "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x58fe0u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x59138u,
     "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57368u,
+    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x574c0u,
     "AGXW_ADAPTER CreateAllocation failure offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5078u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x51b0u,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x53d8u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x5510u,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x47ef8u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48050u,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x48434u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4858cu,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x496ccu,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x49824u,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49710u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49868u,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55a18u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b70u,
                "AGXW_ADAPTER completion offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58470u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x585c8u,
     "AGXW_ADAPTER v119 mailbox tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x5848cu,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585e4u,
     "AGXW_ADAPTER v119 mailbox tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x58490u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585e8u,
     "AGXW_ADAPTER v120 read-set tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58e08u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f60u,
     "AGXW_ADAPTER v120 read-set tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58e10u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f68u,
     "AGXW_ADAPTER v121 preempt-tail offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
-        0x58e28u,
+        0x58f80u,
     "AGXW_ADAPTER v121 preempt-tail order-failure offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58e30u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f88u,
     "AGXW_ADAPTER v121 scheduler-worker offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e4cu,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58fa4u,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58e50u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58fa8u,
     "AGXW_ADAPTER v122 submit phases offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f38u,
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59090u,
     "AGXW_ADAPTER v122 attribution tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x58f40u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59098u,
     "AGXW_ADAPTER v123 materializer offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x58f90u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590e8u,
     "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
@@ -4798,6 +4989,19 @@ typedef struct _AGXW_DEVICE {
     BOOLEAN SystemDevice;
     BOOLEAN GdiDevice;
     PAGXW_USER_UAT_STATE UserUatState;
+    /* Per-VM direct-only read-range cache for AgxwPrimaryWritesAcquireLocked
+     * (DeviceLock held). Keyed on (UatMutationGeneration, VmUatGen,
+     * AllocationShadowLookupGeneration). Each entry proves [StartVa, EndVa)
+     * contains zero shadow, primary, or DirectScanout leaves under the current
+     * UAT and shadow generations. */
+    uint64_t DirectReadRangeCacheUatGen;
+    uint64_t DirectReadRangeCacheShadowGen;
+    uint32_t DirectReadRangeCacheCount;
+    uint32_t DirectReadRangeCacheNext;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectReadRangeCache[512];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -4906,6 +5110,8 @@ typedef struct _AGXW_CONTEXT {
     BOOLEAN SystemContext;
     BOOLEAN InternalContext;
     BOOLEAN GdiContext;
+    BOOLEAN IsVideoNodeContext;
+    UINT NodeOrdinal;
     /* FenceDependencyLock owns these three fields.  They are deliberately on
      * the runtime context rather than in a global hash: the D3D12 queue's WDDM
      * context is already the scheduler ordering domain. */
@@ -5107,6 +5313,12 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+#if APPLE_DISPLAY_DIRECT_SESSION
+/* After a successful AgxwG17BootSession: returns enum asi_dcp_proto_override
+ * corresponding to the booted macOS GPU firmware (V27_3 on 26C60/26C62, V27_2
+ * on T8142 26B123, or NONE to keep the board default). */
+uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter);
+#endif
 /* After a successful AgxwG17BootSession: build GET_PARAMS from the measured
  * identity and publish the matching adapter identity. A refusal leaves
  * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */
@@ -5119,19 +5331,57 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmUnifiedRender.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
  * display DDIs while using the admitted J813 G17 session for GPU operations. */
-static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+static __forceinline uint32_t AgxwUnifiedExpectedProfileId(const AGXW_ADAPTER *Adapter)
+{
+    if (Adapter == NULL)
+        return AGXW_PROFILE_G14;
+    if (Adapter->UnifiedProfileId != 0u)
+        return Adapter->UnifiedProfileId;
+    if (Adapter->IsJ804Unified)
+        return AGXW_PROFILE_J804;
+    if (Adapter->IsJ313Unified)
+        return AGXW_PROFILE_J313;
+    if (Adapter->IsJ516cUnified)
+        return AGXW_PROFILE_J516C;
+    return AGXW_PROFILE_J813;
+}
+static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
-           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
-           Adapter->HardwareProfile != NULL &&
+           Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
+           agxw_profile_is_unified(Adapter->HardwareProfile) &&
+           Adapter->HardwareProfile->id == AgxwUnifiedExpectedProfileId(Adapter);
+}
+static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
            Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
 }
-/* T6031 G15C's GPU UAT table walker does not snoop CPU data caches (Linux
- * asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
+static __forceinline BOOLEAN AgxwIsJ514sUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J514S;
+}
+static __forceinline BOOLEAN AgxwIsJ313UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J313;
+}
+static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
+}
+static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           agxw_profile_is_single_asc(Adapter->HardwareProfile);
+}
+/* G13/G14/G15/G16 GPU UAT table walkers do not snoop CPU data caches
+ * (Linux asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
 static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter != NULL && Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+    return Adapter != NULL && agxw_profile_needs_uat_clean(Adapter->HardwareProfile);
 }
 static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
 {
@@ -5150,15 +5400,6 @@ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
     UNREFERENCED_PARAMETER(Ptr);
     UNREFERENCED_PARAMETER(Len);
 #endif
-}
-static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
-{
-    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
-           Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
-           ((!Adapter->IsJ516cUnified &&
-             Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
-            (Adapter->IsJ516cUnified &&
-             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
 }
 static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {
@@ -5191,6 +5432,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
 VOID AgxwG17SessionTlbiAll(VOID);
@@ -5215,6 +5457,18 @@ struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+/* G15H teardown evidence (DestroyDevice, PASSIVE). BusyAtEntry: the VM had
+ * G17 work in flight or queued when DestroyDevice began; PredrainMs: how long
+ * the unlocked pre-drain waited; Expired: it ran out of budget still busy. */
+VOID AgxwG17RenderNoteDestroyPredrain(PAGXW_ADAPTER Adapter, BOOLEAN BusyAtEntry,
+                                      ULONG PredrainMs, BOOLEAN Expired);
+/* DeviceLock held, PASSIVE. A departing device's G17 VM that is not on the
+ * firmware: its never-published submits are cancelled and their fences
+ * retired in ring order (dxgkrnl's node fence keeps advancing; nothing of
+ * them ever ran). Returns the number of submits cancelled; 0 when the VM is
+ * in flight (its work must drain or be recovered instead) or has none. */
+ULONG AgxwG17RenderCancelDepartingVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
@@ -5270,6 +5524,9 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderFlushJournalDeferred(PAGXW_ADAPTER Adapter);
 /* Makes the next AgxwG17RenderFlushJournal write at once (no rate limit). */
 VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter);
+/* G15H: CreateDevice failure / DestroyDevice exit; PASSIVE or a push-lock
+ * critical region (then deferred to a work item). G15C only, 1 Hz write-through. */
+VOID AgxwG17RenderNoteDeviceDdi(PAGXW_ADAPTER Adapter);
 /* FAILURE-MODES-user-present-path.md: C1 a Present call of a non-GDI context
  * (PASSIVE, no driver lock held; the first 16, the first flushed at once); C2 a
  * present packet the user-present handler took (DeviceLock held; the first 16
@@ -5375,6 +5632,9 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when idle G17 service (effort drop, idle boot poll, pending
  * timeout or urgent journal/persist flush) is actually due. */
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5405,6 +5665,8 @@ BOOLEAN AgxwCompletionQueueG17IrqDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 LONG AgxwCompletionThreadWakeCount(_In_opt_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwPinCurrentThreadToPerfCores(_Out_ PGROUP_AFFINITY PreviousAffinity);
+ULONG AgxwQueryPerfCoreCount(VOID);
 /* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
  * fence is still queued or running (journaled once per held fence). */
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
@@ -5429,6 +5691,7 @@ VOID AgxwG17RenderShadowReleasedEx(PAGXW_ADAPTER Adapter,
                                    BOOLEAN Immediate);
 VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter,
                                              BOOLEAN FlushTlbFirst);
+VOID AgxwG17RenderDrainRetiredUmaSlabsBatchedLocked(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
@@ -5717,6 +5980,8 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalCachedLocked(
 /* Batched source->shadow sync for a run of consecutive pages. One mapping per
  * run instead of one per page, which is what keeps MmUnmapReservedMapping's
  * multi-CPU TLB shootdown off the per-submit path. */
+BOOLEAN AgxwAllocationOwnsCanonicalBacking(
+    _In_opt_ const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T FirstPage, SIZE_T PageCount);
@@ -5730,6 +5995,10 @@ NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(
 NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t Epoch);
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDiscardShadowCopyInQueueLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -5739,6 +6008,75 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
     _In_ uint32_t VmId,
     _In_ uint64_t GpuVa,
     _In_ uint64_t Length);
+NTSTATUS AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t GpuVa,
+    _In_ uint64_t Length,
+    _Inout_opt_ struct ntasi_agx_uat_walk_cache *WalkCache);
+NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t BaseVa,
+    _In_ uint64_t EndVa,
+    _Out_opt_ PULONG LinksSyncedOut);
+VOID AgxwCaptureFaultShadowMetaLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalPage,
+    _In_ uint32_t PageOffset,
+    _Out_writes_bytes_(1024) uint8_t *OutBuf);
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ BOOLEAN SyncExplicit);
+NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_reads_bytes_(PrivateBytes) const struct agxw_submit_private *Private,
+    _In_ uint32_t PrivateBytes,
+    _Inout_opt_ struct ntasi_agx_uat_walk_cache *WalkCache);
+VOID AgxwDetachAllocationSourceAliasesByHandleLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle,
+    _In_ BOOLEAN FlushDirty);
+VOID AgxwDetachSourceAliasesOnResetLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ BOOLEAN DropAll,
+    _In_ uint32_t FaultVmId);
+uint64_t AgxwUatEntryFrame(uint64_t Entry);
+uint64_t AgxwFrameBloomBit(uint64_t Frame);
+ULONG AgxwFramesSortUnique(
+    _Inout_updates_(Count) uint64_t *Frames,
+    _In_ ULONG Count);
+VOID AgxwShadowUatLeafRefIncLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t Pte);
+VOID AgxwShadowUatLeafRefDecDeferredLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t Pte,
+    _Inout_ PVOID *DeferredHead);
+VOID AgxwShadowReleaseDeferredListLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ PVOID DeferredHead,
+    _In_ BOOLEAN AllowCopyBack,
+    _In_ BOOLEAN RequireZeroLeafRef);
+ULONG AgxwCollectShadowBackingFramesForAperturePfnsLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_reads_(PfnCount) const uint64_t *SortedPfns,
+    _In_ ULONG PfnCount,
+    _Out_writes_to_(OutCapacity, return) uint64_t *OutFrames,
+    _In_ ULONG OutCapacity,
+    _Out_ PBOOLEAN AnyWriteInflightOut,
+    _Out_opt_ PBOOLEAN OverflowOut);
+ULONG AgxwRetireShadowsForUnmappedApertureLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(PfnCount) const uint64_t *SortedPfns,
+    _In_ ULONG PfnCount,
+    _Out_writes_to_(RevokeFramesCapacity, return) uint64_t *RevokeFramesOut,
+    _In_ ULONG RevokeFramesCapacity,
+    _Inout_ PVOID *DeferredReleaseHead,
+    _Inout_ PULONG CursorBucket,
+    _Out_opt_ PBOOLEAN RevokeOverflowOut);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native
  * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
 NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
@@ -5768,6 +6106,7 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN CensusPublished;
     BOOLEAN HostWritesReleased;
     PVOID WcCertificateDevice;
+    PVOID ReadRangeCertDevice;
     BOOLEAN WcCertificatePublished;
     BOOLEAN WcCertificatePublishFailed;
     UCHAR Accounting;
@@ -6075,12 +6414,22 @@ VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
 VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayRevokeAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+VOID AgxwDisplayEndAllocationRevoke(PAGXW_ADAPTER Adapter);
+HANDLE AgxwCanonicalAllocationHandle(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
     _Out_ PAGXW_DISPLAY_ALLOCATION_VIEW View);
+ULONG AgxwDisplayAllocationStride(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
+BOOLEAN AgxwDisplayAllocationIsPrimary(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
@@ -6180,6 +6529,7 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
+VOID AgxwDisplayVsyncScheduleInit(VOID);
 NTSTATUS AgxwControlDisplayVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,
@@ -6702,6 +7052,29 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryWriteAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation,
+    _In_ BOOLEAN Succeeded);
+NTSTATUS AgxwRetainPrimaryReadAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryReadAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
 NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
@@ -7036,6 +7409,32 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT SubmissionFenceId,
     BOOLEAN Fault);
+
+/* Video Decode (Node 1) & Video Encode (Node 2) WDDM engine node helpers
+ * (implemented in AppleAgxWddmCompletion.c). */
+VOID AgxwVideoNodesInitialize(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwVideoNodesStart(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwVideoNodesStop(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwVideoNodeSubmitVirtual(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit);
+NTSTATUS AgxwVideoNodeSubmitLegacy(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_SUBMITCOMMAND *Submit);
+NTSTATUS AgxwVideoNodePreempt(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST DXGKARG_PREEMPTCOMMAND *Preempt);
+UINT AgxwVideoNodeQueryCurrentFence(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal);
+VOID AgxwVideoNodeCompleteByTag(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT64 Tag);
+VOID AgxwVideoNodeCompleteForContext(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PVOID OwnerContext,
+    UINT NodeOrdinal);
 /* 178-fence (FAILURE-MODES-178-fence.md). At the entry of both submit DDIs:
  * records the fence as the newest that entered and returns the value before
  * it (the fence's predecessor, with AGXW_SUBMIT_FENCE_VALID). */
@@ -7150,6 +7549,13 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_submit_read_range *Range,
     _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    uint64_t GpuVa,
+    uint64_t MaxLength,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *CoveredLength,
     _Out_ uint64_t *PageCount);
 NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
@@ -7282,6 +7688,11 @@ NTSTATUS AgxwQueryAdapterInfo(_In_ PAGXW_ADAPTER Adapter,
 
 /* Diagnostic profile selection precedes all hardware lifecycle actions. */
 NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter);
+/* Replace the default G14 profile with the one the measured SGX identity
+ * names (G13 -> T6000, G14X -> G14). Diagnostic J813/J516C selections are
+ * left alone. Called after AgxwMeasureGpuParams and before firmware boot. */
+NTSTATUS AgxwAdoptMeasuredGpuProfile(PAGXW_ADAPTER Adapter,
+                                     uint32_t GpuGeneration);
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter);
 VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps);
 NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,

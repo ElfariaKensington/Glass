@@ -667,14 +667,14 @@ VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
 
 /* 0.49.0.0: macOS-style dynamic unified GPU memory aperture sizing.
  * Queries installed OS physical memory and scales Segment 1 (Aperture) to 50%
- * of RAM (64 MiB aligned, clamped [1 GiB, 12 GiB]), with optional driver-key
+ * of RAM (64 MiB aligned, clamped [1 GiB, 32 GiB]), with optional driver-key
  * override AgxwApertureSizeMb. Zero static RAM carveout and zero reboot needed
  * to grow/shrink GPU working set dynamically. */
 static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject)
 {
     const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
-    const UINT64 kMaxBytes = UINT64_C(12) * 1024u * 1024u * 1024u; /* 12 GiB */
+    const UINT64 kMaxBytes = UINT64_C(32) * 1024u * 1024u * 1024u; /* 32 GiB */
     UINT64 target = kMinBytes;
     ULONG overrideMb = 0u;
 
@@ -721,15 +721,22 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
 /* Pure UMA dedicated VRAM reporting size for Segment 2 (reporting-only,
  * PopulatedFromSystemMemory=0, CpuVisible=0, zero physical RAM reserved).
  * Windows Settings -> System -> About (AboutSettingsHandlers.dll) skips any
- * DXGI adapter with DedicatedVideoMemory == 0 and displays "No dedicated VRAM
- * / No GPU installed", and legacy games/tools expect non-zero VRAM. Default
- * 512 MiB; override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
-static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject)
+ * DXGI adapter with DedicatedVideoMemory == 0, and games/engines check
+ * DedicatedVideoMemory for texture-budget / VRAM-minimum gates. Default scales
+ * to 25% of OS RAM aligned to 64 MiB and clamped [512 MiB, 4096 MiB] (capped
+ * at ApertureSegmentSize); override via driver-key DWORD
+ * AgxwUmaDedicatedVramMb (0 disables). */
+static SIZE_T AgxwComputeUmaDedicatedVramSize(
+    PDEVICE_OBJECT PhysicalDeviceObject,
+    SIZE_T ApertureSegmentSize)
 {
+    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
     const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
-    const UINT64 kMinBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinOverrideBytes = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinAutoBytes = UINT64_C(512) * 1024u * 1024u;
     const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
     ULONG overrideMb = 0u;
+    UINT64 target = kDefaultBytes;
 
     if (PhysicalDeviceObject != NULL &&
         AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwUmaDedicatedVramMb",
@@ -739,13 +746,43 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObjec
             return 0u;
         req = (UINT64)overrideMb * 1024u * 1024u;
         req &= ~((UINT64)AGXW_WDDM_LARGE_PAGE_SIZE - 1u);
-        if (req < kMinBytes)
-            req = kMinBytes;
+        if (req < kMinOverrideBytes)
+            req = kMinOverrideBytes;
         if (req > kMaxBytes)
             req = kMaxBytes;
         return (SIZE_T)req;
     }
-    return (SIZE_T)kDefaultBytes;
+
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+        if (ranges != NULL) {
+            UINT64 totalBytes = 0u;
+            for (SIZE_T i = 0u; ; i++) {
+                if (ranges[i].BaseAddress.QuadPart == 0 &&
+                    ranges[i].NumberOfBytes.QuadPart == 0)
+                    break;
+                if (ranges[i].NumberOfBytes.QuadPart > 0) {
+                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
+                    if (totalBytes <= UINT64_MAX - len)
+                        totalBytes += len;
+                }
+            }
+            ExFreePool(ranges);
+            if (totalBytes >= kMinAutoBytes * 4u) {
+                target = (totalBytes / 4u) & ~(kAlign - 1u);
+                if (target < kMinAutoBytes)
+                    target = kMinAutoBytes;
+                if (target > kMaxBytes)
+                    target = kMaxBytes;
+            }
+        }
+    }
+    if (ApertureSegmentSize != 0u && target > (UINT64)ApertureSegmentSize) {
+        target = (UINT64)ApertureSegmentSize & ~(kAlign - 1u);
+        if (target < kMinAutoBytes)
+            target = (UINT64)ApertureSegmentSize;
+    }
+    return (SIZE_T)target;
 }
 
 static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
@@ -772,6 +809,7 @@ static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
 static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 {
     HANDLE key = NULL;
+    WCHAR profileNameBuf[48];
     PCWSTR adapterString = L"Apple Silicon AGX GPU";
     PCWSTR chipType = L"Apple Silicon AGX";
     ULONGLONG reportedBytes = 0u;
@@ -786,12 +824,37 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     profileId = (Adapter->HardwareProfile != NULL)
         ? Adapter->HardwareProfile->id
         : AGXW_PROFILE_G14;
-    if (profileId == AGXW_PROFILE_J813) {
-        adapterString = L"Apple M5 GPU";
-        chipType = L"Apple M5 (G17G)";
-    } else if (profileId == AGXW_PROFILE_J516C) {
-        adapterString = L"Apple M3 Max GPU";
-        chipType = L"Apple M3 Max (G15C)";
+    if (profileId != AGXW_PROFILE_G14 && Adapter->HardwareProfile != NULL) {
+        const char *ascii = agxw_profile_name(Adapter->HardwareProfile);
+        ULONG n = 0u;
+        while (n + 1u < RTL_NUMBER_OF(profileNameBuf) && ascii[n] != '\0') {
+            profileNameBuf[n] = (WCHAR)(unsigned char)ascii[n];
+            n++;
+        }
+        profileNameBuf[n] = L'\0';
+        adapterString = profileNameBuf;
+        chipType = profileNameBuf;
+    } else if (Adapter->Identity.chip_id == 0x6030u) {
+        adapterString = L"Apple M3 Pro G15S";
+        chipType = L"Apple M3 Pro G15S";
+    } else if (Adapter->Identity.chip_id == 0x6031u ||
+               Adapter->Identity.gpu_generation == 15u) {
+        adapterString = L"Apple M3 Max G15C";
+        chipType = L"Apple M3 Max G15C";
+    } else if (Adapter->Identity.chip_id == 0x8142u ||
+               Adapter->Identity.gpu_generation == 17u) {
+        adapterString = L"Apple M5 G17G";
+        chipType = L"Apple M5 G17G";
+    } else if (Adapter->Identity.chip_id == 0x8103u) {
+        adapterString = L"Apple M1 G13G";
+        chipType = L"Apple M1 G13G";
+    } else if (Adapter->Identity.chip_id == 0x6000u ||
+               Adapter->Identity.gpu_generation == 13u) {
+        adapterString = L"Apple M1 Pro G13S";
+        chipType = L"Apple M1 Pro G13S";
+    } else {
+        adapterString = L"Apple M2 Pro G14S";
+        chipType = L"Apple M2 Pro G14S";
     }
 
     if (AgxwG17LocalPoolReady(Adapter)) {
@@ -835,6 +898,9 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
 }
 
 _Use_decl_annotations_
+static VOID AgxwTopoBlankInit(_Inout_ PAGXW_ADAPTER adapter);
+static VOID AgxwTopoBlankCancel(_In_opt_ PAGXW_ADAPTER adapter, _In_ BOOLEAN PermanentStop);
+
 static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
                               PVOID *MiniportDeviceContext)
 {
@@ -866,12 +932,14 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     }
     adapter->DisplayInitialized = TRUE;
     AgxwInitializeDisplayFlip(adapter);
+    AgxwTopoBlankInit(adapter);
     /* Publish a dynamic unified GPU memory aperture scaled to 50% of OS RAM
-     * (clamped [1 GiB, 12 GiB]) from the first capability query. */
+     * (clamped [1 GiB, 32 GiB]) from the first capability query. */
     adapter->ApertureSegmentSize =
         AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
     adapter->UmaDedicatedVramSize =
-        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject);
+        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject,
+                                        adapter->ApertureSegmentSize);
     /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
      * capture materially perturbs DWM timing and is not correctness state. */
     adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
@@ -910,6 +978,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->DxgkInterruptSynchronizeOwner = 0;
     ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);
     AgxwCompletionInitializeDeferred(adapter);
+    AgxwVideoNodesInitialize(adapter);
     AgxwSubmitFenceDependencyInitialize(adapter);
     agxw_completion_store_init(&adapter->CompletionStore);
     agxw_hardware_state_init(&adapter->HardwareState);
@@ -1559,7 +1628,7 @@ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
 {
     if (Adapter == NULL)
         return FALSE;
-    return AgxwIsJ516cUnifiedOwner(Adapter)
+    return AgxwIsSingleAscUnifiedOwner(Adapter)
         ? (Adapter->J813InterruptCount >= 2u)
         : (Adapter->J813InterruptCount >= 3u);
 }
@@ -1568,7 +1637,7 @@ static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
 {
     if (Adapter == NULL)
         return 0u;
-    if (AgxwIsJ516cUnifiedOwner(Adapter))
+    if (AgxwIsSingleAscUnifiedOwner(Adapter))
         return Adapter->J813InterruptCount >= 2u ? 1u : 0u;
     return Adapter->J813InterruptCount >= 3u ? 2u : 0u;
 }
@@ -1683,9 +1752,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * so level-high dcp-mbox recv-not-empty can never storm during bring-up. */
         if (AgxwHasDcpInterrupt(adapter)) {
             const struct asi_dcp_board_config *dcpBoard =
-                AgxwIsJ516cUnifiedOwner(adapter)
-                    ? &asi_dcp_board_j516c
-                    : &asi_dcp_board_j813;
+                AgxwIsJ804UnifiedOwner(adapter)
+                    ? &asi_dcp_board_j804
+                    : (AgxwIsJ313UnifiedOwner(adapter)
+                           ? &asi_dcp_board_j313
+                           : (AgxwIsJ514sUnifiedOwner(adapter)
+                                  ? &asi_dcp_board_j514s
+                                  : (AgxwIsJ516cUnifiedOwner(adapter)
+                                         ? &asi_dcp_board_j516c
+                                         : &asi_dcp_board_j813)));
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {
@@ -1751,6 +1826,13 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     KeMemoryBarrier();
     AgxwMailboxOpen(adapter);
     if (Unified) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        /* Inform Direct DCP of the macOS 27.2 / 27.3 firmware generation
+         * detected during GPU startup (26C60/26C62 shifts A521..A542 +1 and
+         * grows A458 swap_submit from 0xff4 to 0x1144 bytes). */
+        AppleDisplayDirectSetFirmwareProtoOverride(
+            AgxwG17GetDetectedDcpProtoOverride(adapter));
+#endif
         /* Use the admitted embedded inventory. The independent DCP platform
          * consumes its own one-shot session arm; no G14 resource or IRQ path. */
         status = AppleDisplayLibraryStartDevice(&adapter->Display,
@@ -1820,6 +1902,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * the lift the first JOB_OPEN can happen, so the prewarm runs. */
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
+    AgxwVideoNodesStart(adapter);
     AgxwPublishHardwareInformation(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
@@ -1841,6 +1924,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     if (adapter == NULL || DxgkStartInfo == NULL || DxgkInterface == NULL ||
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->TopoBlankInit) {
+        (VOID)InterlockedExchange(&adapter->TopoBlankStopping, 0);
     }
 
     /*
@@ -2390,6 +2476,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         }
         *NumberOfVideoPresentSources = displaySources;
         *NumberOfChildren = displayChildren;
+        AgxwVideoNodesStart(adapter);
         AgxwPublishHardwareInformation(adapter);
         adapter->Probe.start_completed = 1;
         agxw_full_start_result_capture(
@@ -2913,6 +3000,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     }
     status = AgxwCloseAndDrainSubmissions(Adapter);
     if (!NT_SUCCESS(status)) goto Done;
+    AgxwVideoNodesStop(Adapter);
     if (Adapter->J813UnifiedStopStage == 0u) {
         /* Keep the normal service pump alive while accepted work retires.
          * Stage B 3a: 10 s on the interrupt clock, 5 ms steps, DeviceLock
@@ -3070,6 +3158,7 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
     /* Producer S1 (I1.11): the park ends with the keep; its DPC, if queued,
      * reaches only the gated wake (which now sees Stopping) and is flushed by
      * AgxwCompletionCancelDeferred below. */
+    AgxwTopoBlankCancel(Adapter, TRUE);
     AgxwDisplayCancelPark(Adapter);
     AgxwMailboxClose(Adapter);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
@@ -3119,6 +3208,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
+    AgxwTopoBlankCancel(adapter, TRUE);
     /* M1 (ruling 4): a kept context is stopped by software only. */
     if (adapter != NULL && AgxwUnifiedKeepContext(adapter)) {
         AgxwUnifiedKeepAndCancelCallbacks(adapter, FALSE);
@@ -3143,6 +3233,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+    AgxwVideoNodesStop(adapter);
     if (adapter != NULL && adapter->DisplayStarted) {
         status = AppleDisplayLibraryStopDevice(&adapter->Display);
         if (!NT_SUCCESS(status)) {
@@ -3339,6 +3430,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * arm is gone, claim released: the next start runs on a fresh context. */
     if (adapter->J813UnifiedResourcesReady && !adapter->J813UnifiedArmConsumed)
         AgxwUnifiedWriteRemoveRecord(adapter);
+    AgxwTopoBlankCancel(adapter, TRUE);
     ExFreePoolWithTag(adapter->ApplicationRing, AGXW_APPLICATION_RING_TAG);
     ExFreePoolWithTag(adapter->MailboxRing, AGXW_MAILBOX_RING_TAG);
     ExFreePoolWithTag(adapter, AGXW_POOL_TAG);
@@ -3850,18 +3942,124 @@ static VOID AgxwUnifiedNoteShown(PAGXW_ADAPTER Adapter)
     }
 }
 
+static VOID AgxwTopoBlankWorker(_In_ PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    LONG expectedSeq;
+
+    if (adapter == NULL)
+        return;
+
+    expectedSeq = InterlockedCompareExchange(&adapter->TopoBlankExpectedSeq, 0, 0);
+    if (!adapter->Stopping &&
+        InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+        adapter->DisplayStarted &&
+        InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0) == expectedSeq &&
+        !AppleDisplayLibraryIsCommitted(&adapter->Display) &&
+        AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
+        if (NT_SUCCESS(AgxwBeginDisplayPowerWakeTransition(adapter))) {
+            if (!adapter->Stopping &&
+                InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+                InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0) == expectedSeq &&
+                !AppleDisplayLibraryIsCommitted(&adapter->Display)) {
+                AppleDisplayLibraryBlankForTopologyRelease(&adapter->Display);
+            }
+            (VOID)AgxwEndDisplayPowerWakeTransition(adapter, FALSE);
+        }
+    }
+    (VOID)InterlockedExchange(&adapter->TopoBlankWorkQueued, 0);
+    KeSetEvent(&adapter->TopoBlankIdleEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID AgxwTopoBlankDpcRoutine(
+    _In_ PKDPC Dpc, _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1, _In_opt_ PVOID SystemArgument2)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)DeferredContext;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (adapter == NULL || adapter->Stopping ||
+        InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) != 0)
+        return;
+    if (InterlockedCompareExchange(&adapter->TopoBlankWorkQueued, 1, 0) == 0) {
+        KeClearEvent(&adapter->TopoBlankIdleEvent);
+        ExInitializeWorkItem(&adapter->TopoBlankWork, AgxwTopoBlankWorker, adapter);
+        ExQueueWorkItem(&adapter->TopoBlankWork, DelayedWorkQueue);
+    }
+}
+
+static VOID AgxwTopoBlankInit(_Inout_ PAGXW_ADAPTER adapter)
+{
+    if (adapter == NULL || adapter->TopoBlankInit)
+        return;
+    KeInitializeTimer(&adapter->TopoBlankTimer);
+    KeInitializeDpc(&adapter->TopoBlankDpc, AgxwTopoBlankDpcRoutine, adapter);
+    KeInitializeEvent(&adapter->TopoBlankIdleEvent, NotificationEvent, TRUE);
+    adapter->TopoBlankStopping = 0;
+    adapter->TopoBlankSeq = 0;
+    adapter->TopoBlankExpectedSeq = 0;
+    adapter->TopoBlankWorkQueued = 0;
+    adapter->TopoBlankInit = TRUE;
+}
+
+static VOID AgxwTopoBlankCancel(_In_opt_ PAGXW_ADAPTER adapter, _In_ BOOLEAN PermanentStop)
+{
+    if (adapter == NULL || !adapter->TopoBlankInit)
+        return;
+    if (PermanentStop) {
+        (VOID)InterlockedExchange(&adapter->TopoBlankStopping, 1);
+    }
+    (VOID)InterlockedIncrement(&adapter->TopoBlankSeq);
+    (VOID)KeCancelTimer(&adapter->TopoBlankTimer);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (PermanentStop) {
+            KeFlushQueuedDpcs();
+        }
+        (VOID)KeWaitForSingleObject(
+            &adapter->TopoBlankIdleEvent, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
 static NTSTATUS AgxwCommitVidPn(
     const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *Args)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     NTSTATUS status;
+    BOOLEAN displayPowerTransition = FALSE;
+    BOOLEAN wasPowered = FALSE;
 
     if (adapter == NULL || !adapter->DisplayStarted) {
         return STATUS_INVALID_PARAMETER;
     }
+    AgxwTopoBlankCancel(adapter, FALSE);
+    wasPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
+    if (!wasPowered) {
+        if (NT_SUCCESS(AgxwBeginDisplayPowerWakeTransition(adapter))) {
+            displayPowerTransition = TRUE;
+        }
+    }
     status = AppleDisplayLibraryCommitVidPn(&adapter->Display, Args);
-    if (NT_SUCCESS(status))
+    if (displayPowerTransition) {
+        BOOLEAN nowPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
+        (VOID)AgxwEndDisplayPowerWakeTransition(
+            adapter, NT_SUCCESS(status) && nowPowered);
+    }
+    if (NT_SUCCESS(status)) {
         AgxwUnifiedNoteShown(adapter);
+        if (adapter->TopoBlankInit && !adapter->Stopping &&
+            InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+            !AppleDisplayLibraryIsCommitted(&adapter->Display) &&
+            AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
+            LARGE_INTEGER due;
+            (VOID)InterlockedExchange(
+                &adapter->TopoBlankExpectedSeq,
+                InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0));
+            due.QuadPart = -7000000LL; /* 700 ms debounce: skip transient Win+P switches */
+            KeSetTimer(&adapter->TopoBlankTimer, due, &adapter->TopoBlankDpc);
+        }
+    }
     return status;
 }
 
@@ -4670,11 +4868,35 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,
      * use the same permanent fail-stop as TDR. The child D0 path below only
      * orders retained display work; it never powers the panel itself. */
-    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID &&
-        DevicePowerState != PowerDeviceD0) {
-        if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
-            KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
-                         (ULONG_PTR)DevicePowerState, 0u, 0u);
+    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID) {
+        BOOLEAN isShutdown =
+            (ActionType == PowerActionShutdown ||
+             ActionType == PowerActionShutdownReset ||
+             ActionType == PowerActionShutdownOff);
+        if (DevicePowerState != PowerDeviceD0) {
+            if (AgxwUsesAgx3Backend(adapter) && !isShutdown) {
+                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter);
+                if (!NT_SUCCESS(suspendStatus)) {
+                    AgxwG17RenderStopThermal(adapter);
+                    if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                        KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                     (ULONG_PTR)DevicePowerState,
+                                     (ULONG_PTR)suspendStatus, 0u);
+                    }
+                    return suspendStatus;
+                }
+            } else {
+                if (AgxwUsesAgx3Backend(adapter)) {
+                    (VOID)AgxwG17RenderSuspend(adapter);
+                    AgxwG17RenderStopThermal(adapter);
+                }
+                if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
+                    KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
+                                 (ULONG_PTR)DevicePowerState, 0u, 0u);
+                }
+            }
+        } else if (AgxwUsesAgx3Backend(adapter)) {
+            (VOID)AgxwG17RenderResume(adapter);
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
@@ -5051,16 +5273,19 @@ static NTSTATUS AgxwQueryDependentEngineGroup(
     const HANDLE hAdapter,
     DXGKARG_QUERYDEPENDENTENGINEGROUP *pQueryDependentEngineGroup)
 {
-    /* The current WDDM contract includes the node being reset in this mask.
-     * This adapter has exactly one node, so every valid query returns bit 0.
-     * Keep the DDI's mandatory-success boundary even for a defensive malformed
-     * query; dxgkrnl owns the input and a stale sample's zero mask is not a
-     * safer fallback than the complete one-node reset group. */
+    /* The WDDM contract includes the node being reset in this mask. Each of
+     * the three nodes (3D/Compute, Video Decode, Video Encode) resets
+     * independently, so a valid query returns (1 << NodeOrdinal). */
     AGXW_UNUSED(hAdapter);
-    if (pQueryDependentEngineGroup != NULL) {
-        pQueryDependentEngineGroup->DependentNodeOrdinalMask =
-            UINT32_C(1) << AGXW_NODE_3D;
+    if (pQueryDependentEngineGroup == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
+    if (pQueryDependentEngineGroup->NodeOrdinal >= AGXW_NODE_COUNT ||
+        pQueryDependentEngineGroup->EngineOrdinal != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pQueryDependentEngineGroup->DependentNodeOrdinalMask =
+        UINT64_C(1) << pQueryDependentEngineGroup->NodeOrdinal;
     return STATUS_SUCCESS;
 }
 
@@ -5203,22 +5428,40 @@ static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
     }
     AGXW_UNUSED(hAdapter);
 
-    /* One node, ordinal 0, 3D and compute together -- because AGX sequences
-     * VDM and CDM as sub-queues inside a single command queue via
-     * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. Splitting them into two
-     * WDDM nodes would hand the OS scheduler an ordering the AGX firmware
-     * already owns. See CONTRACT.md SS5.3. */
-    if (NodeOrdinal != AGXW_NODE_3D) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    NodeOrdinal &= 0xFFFFu;
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     pGetNodeMetadata->IoMmuSupported = FALSE;
-    RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"AGX 3D/Compute",
-                  sizeof(L"AGX 3D/Compute"));
-    return STATUS_SUCCESS;
+
+    switch (NodeOrdinal) {
+    case AGXW_NODE_3D:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"AGX 3D/Compute",
+                      sizeof(L"AGX 3D/Compute"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_DECODE:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_DECODE;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Decode",
+                      sizeof(L"Video Decode"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_ENCODE:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_ENCODE;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Encode",
+                      sizeof(L"Video Encode"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_COPY:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Copy",
+                      sizeof(L"Copy"));
+        return STATUS_SUCCESS;
+    case AGXW_NODE_VIDEO_PROCESSING:
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_PROCESSING;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"Video Processing",
+                      sizeof(L"Video Processing"));
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
 }
 
 _Use_decl_annotations_
@@ -5228,7 +5471,11 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN responsive = FALSE;
 
-    if (adapter != NULL && adapter->Started && !adapter->Stopping &&
+    if (adapter != NULL && pQueryEngineStatus != NULL &&
+        AgxwNodeIsAuxiliary(pQueryEngineStatus->NodeOrdinal)) {
+        responsive = adapter->Started && !adapter->Stopping &&
+                     adapter->VideoNodes[pQueryEngineStatus->NodeOrdinal - 1u].Active;
+    } else if (adapter != NULL && adapter->Started && !adapter->Stopping &&
         adapter->HardwarePrepared && adapter->FirmwareBooted &&
         adapter->RtkitInitialized && adapter->AscCpuStarted &&
         adapter->FirmwareState.recovery_required == 0u &&
@@ -5614,6 +5861,7 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+    AgxwVideoNodesStop(adapter);
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
     if (NT_SUCCESS(status)) {
@@ -5687,6 +5935,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     AgxwDriverObject = DriverObject;
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
+    AgxwDisplayVsyncScheduleInit();
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.

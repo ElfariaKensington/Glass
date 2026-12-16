@@ -236,6 +236,88 @@ static void test_fb_validate(void)
         check(asi_disp_timing_j815_fixed(120, &t) == ASI_DISP_ERR_RANGE,
               "j815 rejects 120 Hz");
     }
+
+    check(ASI_DISP_J313_WIDTH == 2560u && ASI_DISP_J313_HEIGHT == 1600u &&
+              ASI_DISP_J313_STRIDE == 10240u &&
+              ASI_DISP_J313_WIDTH_MM == 286u &&
+              ASI_DISP_J313_HEIGHT_MM == 179u,
+          "j313 geometry constants");
+    check(asi_disp_fb_is_j313_native(2560, 1600, 10240), "j313 native match");
+    check(!asi_disp_fb_is_j313_native(2560, 1664, 10240), "j813 not j313");
+    check(!asi_disp_fb_is_j313_native(2560, 1600, 10304), "j313 padded stride");
+    {
+        struct asi_disp_timing t;
+        check(asi_disp_timing_j313_fixed(60, &t) == ASI_DISP_OK, "j313 60 Hz");
+        check(t.hactive == 2560u && t.vactive == 1600u, "j313 active size");
+        check(asi_disp_timing_j313_fixed(120, &t) == ASI_DISP_ERR_RANGE,
+              "j313 rejects 120 Hz");
+    }
+}
+
+static void test_scaled_modes_and_rects(void)
+{
+    struct asi_disp_mode_size modes[ASI_DISP_MAX_SCALED_MODES];
+    struct asi_disp_rect dst, cur;
+    uint32_t n;
+    uint32_t i;
+    int has_1920x1200 = 0, has_1920x1080 = 0, has_1920x1248 = 0, has_1280x800 = 0;
+
+    n = asi_disp_scaled_modes_for_panel(3024u, 1964u, modes, ASI_DISP_MAX_SCALED_MODES);
+    check(n >= 8u && n <= ASI_DISP_MAX_SCALED_MODES, "j514s scaled mode count");
+    check(modes[0].width == 3024u && modes[0].height == 1964u, "mode 0 is native");
+    for (i = 0u; i < n; i++) {
+        check((modes[i].width % 16u) == 0u, "scaled width 16px aligned (64B stride)");
+        check(asi_disp_mode_is_supported_for_panel(3024u, 1964u, modes[i].width, modes[i].height),
+              "listed mode supported");
+        if (modes[i].width == 1920u && modes[i].height == 1200u) has_1920x1200 = 1;
+        if (modes[i].width == 1920u && modes[i].height == 1080u) has_1920x1080 = 1;
+        if (modes[i].width == 1920u && modes[i].height == 1248u) has_1920x1248 = 1;
+        if (modes[i].width == 1280u && modes[i].height == 800u) has_1280x800 = 1;
+    }
+    check(has_1920x1200 && has_1920x1080 && has_1920x1248 && has_1280x800,
+          "expected scaled resolutions present");
+    check(!asi_disp_mode_is_supported_for_panel(3024u, 1964u, 640u, 480u),
+          "rejects >4x upscale mode");
+    check(!asi_disp_mode_is_supported_for_panel(3024u, 1964u, 3840u, 2160u),
+          "rejects >panel mode");
+
+    /* Aspect-preserving scaling: 1920x1200 -> 3024x1890 centered vertically (y=37). */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 37u && dst.width == 3024u && dst.height == 1890u,
+          "1920x1200 aspect-preserved on 3024x1964");
+    /* Aspect-preserving scaling: 1920x1080 -> 3024x1701 centered vertically (y=131). */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1080u, 3024u, 1964u,
+              ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 131u && dst.width == 3024u && dst.height == 1701u,
+          "1920x1080 aspect-preserved on 3024x1964");
+    /* Stretched fills full panel. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_OK &&
+          dst.x == 0u && dst.y == 0u && dst.width == 3024u && dst.height == 1964u,
+          "stretched fills panel");
+    /* Centered is 1:1 centered. */
+    check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+              ASI_DISP_SCALING_CENTERED, &dst) == ASI_DISP_OK &&
+          dst.x == 552u && dst.y == 382u && dst.width == 1920u && dst.height == 1200u,
+          "centered 1:1 rect");
+    /* >4x upscale rejected. */
+    check(asi_disp_compute_scaled_dst_rect(640u, 400u, 3024u, 1964u,
+              ASI_DISP_SCALING_STRETCHED, &dst) == ASI_DISP_ERR_RANGE,
+          "rejects >4x upscale");
+
+    /* Cursor affine scaling maps logical cursor into primary dst rect. */
+    {
+        struct asi_disp_rect cur_src = { 960u, 600u, 64u, 64u };
+        check(asi_disp_compute_scaled_dst_rect(1920u, 1200u, 3024u, 1964u,
+                  ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &dst) == ASI_DISP_OK,
+              "primary dst for cursor test");
+        check(asi_disp_scale_cursor_rect(1920u, 1200u, &dst, &cur_src, &cur) ==
+                  ASI_DISP_OK &&
+              cur.x == 1512u && cur.y == 982u &&
+              cur.width == 101u && cur.height == 101u,
+              "scaled cursor rect at center");
+    }
 }
 
 int main(void)
@@ -246,6 +328,7 @@ int main(void)
     test_timing_validation();
     test_fps_16_16();
     test_fb_validate();
+    test_scaled_modes_and_rects();
     printf("apple-display-mode: OK\n");
     return 0;
 }

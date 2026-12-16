@@ -300,7 +300,7 @@ static void fake_prop_free(void *opaque, void *buffer)
 
 static const struct asi_dcp_h17g_client_ops ops = {
     fake_call, fake_alloc, fake_map_physical, fake_release, fake_map_piodma,
-    fake_unmap_piodma, fake_clock, fake_prop_alloc, fake_prop_free, NULL, NULL,
+    fake_unmap_piodma, fake_clock, fake_prop_alloc, fake_prop_free, NULL, NULL, NULL, NULL,
 };
 
 static const struct asi_dcp_h17g_window j813_regs[ASI_DCP_H17G_REGISTER_WINDOWS] = {
@@ -616,6 +616,139 @@ static void test_linux_tables(void)
     }
 }
 
+
+struct s2r_trace_entry {
+    char tag[5];
+    uint32_t in_len;
+    uint32_t out_len;
+    uint8_t oob;
+    uint8_t in_bytes[16];
+};
+
+struct s2r_sim {
+    struct s2r_trace_entry log[16];
+    size_t count;
+    uint32_t dart_cb_count;
+    uint32_t dart_cb_last;
+};
+
+static int s2r_call_impl(void *opaque, const char wire_tag[4],
+                         const void *input, uint32_t in_len, uint32_t out_len,
+                         uint8_t *output, uint8_t oob)
+{
+    struct s2r_sim *sim = opaque;
+    struct s2r_trace_entry *e;
+    if (sim->count >= 16)
+        return -1;
+    e = &sim->log[sim->count++];
+    memcpy(e->tag, wire_tag, 4);
+    e->tag[4] = 0;
+    e->in_len = in_len;
+    e->out_len = out_len;
+    e->oob = oob;
+    memset(e->in_bytes, 0, sizeof(e->in_bytes));
+    if (input != NULL && in_len > 0)
+        memcpy(e->in_bytes, input, in_len < 16u ? in_len : 16u);
+    if (output != NULL && out_len > 0)
+        memset(output, 0, out_len);
+    return 0;
+}
+
+static int s2r_call(void *opaque, const char wire_tag[4], const void *input,
+                    uint32_t in_len, uint32_t out_len, uint8_t *output)
+{
+    return s2r_call_impl(opaque, wire_tag, input, in_len, out_len, output, 0);
+}
+
+static int s2r_call_oob(void *opaque, const char wire_tag[4], const void *input,
+                        uint32_t in_len, uint32_t out_len, uint8_t *output)
+{
+    return s2r_call_impl(opaque, wire_tag, input, in_len, out_len, output, 1);
+}
+
+static void s2r_dart_power(void *opaque, uint32_t on)
+{
+    struct s2r_sim *sim = opaque;
+    sim->dart_cb_count++;
+    sim->dart_cb_last = on;
+}
+
+static void test_s2r_sequence(void)
+{
+    struct asi_dcp_h17g_client client;
+    struct asi_dcp_h17g_client_ops ops;
+    struct s2r_sim sim;
+    struct asi_dcp_h17g_window regs[5];
+    uint64_t clocks[2] = {24000000ull, 24000000ull};
+    uint8_t d572_in[4], d572_out[4];
+
+    memset(&ops, 0, sizeof(ops));
+    memset(&sim, 0, sizeof(sim));
+    memset(regs, 0, sizeof(regs));
+    ops.call = s2r_call;
+    ops.call_oob = s2r_call_oob;
+    ops.dart_power = s2r_dart_power;
+
+    CHECK(asi_dcp_h17g_client_init_v27_2(&client, &ops, &sim, regs, 5, 0, 0,
+                                         clocks, 2, 0x2000000ull) ==
+          ASI_DCP_H17G_CLIENT_OK);
+
+    /* Suspend: A464(0) -> A539 x2 -> A537(1) -> A539 -> A462 -> A534(0) on CMD */
+    CHECK(asi_dcp_h17g_client_s2r_power(&client, false, true, false) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 7);
+    CHECK(strcmp(sim.log[0].tag, "A464") == 0 && sim.log[0].in_len == 8 && sim.log[0].oob == 0);
+    CHECK(strcmp(sim.log[1].tag, "A539") == 0 && sim.log[1].in_len == 0 && sim.log[1].oob == 0);
+    CHECK(strcmp(sim.log[2].tag, "A539") == 0 && sim.log[2].in_len == 0 && sim.log[2].oob == 0);
+    CHECK(strcmp(sim.log[3].tag, "A537") == 0 && sim.log[3].in_len == 4 && sim.log[3].in_bytes[0] == 1);
+    CHECK(strcmp(sim.log[4].tag, "A539") == 0 && sim.log[4].in_len == 0);
+    CHECK(strcmp(sim.log[5].tag, "A462") == 0 && sim.log[5].in_len == 0);
+    CHECK(strcmp(sim.log[6].tag, "A534") == 0 && sim.log[6].in_len == 16 && sim.log[6].out_len == 8 && sim.log[6].oob == 0);
+    CHECK(sim.log[6].in_bytes[0] == 0 && sim.log[6].in_bytes[13] == 0xaa &&
+          sim.log[6].in_bytes[14] == 0xaa && sim.log[6].in_bytes[15] == 0xaa);
+
+    /* D572(0) callback -> tracks off + replies 4 zero bytes */
+    memset(d572_in, 0, sizeof(d572_in));
+    memset(d572_out, 0xee, sizeof(d572_out));
+    CHECK(asi_dcp_h17g_client_callback(&client, "D572", d572_in, 4, d572_out, 4) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(all_bytes(d572_out, 4, 0));
+    CHECK(client.dart_power_events == 1 && client.last_dart_power_on == 0);
+    CHECK(sim.dart_cb_count == 1 && sim.dart_cb_last == 0);
+
+    /* AP link release: A550 with 0xaaaa0000 */
+    CHECK(asi_dcp_h17g_client_s2r_release(&client) == ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 8);
+    CHECK(strcmp(sim.log[7].tag, "A550") == 0 && sim.log[7].in_len == 4 && sim.log[7].out_len == 0);
+    CHECK(sim.log[7].in_bytes[0] == 0x00 && sim.log[7].in_bytes[1] == 0x00 &&
+          sim.log[7].in_bytes[2] == 0xaa && sim.log[7].in_bytes[3] == 0xaa);
+
+    /* Wake: same prefix + A534(1) on OOBCMD */
+    sim.count = 0;
+    CHECK(asi_dcp_h17g_client_s2r_power(&client, true, true, true) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(sim.count == 7);
+    CHECK(strcmp(sim.log[6].tag, "A534") == 0 && sim.log[6].oob == 1 &&
+          sim.log[6].in_bytes[0] == 1 && sim.log[6].in_bytes[13] == 0xaa);
+
+    /* D572(1) callback */
+    d572_in[0] = 1;
+    CHECK(asi_dcp_h17g_client_callback(&client, "D572", d572_in, 4, d572_out, 4) ==
+          ASI_DCP_H17G_CLIENT_OK);
+    CHECK(client.dart_power_events == 2 && client.last_dart_power_on == 1);
+    CHECK(sim.dart_cb_count == 2 && sim.dart_cb_last == 1);
+
+    /* Verify T8142 S2R power layout matches PR 1941 */
+    CHECK(asi_dcp_s2r_layout_t8142.disp_cpu == 0x10000u);
+    CHECK(asi_dcp_s2r_layout_t8142.disp_fe == 0x318u);
+    CHECK(asi_dcp_s2r_layout_t8142.disp_sys == 0x290u);
+    CHECK(asi_dcp_s2r_layout_t8142.ret_ff == 0x11ccu);
+    CHECK(asi_dcp_s2r_layout_t8142.ret_mem == 0x11f0u);
+    CHECK(asi_dcp_s2r_layout_t8142.dcp_streams == ((1u << 23) | (1u << 24)));
+    CHECK(asi_dcp_s2r_layout_t8142.disp_streams == ((1u << 0) | (1u << 16)));
+    CHECK(asi_dcp_s2r_layout_t8142.pmc_dcp == 0u && asi_dcp_s2r_layout_t8142.no_secure_port == 1u);
+}
+
 int main(void)
 {
     uint16_t endian = 1;
@@ -624,6 +757,7 @@ int main(void)
     test_start_sequence();
     test_boot_failures();
     test_bounds();
+    test_s2r_sequence();
     puts("IOMFB H17G client: start sequence, callback storm, bounds and Linux "
          "table cross-check passed");
     return 0;

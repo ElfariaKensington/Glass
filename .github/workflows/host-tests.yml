@@ -29,6 +29,9 @@ jobs:
       - name: Check kernel safety across driver sources
         run: python3 tests/check-kernel-safety.py
 
+      - name: Run AIC HAL source contracts
+        run: python3 -m unittest tests.test_aic_hal_hardware_contract
+
       - name: Check for accidental binary blobs or personal paths
         run: |
           ! git ls-files | grep -E '\.(dylib|so|dll|exe|sys|cat|pfx|p12|cer|crt|key|pem|fw|trx|spv|pdb|cache)$'

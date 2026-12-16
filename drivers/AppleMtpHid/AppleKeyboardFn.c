@@ -58,6 +58,23 @@ static const uint8_t kAppleFnConsumerDescriptor[] = {
     0x75U, 0x06U,       /*   Report Size (6) */
     0x95U, 0x01U,       /*   Report Count (1) */
     0x81U, 0x03U,       /*   Input (Constant, Variable, Absolute) */
+    0xC0U,              /* End Collection */
+
+    /* Dedicated Apple Vendor Fn/Globe Application Collection (0x00FF:0x0003)
+     * so Windows Raw Input clients (e.g. globetrot) receive Fn/Globe edges. */
+    0x06U, 0xFFU, 0x00U,/* Usage Page (0x00FF - Apple Vendor Top Case) */
+    0x09U, 0x03U,       /* Usage (0x0003 - KeyboardFn / Globe) */
+    0xA1U, 0x01U,       /* Collection (Application) */
+    0x85U, APPLE_KBD_FN_REPORT_ID_GLOBE, /* Report ID (0x54) */
+    0x15U, 0x00U,       /*   Logical Minimum (0) */
+    0x25U, 0x01U,       /*   Logical Maximum (1) */
+    0x75U, 0x01U,       /*   Report Size (1) */
+    0x95U, 0x01U,       /*   Report Count (1) */
+    0x09U, 0x03U,       /*   Usage (0x0003 - KeyboardFn / Globe) */
+    0x81U, 0x02U,       /*   Input (Data, Variable, Absolute) */
+    0x75U, 0x07U,       /*   Report Size (7) */
+    0x95U, 0x01U,       /*   Report Count (1) */
+    0x81U, 0x03U,       /*   Input (Constant, Variable, Absolute) */
     0xC0U               /* End Collection */
 };
 
@@ -168,6 +185,14 @@ AppleKeyboardFnTranslateReport(
     memset(navPresent, 0, sizeof(navPresent));
     memset(outKeys, 0, sizeof(outKeys));
 
+    fnHeld = (WireReport[9] & APPLE_KBD_FN_BYTE_MASK) != 0U ? 1U : 0U;
+    if (fnHeld != State->LastFnHeld) {
+        State->LastFnHeld = fnHeld;
+        Output->EmitGlobe = 1;
+        Output->GlobeReport[0] = APPLE_KBD_FN_REPORT_ID_GLOBE;
+        Output->GlobeReport[1] = fnHeld ? 1U : 0U;
+    }
+
     /* Preserve rollover error reports verbatim (6x 0x01). */
     if (WireReport[3] == 0x01U && WireReport[4] == 0x01U &&
         WireReport[5] == 0x01U && WireReport[6] == 0x01U) {
@@ -178,7 +203,6 @@ AppleKeyboardFnTranslateReport(
     }
 
     modifiers = WireReport[1];
-    fnHeld = (WireReport[9] & APPLE_KBD_FN_BYTE_MASK) != 0U ? 1U : 0U;
     cmdModHeld = (modifiers & HID_MOD_COMMAND_ANY) != 0U ? 1U : 0U;
 
     for (i = 0U; i < 6U; i++) {

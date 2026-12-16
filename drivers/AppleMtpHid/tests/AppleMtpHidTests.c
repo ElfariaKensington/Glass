@@ -469,6 +469,34 @@ TestControlEventsAndInitBlocks(void)
     assert(command.Kind == AppleMtpControlCommandGpioAck &&
            command.EmbeddedGpioCommandLength == 5U);
 
+    {
+        /* J514s (M3 Pro) MTP emits 20-byte 0xa0 GPIO reset-pulse requests. */
+        static const uint8_t gpio20[20] = {
+            0xa0, 1, 0xa7, 0, 3, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        assert(AppleMtpBuildMessagePacket(
+                   0x12U, 6, 0, AppleMtpInputReport, AppleMtpSetReport, 0,
+                   gpio20, sizeof(gpio20), packet, sizeof(packet), &length) ==
+               AppleMtpSuccess);
+        ParsePacketAndMessage(packet, length, &packetView, &message);
+        assert(AppleMtpParseControlEvent(&message, &event) == AppleMtpSuccess);
+        assert(event.Kind == AppleMtpControlEventGpio &&
+               event.Gpio.Interface == 1U && event.Gpio.Gpio == 0xa7U &&
+               event.Gpio.Command == 3U && event.Gpio.WireLength == 20U);
+        assert(AppleMtpBuildGpioAckPacket(
+                   7, &event.Gpio, 0, packet, sizeof(packet), &length) ==
+               AppleMtpSuccess);
+        ParsePacketAndMessage(packet, length, &packetView, &message);
+        assert(AppleMtpParseControlCommand(&message, &command) ==
+               AppleMtpSuccess);
+        assert(command.Kind == AppleMtpControlCommandGpioAck &&
+               command.TargetInterface == 1U &&
+               command.GpioReturnCode == 0U &&
+               command.EmbeddedGpioCommandLength == 20U &&
+               memcmp(command.EmbeddedGpioCommand, gpio20, 20U) == 0);
+    }
+
     assert(AppleMtpBuildMessagePacket(
                0x11U, 5, 0, AppleMtpFeatureReport, AppleMtpSetReport, 0,
                unsupported, sizeof(unsupported), packet, sizeof(packet),
@@ -1221,12 +1249,44 @@ TestKeyboardFnTranslation(void)
     assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
            APPLE_KBD_CONS_VOL_DEC);
 
-    /* Rollover error report passes through verbatim. */
+    /* Rollover error report passes through verbatim while tracking Fn/Globe edges. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
     memset(r, 0, sizeof(r));
     r[0] = 0x01U;
     memset(&r[3], 0x01U, 6U);
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
     assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 1U);
+
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
+
+    /* Releasing a previously held Fn during rollover emits Globe release immediately. */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[1] == 1U);
+    memset(&r[3], 0x01U, 6U);
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
 }
 
 static void

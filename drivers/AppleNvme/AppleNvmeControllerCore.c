@@ -3,6 +3,17 @@
 
 #include <string.h>
 
+static uint32_t qreg_off(const struct ntasi_ans_hw *hw, uint32_t reg)
+{
+    return reg + hw->queue_reg_shift;
+}
+
+static uint32_t lsq_ctrl_off(const struct ntasi_ans_hw *hw)
+{
+    return hw->linear_sq_ctrl_offset != 0 ? hw->linear_sq_ctrl_offset :
+                                            NTASI_ANS_REG_LINEAR_SQ_CTRL;
+}
+
 static void service(struct ntasi_ans_controller *controller)
 {
     if (controller->ops.service != NULL)
@@ -634,14 +645,15 @@ int ntasi_ans_controller_start_variant(
     }
 
     if (linear) {
+        uint32_t lsq_reg = lsq_ctrl_off(hw);
+
         controller->last_substage = NTASI_ANS_SUBSTAGE_LINEAR_CONFIG;
         if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
-                           NTASI_ANS_REG_LINEAR_SQ_CTRL))
+                           lsq_reg))
             return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
         if (hw->linear_sq_ctrl_present) {
-            value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-            write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
-                    value | NTASI_ANS_LINEAR_SQ_EN);
+            value = read32(controller, lsq_reg);
+            write32(controller, lsq_reg, value | NTASI_ANS_LINEAR_SQ_EN);
         }
         if (hw->prp_null_check_ctrl_present) {
             value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
@@ -670,11 +682,13 @@ int ntasi_ans_controller_start_variant(
 
     controller->last_substage = NTASI_ANS_SUBSTAGE_ADMIN_QUEUE_PROGRAM;
     if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
-                       NTASI_ANS_REG_ASQ))
+                       qreg_off(hw, NTASI_ANS_REG_ASQ)))
         return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
-    write64_lo_hi(controller, NTASI_ANS_REG_ASQ, admin->commands_dma);
-    write64_lo_hi(controller, NTASI_ANS_REG_ACQ, admin->completions_dma);
-    write32(controller, NTASI_ANS_REG_AQA,
+    write64_lo_hi(controller, qreg_off(hw, NTASI_ANS_REG_ASQ),
+                  admin->commands_dma);
+    write64_lo_hi(controller, qreg_off(hw, NTASI_ANS_REG_ACQ),
+                  admin->completions_dma);
+    write32(controller, qreg_off(hw, NTASI_ANS_REG_AQA),
             ntasi_ans_aqa(hw->admin_queue_depth));
     if (linear) {
         /* Linux programs the NVMMU TCB bases after ASQ/ACQ/AQA. */
@@ -687,27 +701,28 @@ int ntasi_ans_controller_start_variant(
         write64_lo_hi(controller, NTASI_ANS_REG_NVMMU_IOSQ_BASE,
                       io->tcbs_dma);
         if (hw->secure_io_queue_registers) {
+            uint32_t ioqa_reg = qreg_off(hw, NTASI_ANS_REG_SECURE_IOQA);
+            uint32_t iocq_reg = qreg_off(hw, NTASI_ANS_REG_SECURE_IOCQ_ADDR);
+            uint32_t iosq_reg = qreg_off(hw, NTASI_ANS_REG_SECURE_IOSQ_ADDR);
+
             /* Match the ordering used by Apple's SPTM path and m1n1: queue
              * geometry, completion queue, then submission queue, with an
              * ordering barrier after each low/high register write. */
             controller->last_substage =
                 NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM;
             if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
-                               NTASI_ANS_REG_SECURE_IOQA))
+                               ioqa_reg))
                 return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
-            write32(controller, NTASI_ANS_REG_SECURE_IOQA,
-                    ntasi_ans_aqa(slots));
+            write32(controller, ioqa_reg, ntasi_ans_aqa(slots));
             dma_write_barrier(controller);
-            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR,
-                    (uint32_t)io->completions_dma);
+            write32(controller, iocq_reg, (uint32_t)io->completions_dma);
             dma_write_barrier(controller);
-            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR + 4u,
+            write32(controller, iocq_reg + 4u,
                     (uint32_t)(io->completions_dma >> 32));
             dma_write_barrier(controller);
-            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR,
-                    (uint32_t)io->commands_dma);
+            write32(controller, iosq_reg, (uint32_t)io->commands_dma);
             dma_write_barrier(controller);
-            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR + 4u,
+            write32(controller, iosq_reg + 4u,
                     (uint32_t)(io->commands_dma >> 32));
             dma_write_barrier(controller);
         }

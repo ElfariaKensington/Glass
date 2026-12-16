@@ -28,6 +28,9 @@ enum ntasi_agx_submission_materialize_status {
 
 struct ntasi_agx_submission_queue_resources {
     uint32_t queue_id;
+    /* NTASI_AGX_GPU_GENERATION_DEFAULT keeps the G14X layouts. */
+    uint32_t gpu_generation;
+    uint32_t core_mask[2]; /* packed SGX CORE_MASKS words, G13 only */
     /* Globally monotonic firmware queue identity.  queue_id above is the
      * bounded logical/KMD ledger slot and may be reused after DestroyContext;
      * firmware_queue_id must not be reused within one firmware epoch. */

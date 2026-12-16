@@ -200,6 +200,21 @@ struct asi_direct_session_ops {
      * ProMotion panels: with swap.timestamp == 0, DCP completes swaps only on
      * every second vblank (60 Hz). NULL preserves legacy zero-timestamp swaps. */
     uint64_t (*now_ticks_24mhz)(void *opaque);
+    /* Optional. Stream-aware whole-SID invalidation; required when sid_dcp ==
+     * sid_scanout (e.g. J313 where both dart-dcp and dart-disp0 use SID 0).
+     * When NULL, the session falls back to invalidate(opaque, sid). */
+    int (*invalidate_stream)(void *opaque, uint32_t stream, uint32_t sid);
+    /* Optional S2R hooks (NULL on non-S2R builds/boards). */
+    void (*cpu_write32)(void *opaque, uint32_t offset, uint32_t value);
+    int (*s2r_disp_dart_streams)(void *opaque, uint32_t on);
+    int (*s2r_power_down)(void *opaque);
+    int (*s2r_power_up)(void *opaque);
+    /* Optional. Atomic 128-bit mailbox accessors required for ASCWrap v8
+     * post-office mailboxes (J804 / T8152). */
+    void (*mailbox_read_pair)(void *opaque, uint32_t offset, uint64_t *lo,
+                              uint64_t *hi);
+    void (*mailbox_write_pair)(void *opaque, uint32_t offset, uint64_t lo,
+                               uint64_t hi);
 };
 
 struct asi_direct_session_config {
@@ -216,8 +231,10 @@ struct asi_direct_session_config {
     uint32_t last_step;
     /* Optional board descriptor; NULL defaults to &asi_dcp_board_j813. */
     const struct asi_dcp_board_config *board;
-    /* Optional iBoot DFB region size for v27.2 A533 registration (0 = default). */
+    /* Optional iBoot DFB region size for v27.2 A533 / v27.3 A534 registration (0 = default). */
     uint64_t dfb_region_size;
+    /* Optional enum asi_dcp_proto_override (0 = use board->proto). */
+    uint32_t proto_override;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -238,6 +255,7 @@ struct asi_direct_report_window {
 struct asi_direct_stream_context {
     struct asi_direct_session *session;
     uint32_t sid;
+    uint32_t stream; /* enum asi_direct_stream_index */
     /* Range build: the DVAs the next scanout-stream invalidate may cover
      * (set by map_scanout around each handoff call; never a whole stream). */
     uint64_t range_first, range_last;
@@ -309,6 +327,7 @@ struct asi_direct_session {
     void *opaque;
     struct asi_direct_session_config config;
     const struct asi_dcp_board_config *board;
+    uint32_t proto; /* effective enum asi_dcp_proto_kind */
     struct asi_direct_stream_context streams[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_dart_handoff_runtime dart[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_asc_transport asc;
@@ -332,6 +351,22 @@ struct asi_direct_session {
     uint8_t crashed;
     uint8_t serviceable; /* RTKit is up: service() may run */
     uint8_t stopped_early; /* config.last_step reached */
+    /* S2R DCP power-off / warm-restart state machine (T8142 / Linux PR 1941). */
+    enum asi_direct_s2r_state {
+        ASI_DIRECT_S2R_RUNNING = 0,      /* DCP CPU running, domains powered */
+        ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
+        ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
+        ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+    } s2r_state;
+    uint8_t s2r_d572_seen;
+    uint32_t s2r_d572_on;
+    uint32_t s2r_last_step;
+    int32_t s2r_last_status;
+    uint32_t s2r_suspends;
+    uint32_t s2r_resumes;
+    int32_t s2r_last_dcpep_status;
+    uint8_t s2r_534_failed; /* A534 OOB failed during resume, use in-band fallback */
+    uint32_t s2r_last_call_idx;
     /* Item 72: the J813 firmware never announces a crashlog buffer at boot
      * (EPMAP has no endpoint 1), so the first crashlog message after RTKit
      * is up IS the crash (boots 77, 83, 85: last rx 0x116100070c4000, then
@@ -399,8 +434,8 @@ struct asi_direct_session {
     uint32_t buffers_mapped;
     uint32_t buffer_failures;
     int32_t last_buffer_failure;
-    /* One swap submit record at a time (0xe9c on H17G, 0xff4 on v27.2). */
-    uint8_t swap_record[ASI_DCP_V27_SWAP_SIZE];
+    /* One swap submit record at a time (0xe9c H17G, 0xff4 v27.2, 0x1144 v27.3). */
+    uint8_t swap_record[ASI_DCP_V27_3_SWAP_SIZE];
     /* Items 88-95: notes for the crash capture. The RTKit runtime acks a
      * syslog line without reading it; the ASC receive wrapper notes
      * SYSLOG_INIT's geometry (DCP's values) and each SYSLOG_LOG index, the
@@ -449,6 +484,7 @@ struct asi_direct_session {
     uint8_t cursor_slot_valid;
     uint8_t cursor_hw_visible;
     uint8_t cursor_clear_pending;
+    uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
 };
 
@@ -488,6 +524,11 @@ int asi_direct_session_service(struct asi_direct_session *session,
 int asi_direct_session_blank(struct asi_direct_session *session,
                            struct asi_direct_swap_result *result);
 
+/* Full DCP S2R power-off and warm-restart (Linux PR 1941 dcp_s2r_suspend /
+ * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
+int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
+int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
  * `nits` (1..500). */
@@ -515,6 +556,8 @@ int asi_direct_session_map_cursor_pages(struct asi_direct_session *session,
 void asi_direct_session_set_cursor_plane(struct asi_direct_session *session,
                                        uint32_t slot,
                                        const struct asi_dcp_h17g_plane *plane);
+void asi_direct_session_set_scaling(struct asi_direct_session *session,
+                                    uint8_t scaling_mode);
 
 /* Serve the mailbox until D590 names result->swap_id or timeout_us passes.
  * OK when it completed, ERR_STATE when it did not. */

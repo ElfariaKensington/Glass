@@ -162,6 +162,36 @@ static const AVD_SOC_PROFILE g_AvdProfileT6031 = {
     .Quirks = 0u,
 };
 
+/* T6030 (J514s / M3 Pro): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
+ * Live ADT (/arm-io/avd @ 0x30A000000, /arm-io/dart-avd @ 0x30B010000,
+ * PMGR 0x350700000 + 0x490 AVD_SYS; IOA2/LS2/LW20 are no_ps in T6030 PMGR). */
+static const AVD_SOC_PROFILE g_AvdProfileT6030 = {
+    .SocId = 0x6030u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
+    .PmgrBase = 0x350700000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 0u,
+    .FabricParentOff = { 0u, 0u, 0u, 0u },
+    .AvdSysOff = 0x490u,
+    .DartBase = 0x30B010000ULL,
+    .DartSize = 0x4000u,
+    .CodeBase = 0x30B080000ULL,
+    .CodeSize = 0x10000u,
+    .SramBase = 0x30B090000ULL,
+    .SramSize = 0x12000u,
+    .MboxBase = 0x30B0A4000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x30B100000ULL,
+    .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedAperture = 0x01092000u,
+    .FwWords = g_AppleAvdFwV4T0,
+    .FwWordCount = APPLE_AVD_FW_V4_T0_WORDS,
+    .Quirks = 0u,
+};
+
 /* T8152 (J804 / M6 / Kopsia): PMGR2 PSD #50, Gen3 dart-avd (1 TiB IOVA window),
  * direct host-driven backend (no CM3 firmware), VPs: HEVC=0..1, H264=4, VP9=8, AV1=9. */
 static const AVD_SOC_PROFILE g_AvdProfileT8152Template = {
@@ -561,6 +591,8 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
 
+    if (chipId == 0x6030u)
+        return &g_AvdProfileT6030;
     if (chipId == 0x6031u || chipId == 0x6034u)
         return &g_AvdProfileT6031;
     if (chipId == 0x8142u)
@@ -2682,6 +2714,94 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
     }
 }
 
+static VOID AvdApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
+{
+    /* Apply a protected DACL granting SY/BA full access and AU/AC/LPAC
+     * (S-1-15-2-2, ALL RESTRICTED APPLICATION PACKAGES) RW access so Chromium
+     * and Edge LPAC GPU sandboxes can open \\.\AppleAvd directly without
+     * relying on the limited WDM SDDL subset in IoCreateDeviceSecure. */
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    SID_IDENTIFIER_AUTHORITY appPkgAuth = { { 0, 0, 0, 0, 0, 15 } };
+    UCHAR sidSy[SECURITY_MAX_SID_SIZE];
+    UCHAR sidBa[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAu[SECURITY_MAX_SID_SIZE];
+    UCHAR sidAc[SECURITY_MAX_SID_SIZE];
+    UCHAR sidLpac[SECURITY_MAX_SID_SIZE];
+    PSID sids[5] = {
+        (PSID)sidSy, (PSID)sidBa, (PSID)sidAu, (PSID)sidAc, (PSID)sidLpac
+    };
+    ACCESS_MASK masks[5] = {
+        FILE_ALL_ACCESS,
+        FILE_ALL_ACCESS,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    };
+
+    RtlZeroMemory(sidSy, sizeof(sidSy));
+    RtlZeroMemory(sidBa, sizeof(sidBa));
+    RtlZeroMemory(sidAu, sizeof(sidAu));
+    RtlZeroMemory(sidAc, sizeof(sidAc));
+    RtlZeroMemory(sidLpac, sizeof(sidLpac));
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidSy, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidSy, 0) = SECURITY_LOCAL_SYSTEM_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidBa, &ntAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidBa, 0) = SECURITY_BUILTIN_DOMAIN_RID;
+    *RtlSubAuthoritySid((PSID)sidBa, 1) = DOMAIN_ALIAS_RID_ADMINS;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAu, &ntAuth, 1))) return;
+    *RtlSubAuthoritySid((PSID)sidAu, 0) = SECURITY_AUTHENTICATED_USER_RID;
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidAc, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidAc, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidAc, 1) = 1u; /* S-1-15-2-1 (AC) */
+
+    if (!NT_SUCCESS(RtlInitializeSid((PSID)sidLpac, &appPkgAuth, 2))) return;
+    *RtlSubAuthoritySid((PSID)sidLpac, 0) = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    *RtlSubAuthoritySid((PSID)sidLpac, 1) = 2u; /* S-1-15-2-2 (LPAC) */
+
+    ULONG aclLen = (ULONG)sizeof(ACL);
+    for (ULONG i = 0u; i < 5u; ++i) {
+        aclLen += (ULONG)sizeof(ACCESS_ALLOWED_ACE) - (ULONG)sizeof(ULONG) +
+                  RtlLengthSid(sids[i]);
+    }
+    aclLen = (aclLen + 3u) & ~3u;
+
+    PACL dacl = (PACL)ExAllocatePool2(POOL_FLAG_PAGED, aclLen, AVD_POOL_TAG);
+    if (!dacl) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: LPAC DACL allocation failed (aclLen=%lu)\n", aclLen);
+        return;
+    }
+
+    SECURITY_DESCRIPTOR sd;
+    NTSTATUS st = RtlCreateAcl(dacl, aclLen, ACL_REVISION);
+    for (ULONG i = 0u; NT_SUCCESS(st) && i < 5u; ++i) {
+        st = RtlAddAccessAllowedAce(dacl, ACL_REVISION, masks[i], sids[i]);
+    }
+    if (NT_SUCCESS(st))
+        st = RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    if (NT_SUCCESS(st))
+        st = RtlSetDaclSecurityDescriptor(&sd, TRUE, dacl, FALSE);
+    if (NT_SUCCESS(st)) {
+        sd.Control |= SE_DACL_PROTECTED;
+        HANDLE hDev = NULL;
+        st = ObOpenObjectByPointer(
+            DevObj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &hDev);
+        if (NT_SUCCESS(st)) {
+            st = ZwSetSecurityObject(hDev, DACL_SECURITY_INFORMATION, &sd);
+            ZwClose(hDev);
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: failed to apply LPAC device DACL (st=0x%08x)\n", (unsigned)st);
+    }
+    ExFreePoolWithTag(dacl, AVD_POOL_TAG);
+}
+
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
@@ -2758,8 +2878,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     UNICODE_STRING devName, symLink, sddl;
     RtlInitUnicodeString(&devName, APPLE_AVD_DEVICE_NAME);
     RtlInitUnicodeString(&symLink, APPLE_AVD_SYMLINK_NAME);
-    /* Allow Authenticated Users RW access so standard media apps can hardware-decode. */
-    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    /* Allow Authenticated Users and AppContainer (UWP/Store/sandboxed media apps) RW access. */
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
     static const GUID devClassGuid = {
         0x4c9e7a21, 0x3b18, 0x4e64, { 0xa5, 0x19, 0x62, 0x84, 0x1f, 0xd0, 0x2c, 0x73 }
     };
@@ -2782,6 +2902,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AvdUnmapAllMmio(&g_Avd);
         return status;
     }
+    AvdApplyLpacDeviceDacl(g_Avd.DeviceObject);
 
     status = IoCreateSymbolicLink(&symLink, &devName);
     if (!NT_SUCCESS(status)) {

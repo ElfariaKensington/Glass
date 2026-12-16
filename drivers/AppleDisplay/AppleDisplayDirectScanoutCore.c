@@ -20,8 +20,13 @@ static struct asi_direct_external_surface *find(struct asi_direct_external *b,
 static int healthy(const struct asi_direct_external *b)
 {
     const struct asi_direct_session *s = b->session;
-    return s != NULL && s->started && !s->crashed && !s->dart_stopped &&
-           !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+    /* Reject MMIO/DART operations when S2R has domains powered off */
+    if (s == NULL || !s->started || s->crashed || s->dart_stopped)
+        return 0;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_FAULTED)
+        return 0;
+    return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
 }
 static void release_if_empty(struct asi_direct_external *b)
 {
@@ -174,17 +179,34 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_DIRECT_SESSION_ERR_STATE;
+    uint32_t max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
     if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
          format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
-        width != b->inherited.width || height != b->inherited.height ||
-        stride != b->inherited.stride || width == 0 || height == 0 ||
+        width < 32u || height < 32u ||
+        width > b->inherited.width || height > b->inherited.height ||
+        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
+        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
+        stride < width * 4u || (stride & 63u) != 0u ||
+        stride > max_stride ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
         (bytes + PAGE - 1u) / PAGE != count || b->next_token == UINT64_MAX)
         { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
-    for (i = 0; i < count; i++)
-        if (pages[i] == 0 || ntasi_dart_pte_encode(&ntasi_dart_params_t8110,
-                pages[i], 0, &pte) != NTASI_DART_OK)
-            { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    {
+        const bool is_t8020 =
+            b->session->board != NULL && b->session->board->dart_t8020 != 0u;
+        const bool is_gen3 =
+            b->session->board != NULL && b->session->board->dart_gen3 != 0u;
+        const struct ntasi_dart_params *dart_params =
+            is_t8020 ? &ntasi_dart_params_t8020
+                     : (is_gen3 ? &ntasi_dart_params_gen3
+                                : &ntasi_dart_params_t8110);
+        for (i = 0; i < count; i++)
+            if (pages[i] == 0 ||
+                (is_t8020 && (pages[i] >> 36u) != 0u) ||
+                ntasi_dart_pte_encode(dart_params, pages[i], 0, &pte) !=
+                    NTASI_DART_OK)
+                { release_if_empty(b); return ASI_DIRECT_SESSION_ERR_ARGUMENT; }
+    }
     for (i = 0; i < ASI_DIRECT_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token == 0) { f = &b->surfaces[i]; break; }
     if (f == NULL)
@@ -207,6 +229,9 @@ int asi_direct_external_map(struct asi_direct_external *b, const uint64_t *pages
     memset(f, 0, sizeof(*f));
     f->token = b->next_token++;
     f->fb = b->inherited;
+    f->fb.width = width;
+    f->fb.height = height;
+    f->fb.stride = stride;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
     f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
@@ -297,6 +322,36 @@ int asi_direct_external_set_surface_color(struct asi_direct_external *b,
     f->fb.colorspace = colorspace;
     f->fb.xfer_func = xfer_func;
     f->fb.edr_headroom_x1000 = edr_headroom_x1000;
+    return 0;
+}
+int asi_direct_external_reconfigure(struct asi_direct_external *b,
+    uint64_t token, uint32_t width, uint32_t height, uint32_t stride)
+{
+    struct asi_direct_external_surface *f;
+    uint32_t max_stride;
+    uint64_t bytes;
+
+    if (b == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    f = find(b, token);
+    if (f == NULL || !f->ready)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!f->retired)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    max_stride = (width <= 16384u) ? ((width * 4u + 127u) & ~127u) : 0u;
+    bytes = (uint64_t)stride * height;
+    if (width < 32u || height < 32u ||
+        width > b->inherited.width || height > b->inherited.height ||
+        (uint64_t)b->inherited.width > (uint64_t)width * 4u ||
+        (uint64_t)b->inherited.height > (uint64_t)height * 4u ||
+        stride < width * 4u || (stride & 63u) != 0u ||
+        stride > max_stride || bytes == 0u || bytes > f->mapped)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    f->fb.width = width;
+    f->fb.height = height;
+    f->fb.stride = stride;
     return 0;
 }
 int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
@@ -570,6 +625,15 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
             return status;
         }
         o->saved_nits = level;
+        if (s->ops.s2r_power_down != NULL) {
+            status = asi_direct_session_s2r_suspend(s);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                s->window = &o->on_window;
+                o->blank_failures++;
+                o->last_status = status;
+                return status;
+            }
+        }
         o->panel_on = 0;
         o->blanks++;
     } else {
@@ -583,6 +647,17 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
+        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+            s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+            s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+            status = asi_direct_session_s2r_resume(s);
+            if (status != ASI_DIRECT_SESSION_OK) {
+                s->window = &o->off_window;
+                o->restore_failures++;
+                o->last_status = status;
+                return status;
+            }
+        }
         b->internal_op = 1;
         b->internal_id = 0;
         b->internal_done = 0;

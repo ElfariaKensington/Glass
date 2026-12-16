@@ -228,6 +228,7 @@ static int apple_pmgr_gpu_change(
     apple_pmgr_trace_step(trace, step, snapshot);
     if (!apple_pmgr_mode_valid(apple_pmgr_ps_target(snapshot)) ||
         (domain == APPLE_PMGR_GPU_AFR &&
+         (io->flags & APPLE_PMGR_GPU_IO_AFR_SHARED) == 0u &&
          apple_pmgr_ps_min(snapshot) != APPLE_PMGR_PS_CLKGATE))
         return APPLE_PMGR_TRANSITION_BLOCKED;
     if (apple_pmgr_mode_reached(snapshot, target_mode) &&
@@ -351,6 +352,8 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
         apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_ARGUMENT, 0);
         return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_INVALID);
     }
+    if ((io->flags & APPLE_PMGR_GPU_IO_NO_GPX) != 0u)
+        goto afr;
     if (io->read(io->opaque, APPLE_PMGR_GPU_GPX, &gpx) != 0) {
         apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_GPX_READ, 0);
         return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_IO);
@@ -411,6 +414,7 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
         apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_GPX_ACTUAL, gpx);
         return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_BLOCKED);
     }
+afr:
     if (io->read(io->opaque, APPLE_PMGR_GPU_AFR, &afr) != 0) {
         apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_AFR_READ, 0);
         return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_IO);
@@ -431,7 +435,8 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
     changes[0].domain = APPLE_PMGR_GPU_AFR;
     changes[0].original_snapshot = afr;
     changes[0].original_mode = apple_pmgr_ps_target(afr);
-    if (apple_pmgr_ps_min(afr) != APPLE_PMGR_PS_CLKGATE) {
+    if ((io->flags & APPLE_PMGR_GPU_IO_AFR_SHARED) == 0u &&
+        apple_pmgr_ps_min(afr) != APPLE_PMGR_PS_CLKGATE) {
         if (io->write(io->opaque, APPLE_PMGR_GPU_AFR,
                       apple_pmgr_linux_set_min_value(
                           afr, APPLE_PMGR_PS_CLKGATE)) != 0) {
@@ -558,7 +563,8 @@ int apple_pmgr_gpu_enable_auto(const struct apple_pmgr_gpu_io *io,
      * return to the hardware-managed policy used by Linux. */
     rc = apple_pmgr_gpu_enable_auto_one(
         io, APPLE_PMGR_GPU_GFX, &changes[0]);
-    if (rc == APPLE_PMGR_TRANSITION_OK)
+    if (rc == APPLE_PMGR_TRANSITION_OK &&
+        (io->flags & APPLE_PMGR_GPU_IO_AFR_SHARED) == 0u)
         rc = apple_pmgr_gpu_enable_auto_one(
             io, APPLE_PMGR_GPU_AFR, &changes[1]);
     if (rc != APPLE_PMGR_TRANSITION_OK) {
@@ -711,9 +717,11 @@ int apple_pmgr_gpu_power_down(const struct apple_pmgr_gpu_io *io,
         }
         return rc;
     }
-    rc = apple_pmgr_gpu_change(
-        io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_PWRGATE, false, &changes[1],
-        NULL, APPLE_PMGR_GPU_UP_STEP_NONE);
+    rc = (io->flags & APPLE_PMGR_GPU_IO_AFR_SHARED) != 0u
+             ? APPLE_PMGR_TRANSITION_OK
+             : apple_pmgr_gpu_change(
+                   io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_PWRGATE, false,
+                   &changes[1], NULL, APPLE_PMGR_GPU_UP_STEP_NONE);
     if (rc != APPLE_PMGR_TRANSITION_OK) {
         if (apple_pmgr_gpu_rollback(io, changes, 2) !=
             APPLE_PMGR_TRANSITION_OK) {

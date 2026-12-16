@@ -80,6 +80,8 @@ BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter);
  * error path that cannot guarantee the model is still valid.
  */
 VOID AppleMcaSafetyPanic(PNTASI_MCA_ADAPTER Adapter, ULONG Reason);
+/* Caller holds HwLock. */
+VOID AppleMcaSafetyPanicLocked(PNTASI_MCA_ADAPTER Adapter, ULONG Reason);
 
 /* Read INT_LTCH0 and TEMP from all six amplifiers and feed them in.  Called
  * from the watchdog; exposed so the bring-up IOCTL can force a refresh. */

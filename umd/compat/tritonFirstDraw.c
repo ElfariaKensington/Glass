@@ -16,7 +16,12 @@
 #include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
-#define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
+static const WCHAR *const g_fd_device_keys[] = {
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6030\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0",
+};
 #define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
@@ -64,18 +69,22 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
     WCHAR driver[64], path[128];
     DWORD size;
     HKEY key;
-    LONG status;
+    LONG status = ERROR_FILE_NOT_FOUND;
+    size_t i;
 
     (void)once; (void)param; (void)ctx;
-    g_fd_step = "open Enum\\ACPI\\AURA8171\\0";
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_DEVICE_KEY, 0,
-                           KEY_QUERY_VALUE, &key);
-    if (status == ERROR_SUCCESS) {
-        g_fd_step = "read Driver";
-        size = sizeof(driver);
-        status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
-                              driver, &size);
-        RegCloseKey(key);
+    g_fd_step = "open Enum\\ACPI device key";
+    for (i = 0; i < ARRAYSIZE(g_fd_device_keys); ++i) {
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
+                          KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            g_fd_step = "read Driver";
+            size = sizeof(driver);
+            status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
+                                  driver, &size);
+            RegCloseKey(key);
+            if (status == ERROR_SUCCESS)
+                break;
+        }
     }
     if (status == ERROR_SUCCESS &&
         (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||
@@ -291,7 +300,10 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
                     "0x%08lx length %lu", (unsigned long)status, got);
         return TRUE;
     }
-    wcscpy(path, g_fd_log);
+    if (g_fd_log[0] != L'\0')
+        wcscpy(path, g_fd_log);
+    else
+        wcscpy(path, L"C:\\Users\\Public\\fd.log");
     slash = wcsrchr(path, L'\\');
     if (slash == NULL || slash == path ||
         (size_t)(slash - path) + 40u >= ARRAYSIZE(path)) {
@@ -339,9 +351,11 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
     for (DWORD i = 0; i < n; ++i)
         if (text[i] < ' ' || text[i] > '~')
             text[i] = '?';
-    /* The latch is per dwm.exe process (one dwm.exe per boot, every device for
-     * its life). If Windows unloads and reloads this DLL inside the same
-     * dwm.exe PID after a device teardown, keep the latch for its owner PID. */
+    /* The latch is per dwm.exe process, with bounded restart recovery if the
+     * previous dwm.exe exited (e.g. after a TDR or display reset). If Windows
+     * unloads and reloads this DLL inside the same dwm.exe PID, keep the latch
+     * for its owner PID. If the recorded PID has exited and restart count < 8,
+     * take over the latch so DWM recovers instead of looping on 0x889800b0. */
     {
         char own[32];
         int own_n = _snprintf_s(own, sizeof(own), _TRUNCATE,
@@ -351,6 +365,54 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
             g_fd_latch_won = TRUE;
             tritonFdLog("gate: latch retained by owner %s", text);
             return TRUE;
+        }
+    }
+    {
+        unsigned long old_pid = 0;
+        unsigned long restarts = 0;
+        BOOL holder_alive = TRUE;
+
+        if (strncmp(text, "pid ", 4) == 0) {
+            char *endp = NULL;
+            old_pid = strtoul(text + 4, &endp, 10);
+            if (endp != NULL) {
+                const char *rp = strstr(endp, "restarts ");
+                if (rp != NULL)
+                    restarts = strtoul(rp + 9, NULL, 10);
+            }
+        }
+        if (old_pid != 0 && old_pid != (unsigned long)GetCurrentProcessId()) {
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                    (DWORD)old_pid);
+            if (hp != NULL) {
+                DWORD exit_code = 0;
+                if (GetExitCodeProcess(hp, &exit_code) &&
+                    exit_code != STILL_ACTIVE)
+                    holder_alive = FALSE;
+                CloseHandle(hp);
+            } else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                holder_alive = FALSE;
+            }
+        }
+        if (!holder_alive && restarts < 8ul) {
+            HANDLE wf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (wf != INVALID_HANDLE_VALUE) {
+                unsigned long next_restarts = restarts + 1ul;
+                GetSystemTime(&now);
+                n = (DWORD)_snprintf_s(
+                    text, sizeof(text), _TRUNCATE,
+                    "pid %lu restarts %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
+                    GetCurrentProcessId(), next_restarts, now.wYear, now.wMonth,
+                    now.wDay, now.wHour, now.wMinute, now.wSecond);
+                if ((int)n > 0)
+                    (void)WriteFile(wf, text, n, &n, NULL);
+                CloseHandle(wf);
+                g_fd_latch_won = TRUE;
+                tritonFdLog("gate: latch recovered from dead pid %lu (%lu/8), "
+                            "marker %ls", old_pid, next_restarts, slash + 1);
+                return TRUE;
+            }
         }
     }
     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
@@ -399,6 +461,14 @@ tritonFdEnvClear(void *ctx)
     (void)ctx;
     (void)_putenv_s(FD_ENV, "");
     (void)SetEnvironmentVariableA(FD_ENV, NULL);
+}
+
+void
+tritonFdBridgeOff(unsigned generation)
+{
+    tritonFdEnvClear(NULL);
+    tritonFdLog("gate: G%u adapter has no runtime-device bridge; %s cleared, "
+                "the backend opens its own device", generation, FD_ENV);
 }
 
 /* Why the decision refused, for the log only (the decision is made by

@@ -268,6 +268,22 @@ bool asi_disp_fb_is_j516c_native(uint32_t width, uint32_t height,
            stride == ASI_DISP_J516C_STRIDE;
 }
 
+int asi_disp_timing_j313_fixed(uint32_t refresh_hz,
+                                struct asi_disp_timing *out)
+{
+    if (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ)
+        return ASI_DISP_ERR_RANGE;
+    return asi_disp_timing_mu_rb(ASI_DISP_J313_WIDTH, ASI_DISP_J313_HEIGHT,
+                                  refresh_hz, out);
+}
+
+bool asi_disp_fb_is_j313_native(uint32_t width, uint32_t height,
+                                uint32_t stride)
+{
+    return width == ASI_DISP_J313_WIDTH && height == ASI_DISP_J313_HEIGHT &&
+           stride == ASI_DISP_J313_STRIDE;
+}
+
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
                                          bool iomfb_ready,
                                          bool fixed_120_enabled,
@@ -333,4 +349,255 @@ bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t strid
 {
     return width == ASI_DISP_J414S_WIDTH && height == ASI_DISP_J414S_HEIGHT &&
            stride == ASI_DISP_J414S_STRIDE;
+}
+
+static void scaled_mode_try_append(struct asi_disp_mode_size *out,
+                                   uint32_t *count, uint32_t max_out,
+                                   uint32_t panel_w, uint32_t panel_h,
+                                   uint32_t w, uint32_t h)
+{
+    uint32_t i;
+
+    if (*count >= max_out || w < 640u || h < 480u)
+        return;
+    if ((w & 15u) != 0u || (h & 1u) != 0u)
+        return;
+    if (w > panel_w || h > panel_h || (w == panel_w && h == panel_h))
+        return;
+    if ((uint64_t)panel_w > (uint64_t)w * 4u ||
+        (uint64_t)panel_h > (uint64_t)h * 4u)
+        return;
+    for (i = 0u; i < *count; i++) {
+        if (out[i].width == w && out[i].height == h)
+            return;
+    }
+    out[*count].width = w;
+    out[*count].height = h;
+    (*count)++;
+}
+
+static uint32_t scaled_height_for_aspect(uint32_t width, uint32_t panel_w,
+                                         uint32_t panel_h)
+{
+    uint32_t h;
+
+    if (panel_w == 0u || panel_h == 0u)
+        return 0u;
+    h = (uint32_t)(((uint64_t)width * (uint64_t)panel_h + panel_w / 2u) /
+                   (uint64_t)panel_w);
+    h = (h + 1u) & ~1u;
+    if (h > panel_h)
+        h = panel_h & ~1u;
+    return h;
+}
+
+uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
+                                         struct asi_disp_mode_size *out,
+                                         uint32_t max_out)
+{
+    static const uint32_t aspect_widths[] = { 2560u, 1920u, 1520u, 1280u };
+    static const struct asi_disp_mode_size std_modes[] = {
+        { 2560u, 1600u },
+        { 2560u, 1440u },
+        { 1920u, 1200u },
+        { 1920u, 1080u },
+        { 1680u, 1050u },
+        { 1600u, 900u  },
+        { 1440u, 900u  },
+        { 1280u, 800u  },
+        { 1280u, 720u  },
+    };
+    uint32_t count = 0u;
+    uint32_t i;
+
+    if (out == NULL || max_out == 0u || panel_w == 0u || panel_h == 0u)
+        return 0u;
+    /* Index 0 is always the native panel resolution. */
+    out[count].width = panel_w;
+    out[count].height = panel_h;
+    count++;
+    if (panel_w < 640u || panel_h < 480u)
+        return count;
+    /* Emit native-aspect scaled modes first, then standard 16:10 / 16:9 modes,
+     * keeping all entries 16-pixel width-aligned (64B DCP stride alignment). */
+    for (i = 0u; i < sizeof(aspect_widths) / sizeof(aspect_widths[0]); i++) {
+        uint32_t w = aspect_widths[i];
+        uint32_t h = scaled_height_for_aspect(w, panel_w, panel_h);
+        scaled_mode_try_append(out, &count, max_out, panel_w, panel_h, w, h);
+    }
+    for (i = 0u; i < sizeof(std_modes) / sizeof(std_modes[0]); i++) {
+        scaled_mode_try_append(out, &count, max_out, panel_w, panel_h,
+                               std_modes[i].width, std_modes[i].height);
+    }
+    return count;
+}
+
+bool asi_disp_mode_is_supported_for_panel(uint32_t panel_w, uint32_t panel_h,
+                                          uint32_t width, uint32_t height)
+{
+    struct asi_disp_mode_size modes[ASI_DISP_MAX_SCALED_MODES];
+    uint32_t count;
+    uint32_t i;
+
+    if (panel_w == 0u || panel_h == 0u || width == 0u || height == 0u)
+        return false;
+    if (width == panel_w && height == panel_h)
+        return true;
+    count = asi_disp_scaled_modes_for_panel(panel_w, panel_h, modes,
+                                            ASI_DISP_MAX_SCALED_MODES);
+    for (i = 0u; i < count; i++) {
+        if (modes[i].width == width && modes[i].height == height)
+            return true;
+    }
+    return false;
+}
+
+int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
+                                     uint32_t panel_w, uint32_t panel_h,
+                                     enum asi_disp_scaling scaling,
+                                     struct asi_disp_rect *dst)
+{
+    uint32_t dw = 0u;
+    uint32_t dh = 0u;
+    uint32_t dx = 0u;
+    uint32_t dy = 0u;
+
+    if (dst == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    dst->x = 0u;
+    dst->y = 0u;
+    dst->width = 0u;
+    dst->height = 0u;
+    if (src_w == 0u || src_h == 0u || panel_w == 0u || panel_h == 0u ||
+        src_w > panel_w || src_h > panel_h)
+        return ASI_DISP_ERR_RANGE;
+
+    if (src_w == panel_w && src_h == panel_h) {
+        dst->x = 0u;
+        dst->y = 0u;
+        dst->width = panel_w;
+        dst->height = panel_h;
+        return ASI_DISP_OK;
+    }
+
+    switch (scaling) {
+    case ASI_DISP_SCALING_IDENTITY:
+        return ASI_DISP_ERR_RANGE;
+    case ASI_DISP_SCALING_CENTERED:
+        dw = src_w;
+        dh = src_h;
+        dx = (panel_w - dw) / 2u;
+        dy = (panel_h - dh) / 2u;
+        break;
+    case ASI_DISP_SCALING_STRETCHED:
+        dw = panel_w;
+        dh = panel_h;
+        dx = 0u;
+        dy = 0u;
+        break;
+    case ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX:
+        if ((uint64_t)src_w * (uint64_t)panel_h >=
+            (uint64_t)panel_w * (uint64_t)src_h) {
+            dw = panel_w;
+            dh = (uint32_t)(((uint64_t)panel_w * (uint64_t)src_h +
+                             (uint64_t)src_w / 2u) /
+                            (uint64_t)src_w);
+            if (dh == 0u)
+                dh = 1u;
+            if (dh > panel_h)
+                dh = panel_h;
+        } else {
+            dh = panel_h;
+            dw = (uint32_t)(((uint64_t)panel_h * (uint64_t)src_w +
+                             (uint64_t)src_h / 2u) /
+                            (uint64_t)src_h);
+            if (dw == 0u)
+                dw = 1u;
+            if (dw > panel_w)
+                dw = panel_w;
+        }
+        dx = (panel_w - dw) / 2u;
+        dy = (panel_h - dh) / 2u;
+        break;
+    default:
+        return ASI_DISP_ERR_RANGE;
+    }
+
+    /* DCP hardware scaler supports at most 2x downscale and 4x upscale. */
+    if ((uint64_t)src_w > (uint64_t)dw * 2u ||
+        (uint64_t)dw > (uint64_t)src_w * 4u ||
+        (uint64_t)src_h > (uint64_t)dh * 2u ||
+        (uint64_t)dh > (uint64_t)src_h * 4u ||
+        (uint64_t)dx + (uint64_t)dw > (uint64_t)panel_w ||
+        (uint64_t)dy + (uint64_t)dh > (uint64_t)panel_h)
+        return ASI_DISP_ERR_RANGE;
+
+    dst->x = dx;
+    dst->y = dy;
+    dst->width = dw;
+    dst->height = dh;
+    return ASI_DISP_OK;
+}
+
+int asi_disp_scale_cursor_rect(uint32_t src_w, uint32_t src_h,
+                               const struct asi_disp_rect *primary_dst,
+                               const struct asi_disp_rect *cursor_in_src,
+                               struct asi_disp_rect *out_panel_dst)
+{
+    uint32_t x0, x1, y0, y1, w, h;
+
+    if (primary_dst == NULL || cursor_in_src == NULL || out_panel_dst == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (src_w == 0u || src_h == 0u ||
+        primary_dst->width == 0u || primary_dst->height == 0u ||
+        cursor_in_src->width == 0u || cursor_in_src->height == 0u ||
+        (uint64_t)cursor_in_src->x + (uint64_t)cursor_in_src->width > src_w ||
+        (uint64_t)cursor_in_src->y + (uint64_t)cursor_in_src->height > src_h)
+        return ASI_DISP_ERR_RANGE;
+
+    if (src_w == primary_dst->width && src_h == primary_dst->height) {
+        out_panel_dst->x = primary_dst->x + cursor_in_src->x;
+        out_panel_dst->y = primary_dst->y + cursor_in_src->y;
+        out_panel_dst->width = cursor_in_src->width;
+        out_panel_dst->height = cursor_in_src->height;
+        return ASI_DISP_OK;
+    }
+
+    x0 = primary_dst->x +
+         (uint32_t)(((uint64_t)cursor_in_src->x * (uint64_t)primary_dst->width) /
+                    (uint64_t)src_w);
+    x1 = primary_dst->x +
+         (uint32_t)(((uint64_t)(cursor_in_src->x + cursor_in_src->width) *
+                         (uint64_t)primary_dst->width +
+                     (uint64_t)src_w - 1u) /
+                    (uint64_t)src_w);
+    if (x1 > primary_dst->x + primary_dst->width)
+        x1 = primary_dst->x + primary_dst->width;
+    w = (x1 > x0) ? (x1 - x0) : 1u;
+    if ((uint64_t)w > (uint64_t)cursor_in_src->width * 4u)
+        w = cursor_in_src->width * 4u;
+    if (x0 + w > primary_dst->x + primary_dst->width)
+        x0 = primary_dst->x + primary_dst->width - w;
+
+    y0 = primary_dst->y +
+         (uint32_t)(((uint64_t)cursor_in_src->y * (uint64_t)primary_dst->height) /
+                    (uint64_t)src_h);
+    y1 = primary_dst->y +
+         (uint32_t)(((uint64_t)(cursor_in_src->y + cursor_in_src->height) *
+                         (uint64_t)primary_dst->height +
+                     (uint64_t)src_h - 1u) /
+                    (uint64_t)src_h);
+    if (y1 > primary_dst->y + primary_dst->height)
+        y1 = primary_dst->y + primary_dst->height;
+    h = (y1 > y0) ? (y1 - y0) : 1u;
+    if ((uint64_t)h > (uint64_t)cursor_in_src->height * 4u)
+        h = cursor_in_src->height * 4u;
+    if (y0 + h > primary_dst->y + primary_dst->height)
+        y0 = primary_dst->y + primary_dst->height - h;
+
+    out_panel_dst->x = x0;
+    out_panel_dst->y = y0;
+    out_panel_dst->width = w;
+    out_panel_dst->height = h;
+    return ASI_DISP_OK;
 }

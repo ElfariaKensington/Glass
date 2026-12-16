@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 3
 #include "CentauriWifi.h"
+#include "../AppleWifiCommon/WifiCountryWin.h"
 
 /* The WiFiCx owner is C++ and cannot use this macro (it expands to
  * `extern "C" extern const ...`, which clang rejects there), so the context
@@ -17,9 +18,12 @@ WIFI_DEVICE *WifiGetContext(WDFOBJECT Object) { return WifiGet(Object); }
  * a default KMDF timer rounds every request up to the 15.6 ms clock tick
  * (N1-17: 36 ms average LAN ping, 12-18 Mbps down, 6% RX dropped). */
 #define WIFI_POLL_MS 1
+/* Data-timer defaults; WIFI_TUNE (WifiDataPollUs/IdleUs/HoldMs) overrides. */
 #define WIFI_DATA_ACTIVE_US 250
-#define WIFI_DATA_IDLE_MS 1
+#define WIFI_DATA_IDLE_US 1000
 #define WIFI_DATA_HOLD_MS 20
+/* Link-layer ceiling: 2 spatial streams, EHT 320 MHz MCS13 (5764.7 Mbit/s). */
+#define WIFI_LINK_MAX_BPS 5764700000ULL
 typedef struct _WIFI_QUEUE {
     WIFI_DEVICE *Device;
     BOOLEAN Receive, Cancelled;
@@ -57,12 +61,20 @@ static VOID WifiKickDataTimer(WIFI_DEVICE *W) {
     InterlockedExchange64(&W->LastDataActivity, (LONG64)CenNow());
     if (W->DataTimer && !InterlockedCompareExchange(&W->Stopping, 0, 0) && !W->Bus.Faulted &&
         InterlockedCompareExchange(&W->DataTimerFast, 1, 0) == 0)
-        WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(WIFI_DATA_ACTIVE_US));
+        WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(W->Tune.DataPollUs));
 }
 
+/* The link speed reported to NetAdapterCx: the firmware's measured station
+ * rates once WifiLinkStatsQuery has them, else the previous static estimate. */
+static VOID WifiLinkSpeeds(const WIFI_DEVICE *W, ULONG64 *Tx, ULONG64 *Rx) {
+    ULONG64 guess = W->Cx.Band ? 866700000ULL : 144400000ULL;
+    *Tx = W->LinkStatsValid && W->LinkTxKbps ? (ULONG64)W->LinkTxKbps * 1000u : guess;
+    *Rx = W->LinkStatsValid && W->LinkRxKbps ? (ULONG64)W->LinkRxKbps * 1000u : *Tx;
+}
 VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
     NET_ADAPTER_LINK_STATE state; NETADAPTER adapter;
     W->Connected = Connected;
+    if (!Connected) { W->LinkStatsValid = FALSE; W->LinkTxKbps = W->LinkRxKbps = 0; }
     adapter = (NETADAPTER)InterlockedCompareExchangePointer((PVOID volatile *)&W->Adapter, NULL, NULL);
     if (!adapter) return;
     /* Once teardown has begun, the adapter may already be leaving WiFiCx and
@@ -71,14 +83,21 @@ VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
         InterlockedIncrement(&W->LateLinks); WifiStopNote(W, 0x60u | (Connected ? 1u : 0u));
         return;
     }
-    if (Connected)
-        NET_ADAPTER_LINK_STATE_INIT(&state, W->Cx.Band ? 866700000ULL : 144400000ULL,
+    if (Connected) {
+        ULONG64 tx, rx;
+        WifiLinkSpeeds(W, &tx, &rx);
+        NET_ADAPTER_LINK_STATE_INIT(&state, tx,
             MediaConnectStateConnected, MediaDuplexStateFull,
             NetAdapterPauseFunctionTypeUnsupported,
             NetAdapterAutoNegotiationFlagNone);
+        state.RxLinkSpeed = rx;
+    }
     else NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&state);
     if (WifiCxGuard(W, 0x62u | (Connected ? 1u : 0u))) { InterlockedIncrement(&W->Suppressed); return; }
     NetAdapterSetLinkState(adapter, &state);
+}
+VOID WifiLinkRefresh(WIFI_DEVICE *W) {
+    if (W->Connected) WifiLink(W, TRUE);
 }
 
 static VOID WifiWakeQueue(WIFI_DEVICE *W, BOOLEAN Receive) {
@@ -156,14 +175,23 @@ VOID WifiTimer(WDFTIMER Timer) {
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     DECLARE_CONST_UNICODE_STRING(lateName, L"AppleCentauriWifiFaultLateV1");
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
+    DECLARE_CONST_UNICODE_STRING(perfName, L"AppleCentauriWifiPerfV1");
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
     BOOLEAN fault, capture = FALSE, late = FALSE;
-    ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0;
+    ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0, perf[WIFI_PERF_RECORD], perfCount = 0;
     if (InterlockedCompareExchange(&w->Stopping, 0, 0)) return;
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
     if (w->Bus.Running && !NT_SUCCESS(WifiPoll(w))) {
         w->Ready = FALSE; WifiLink(w, FALSE);
+    }
+    {
+        UINT64 now = CenNow();
+        if (now - w->TrafficWindow >= 500) {
+            ULONG frames = w->TxSubmitted + w->RxDelivered;
+            if (frames - w->TrafficSeen >= WIFI_BUSY_FRAMES) w->BusyTime = now;
+            w->TrafficSeen = frames; w->TrafficWindow = now;
+        }
     }
     /* Admin-armed one-shot test: fault the session exactly as a firmware abort
      * would be seen, so the whole recovery path runs on demand. */
@@ -184,7 +212,13 @@ VOID WifiTimer(WDFTIMER Timer) {
     else if (fault && !w->FaultLateRecorded) { w->FaultLateRecorded = late = TRUE; count = WifiFaultLate(w, record); }
     /* The gate closed in a drain (firmware disconnect or failing connect-complete). */
     if (w->PortDirty) portCount = WifiPortSnapshot(w, port);
+    /* Data-path and link counters, every 10 s while connected. */
+    if (w->Connected && !fault && CenNow() >= w->PerfRecordNext) {
+        w->PerfRecordNext = CenNow() + 10000;
+        perfCount = WifiPerfSnapshot(w, perf);
+    }
     WdfWaitLockRelease(w->Bus.Lock);
+    if (perfCount) WifiRecord(device, &perfName, perf, perfCount);
     if (capture) WifiRecord(device, &faultName, record, count);
     if (late) WifiRecord(device, &lateName, record, count);
     if (portCount) WifiRecord(device, &portName, port, portCount);
@@ -201,8 +235,8 @@ VOID WifiTimer(WDFTIMER Timer) {
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(capture ? 1000 : WIFI_POLL_MS));
 }
 /* High-resolution DISPATCH_LEVEL timer for low-latency RX/TX completion wakes
- * without system worker-thread scheduling jitter. Runs at 250 us while traffic
- * is active and backs off to 1 ms when idle. */
+ * without system worker-thread scheduling jitter. Runs at WifiDataPollUs (250
+ * us) while traffic is active and backs off to WifiDataIdleUs (1 ms) when idle. */
 VOID WifiDataTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
@@ -210,6 +244,13 @@ VOID WifiDataTimer(WDFTIMER Timer) {
     UINT64 now, last;
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted) return;
     if (w->DataReady) {
+        /* Deferred (coalesced) data doorbells are rung here at the latest. */
+        if (w->DoorbellPending[0] || w->DoorbellPending[1]) {
+            KIRQL irql;
+            WifiDataLockAcquire(w, &irql);
+            if (w->DataReady && !w->Bus.Faulted) WifiDataDoorbellFlush(w);
+            WifiDataLockRelease(w, irql);
+        }
         if (WifiDataHasTxDone(w)) txDone = WifiDataTxComplete(w);
         hasRx = WifiDataHasRx(w);
         if (txDone) WifiWakeQueue(w, FALSE);
@@ -220,11 +261,10 @@ VOID WifiDataTimer(WDFTIMER Timer) {
     now = CenNow();
     if (txDone || hasRx) InterlockedExchange64(&w->LastDataActivity, (LONG64)now);
     last = (UINT64)InterlockedCompareExchange64(&w->LastDataActivity, 0, 0);
-    active = txDone || hasRx || (last && now >= last && now - last < WIFI_DATA_HOLD_MS);
+    active = txDone || hasRx || (last && now >= last && now - last < w->Tune.DataHoldMs);
     InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
     if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && !w->Bus.Faulted)
-        WdfTimerStart(Timer, active ? WDF_REL_TIMEOUT_IN_US(WIFI_DATA_ACTIVE_US)
-                                    : WDF_REL_TIMEOUT_IN_MS(WIFI_DATA_IDLE_MS));
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_US(active ? w->Tune.DataPollUs : w->Tune.DataIdleUs));
 }
 
 VOID WifiQueueStart(NETPACKETQUEUE Queue) {
@@ -400,6 +440,12 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
                         }
                         if (valid && rawLen >= 24) {
                             USHORT next = (USHORT)((post25 + 1u) % WIFI_TX_SLOTS);
+                            /* Optional in-flight cap (Linux DATA_TX_INFLIGHT_MAX): the
+                             * packet stays in the OS ring; a TX completion wakes the queue. */
+                            if (w->Tune.TxInflightMax && w->TxSubmitted - w->TxCompleted >= w->Tune.TxInflightMax) {
+                                ++w->TxCapped;
+                                break;
+                            }
                             if (w->TxBusy[post25] || next == consumed25) {
                                 consumed25 = CenIndex(&w->Bus, 1, 25);
                                 if (consumed25 >= WIFI_TX_SLOTS) {
@@ -433,7 +479,7 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
                     if (directPosted) { CenPublish(&w->Bus, 3, 25, post25); txDoorbell = TRUE; }
                 } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
             }
-            if (txDoorbell) CenDoorbell(&w->Bus, 0x1030, 1);
+            if (txDoorbell) WifiDataDoorbell(w, 0, FALSE);
             WifiDataLockRelease(w, irql);
             packets->BeginIndex = packets->NextIndex = index;
             fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
@@ -536,11 +582,24 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                     UCHAR *d = w->Bus.Window.Va + WIFI_CR207 + (ULONG)tail * 32u;
                     USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
                     USHORT next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
-                    ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15u;
+                    ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15u, offset = 0, size = 0;
                     UCHAR *packet;
                     if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS ||
                         length > 4096 || CenGet32(d + 8)) {
-                        InterlockedIncrement((volatile LONG *)&w->RxDropped); ++w->RxBad; break;
+                        InterlockedIncrement((volatile LONG *)&w->RxDropped); ++w->RxBad;
+                        /* Without RxBadSkip one malformed completion stalls CR207 for
+                         * good. Linux reposts a known buffer and moves past it. */
+                        if (!w->Tune.RxBadSkip) break;
+                        if ((CenGet32(d) >> 16) == 12 && cookie && cookie < WIFI_RX_SLOTS) {
+                            if (next == consumed) {
+                                consumed = CenIndex(&w->Bus, 1, 12);
+                                if (consumed >= WIFI_RX_SLOTS) { (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR); break; }
+                                if (next == consumed) break;
+                            }
+                            WifiDataPostRxSlot(w, post, cookie); post = next;
+                        }
+                        ++w->RxBadSkipped; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++directProcessed;
+                        continue;
                     }
                     if (next == consumed) {
                         consumed = CenIndex(&w->Bus, 1, 12);
@@ -554,10 +613,13 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                     w->LastRxTime = CenNow();
                     packet = w->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
                     if (length >= padding + 14u) {
-                        ULONG size = length - padding;
-                        BOOLEAN eapol = WifiIsEapol(packet + padding, size);
-                        if (footer & (1u << 24)) {
-                            if (eapol) ++w->Gate.EapolRxFooter; else ++w->Gate.OtherRxFooter;
+                        BOOLEAN located = WifiRxLocate(w, packet, length, footer, &offset, &size);
+                        BOOLEAN eapol = located ? WifiIsEapol(packet + offset, size)
+                                                : WifiIsEapol(packet + padding, length - padding);
+                        if (!located) {
+                            /* Footer bit 24 with WifiRxExtendedPrefix=0, or a prefix
+                             * offset outside the buffer: dropped with a reason. */
+                            if (footer & (1u << 24)) { if (eapol) ++w->Gate.EapolRxFooter; else ++w->Gate.OtherRxFooter; }
                             InterlockedIncrement((volatile LONG *)&w->RxDropped);
                         } else {
                             NET_PACKET *p = NetRingGetPacketAtIndex(packets, pi);
@@ -565,10 +627,11 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                             NET_FRAGMENT_VIRTUAL_ADDRESS *va = NetExtensionGetFragmentVirtualAddress(&w->RxVa, fi);
                             ULONG outLen = 0;
                             USHORT seq = (USHORT)InterlockedIncrement(&w->RxSeq);
+                            if (footer & (1u << 24)) ++w->RxPrefixFrames;
                             RtlZeroMemory(p, sizeof(*p));
                             p->FragmentIndex = fi; p->FragmentCount = 1;
                             if (!va || !va->VirtualAddress ||
-                                !WifiEthToDot11(packet + padding, size, w->JoinBssid, seq,
+                                !WifiEthToDot11(packet + offset, size, w->JoinBssid, seq,
                                                 (PUCHAR)va->VirtualAddress, (ULONG)f->Capacity, &outLen)) {
                                 p->Ignore = 1; f->ValidLength = 0;
                                 InterlockedIncrement((volatile LONG *)&w->RxDropped);
@@ -591,7 +654,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
                 }
                 if (directProcessed) {
                     CenPublish(&w->Bus, 2, 207, tail); CenPublish(&w->Bus, 3, 12, post);
-                    CenDoorbell(&w->Bus, 0x1050, 1);
+                    WifiDataDoorbell(w, 1, FALSE);
                 }
             } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
         }
@@ -813,7 +876,8 @@ NTSTATUS WifiAdapterConfigure(WIFI_DEVICE *W, NETADAPTER Adapter) {
     NET_ADAPTER_TX_CAPABILITIES tx; NET_ADAPTER_RX_CAPABILITIES rx;
     NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES filter;
     if (!W || !Adapter) return STATUS_INVALID_PARAMETER;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&link, 1000000000ULL, 1000000000ULL);
+    /* The ceiling must cover the measured link rate WifiLink reports. */
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&link, WIFI_LINK_MAX_BPS, WIFI_LINK_MAX_BPS);
     NetAdapterSetLinkLayerCapabilities(Adapter, &link); NetAdapterSetLinkLayerMtuSize(Adapter, 1500);
     NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&address, sizeof(W->Address), W->Address);
     NetAdapterSetPermanentLinkLayerAddress(Adapter, &address);
@@ -907,6 +971,80 @@ static VOID WifiRecord(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, U
 VOID WifiRecordValues(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, ULONG Count) {
     WifiRecord(Device, Name, Values, Count);
 }
+/* RTL_CONSTANT_STRING's type check trips clang's -Wsizeof-array-div on wide literals. */
+#define WIFI_TUNE_NAME(S) { (USHORT)(sizeof(S) - sizeof(WCHAR)), (USHORT)sizeof(S), (PWCH)(S) }
+C_ASSERT(sizeof(WIFI_TUNE) == 13u * sizeof(ULONG));
+C_ASSERT(WIFI_TUNE_RECORD == 15u);
+/* Registry tunables (see WIFI_TUNE). A value that is absent, not a DWORD or
+ * outside its range keeps the default. AppleCentauriWifiTuneV1 = {CWU1,
+ * then the 13 effective values in WIFI_TUNE order, then a bit mask of the
+ * values that came from the registry}. */
+VOID WifiTuneLoad(WIFI_DEVICE *W) {
+    static const struct { UNICODE_STRING Name; ULONG Default, Min, Max; } table[] = {
+        { WIFI_TUNE_NAME(L"WifiRoamScanOff"), 1, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiBusyScanDeferMs"), 2000, 0, 60000 },
+        { WIFI_TUNE_NAME(L"WifiRxExtendedPrefix"), 1, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiRxBadSkip"), 1, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiDataPollUs"), WIFI_DATA_ACTIVE_US, 50, 2000 },
+        { WIFI_TUNE_NAME(L"WifiDataIdleUs"), WIFI_DATA_IDLE_US, 100, 20000 },
+        { WIFI_TUNE_NAME(L"WifiDataHoldMs"), WIFI_DATA_HOLD_MS, 1, 1000 },
+        { WIFI_TUNE_NAME(L"WifiDoorbellMinUs"), 0, 0, 2000 },
+        { WIFI_TUNE_NAME(L"WifiTxInflightMax"), 0, 0, WIFI_TX_SLOTS - 2u },
+        { WIFI_TUNE_NAME(L"WifiLinkStatsMs"), 2000, 0, 60000 },
+        { WIFI_TUNE_NAME(L"WifiEnterprise"), 1, 0, 1 },
+        { WIFI_TUNE_NAME(L"WifiEnterpriseFwAkm"), 3, 1, 255 },
+        { WIFI_TUNE_NAME(L"WifiPhyExtended"), 1, 0, 1 },
+    };
+    DECLARE_CONST_UNICODE_STRING(tuneName, L"AppleCentauriWifiTuneV1");
+    ULONG values[RTL_NUMBER_OF(table)], record[WIFI_TUNE_RECORD], i, fromRegistry = 0;
+    WDFKEY key = NULL;
+    PAGED_CODE();
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(W->Bus.Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        key = NULL;
+    for (i = 0; i < RTL_NUMBER_OF(table); ++i) {
+        ULONG value = 0;
+        values[i] = table[i].Default;
+        if (key && NT_SUCCESS(WdfRegistryQueryULong(key, &table[i].Name, &value)) &&
+            value >= table[i].Min && value <= table[i].Max) {
+            values[i] = value; fromRegistry |= 1u << i;
+        }
+    }
+    if (key) WdfRegistryClose(key);
+    RtlCopyMemory(&W->Tune, values, sizeof(values));
+    record[0] = 0x31555743u;
+    RtlCopyMemory(record + 1, values, sizeof(values));
+    record[WIFI_TUNE_RECORD - 1] = fromRegistry;
+    WifiRecord(W->Bus.Device, &tuneName, record, WIFI_TUNE_RECORD);
+}
+/* AppleCentauriWifiPerfV1, ULONG[24], every 10 s while connected (Bus.Lock for
+ * the snapshot): CWP2; RX delivered, dropped, bad, bad skipped, footer-24
+ * frames delivered, footer-24 dropped (EAPOL + other); TX submitted,
+ * completed, failed, in-flight-cap stops; doorbells rung, deferred; roam-scan
+ * off status (~0 = not sent); link status / rate query status (~0 = none),
+ * queries, failures | off << 31; TX kbps, RX kbps, bandwidth MHz | channel <<
+ * 16 | band << 24, RSSI (signed); WDI scans answered from cache; WDI auth
+ * algorithm of the association. Counts and rates only. */
+ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    ULONG n = 0;
+    R[n++] = 0x32505743u;
+    R[n++] = W->RxDelivered; R[n++] = W->RxDropped; R[n++] = W->RxBad; R[n++] = W->RxBadSkipped;
+    R[n++] = W->RxPrefixFrames; R[n++] = W->Gate.EapolRxFooter + W->Gate.OtherRxFooter;
+    R[n++] = W->TxSubmitted; R[n++] = W->TxCompleted; R[n++] = W->TxFailed; R[n++] = W->TxCapped;
+    R[n++] = W->DoorbellsRung; R[n++] = W->DoorbellsDeferred;
+    R[n++] = (ULONG)W->RoamScanStatus;
+    R[n++] = W->LinkStatsQueries ? (ULONG)W->LinkStatusStatus : MAXULONG;
+    R[n++] = W->LinkStatsQueries ? (ULONG)W->LinkRateStatus : MAXULONG;
+    R[n++] = W->LinkStatsQueries;
+    R[n++] = (W->LinkStatsFailures & 0x7fffffffu) | ((ULONG)W->LinkStatsOff << 31);
+    R[n++] = W->LinkTxKbps; R[n++] = W->LinkRxKbps;
+    R[n++] = W->LinkBandwidthMhz | ((ULONG)W->LinkChannel << 16) | ((ULONG)W->LinkBand << 24);
+    R[n++] = (ULONG)(LONG)W->LinkRssi;
+    R[n++] = W->Cx.BusyScansDeferred;
+    R[n++] = W->Cx.AuthAlgorithm;
+    return n;
+}
+C_ASSERT(WIFI_PERF_RECORD == 24);
 /* AppleCentauriWifiStopV1 = {CWT1, steps noted, Stopping | DatapathDown << 8, late
  * WiFiCx commands, late worker passes, late indications, late link changes |
  * suppressed calls << 16, then the last 16
@@ -952,6 +1090,8 @@ NTSTATUS WifiPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
                            : CenPrepare(&w->Bus, Device, Translated, CEN_ALPHA);
     record[0] = 0x31505743u; record[1] = w->Bus.Step; record[2] = (ULONG)status; record[3] = w->Bus.Identity; record[4] = 0;
     record[5] = NT_SUCCESS(status) ? CEN_PLATFORM_FIRMWARE_REVISION(&w->Bus.Platform) : 0;
+    /* Tunables first: the capabilities below depend on them. */
+    WifiTuneLoad(w);
     if (NT_SUCCESS(status)) {
         /* The station capabilities must be published before WifiCx calls
          * EvtWifiDeviceCreateAdapter, which happens after this callback returns. */
@@ -1006,7 +1146,7 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         InterlockedExchange(&w->Stopping, 0);
         InterlockedExchange(&w->DataTimerFast, 0);
         WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
-        if (w->DataTimer) WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_MS(WIFI_DATA_IDLE_MS));
+        if (w->DataTimer) WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
     }
     return status;
 }
@@ -1066,11 +1206,14 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     WDFDEVICE device; WDF_PNPPOWER_EVENT_CALLBACKS callbacks; WDF_FDO_EVENT_CALLBACKS fdo;
     WDF_OBJECT_ATTRIBUTES attributes; WDF_TIMER_CONFIG timer;
     WDF_IO_QUEUE_CONFIG queue; WIFI_DEVICE *w; NTSTATUS status;
-    UCHAR address[6], country[2];
+    UCHAR address[6];
+    char country[2] = { 0, 0 };
+    BOOLEAN countryValid = FALSE, countryPinned = FALSE;
+    enum apple_wifi_country_source countrySource = APPLE_WIFI_COUNTRY_SRC_NONE;
     UNREFERENCED_PARAMETER(Driver);
-    /* Validate provisioned identity BEFORE attaching NetAdapterCx/WifiCx so a
-     * missing WifiAddress/WifiCountry on first enumeration fails AddDevice
-     * cleanly instead of tearing down a WDFDEVICE with WifiCx attached prior to
+    /* Validate provisioned WifiAddress BEFORE attaching NetAdapterCx/WifiCx so a
+     * missing address on first enumeration fails AddDevice cleanly instead of
+     * tearing down a WDFDEVICE with WifiCx attached prior to
      * WifiDeviceInitialize (which faults WifiCx.sys on cleanup). */
     *Step = 1; status = WifiReadInitBinary(Init, &addressName, address, sizeof(address));
     if (!NT_SUCCESS(status)) return status;
@@ -1078,10 +1221,30 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
         (address[0] & address[1] & address[2] & address[3] & address[4] & address[5]) == 0xff ||
         (address[0] & 1))
         return STATUS_INVALID_PARAMETER;
-    *Step = 2; status = WifiReadInitBinary(Init, &countryName, country, sizeof(country));
-    if (!NT_SUCCESS(status)) return status;
-    if (country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z')
-        return STATUS_INVALID_PARAMETER;
+    /* Step 2: resolve regulatory country.
+     *   1. Explicit WifiCountry (REG_BINARY 2/3B or REG_SZ 2 chars) -> pinned.
+     *      An explicitly present but malformed/placeholder value is refused.
+     *   2. Windows system Geo (Name / Nation) or LocaleName -> unpinned.
+     *   3. Absent -> world/auto mode (firmware cmd 10 + 802.11d beacons). */
+    *Step = 2;
+    {
+        WDFKEY devKey = NULL;
+        BOOLEAN present = FALSE;
+        if (NT_SUCCESS(WdfFdoInitOpenRegistryKey(Init, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                                 WDF_NO_OBJECT_ATTRIBUTES, &devKey))) {
+            countryValid = AppleWifiWinQueryCountryValue(devKey, &countryName, country, &present);
+            WdfRegistryClose(devKey);
+            if (present && !countryValid)
+                return STATUS_INVALID_PARAMETER;
+            if (countryValid) {
+                countryPinned = TRUE;
+                countrySource = APPLE_WIFI_COUNTRY_SRC_REGISTRY;
+            }
+        }
+        if (!countryValid && AppleWifiWinReadSystemCountry(country, &countrySource)) {
+            countryValid = TRUE;
+        }
+    }
     /* Steps 2-3 were the FDO name and SDDL. The N1-11 build failed NDIS miniport
      * creation inside NetAdapterCreate (step 9, 0xC000000D) with them; the NDIS
      * FDO name is NetAdapterCx/NDIS state, so the driver no longer assigns one. */
@@ -1100,9 +1263,22 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     *Created = device;
     w = WifiGet(device); w->Bus.Device = device; w->Stopping = 1;
     KeInitializeSpinLock(&w->QueueLock); KeInitializeSpinLock(&w->DataLock);
+    /* Timer defaults until WifiTuneLoad (prepare-hardware) reads the registry. */
+    w->Tune.DataPollUs = WIFI_DATA_ACTIVE_US; w->Tune.DataIdleUs = WIFI_DATA_IDLE_US; w->Tune.DataHoldMs = WIFI_DATA_HOLD_MS;
+    w->RoamScanStatus = (NTSTATUS)MAXULONG;
     CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
     RtlCopyMemory(w->Address, address, sizeof(address));
-    w->Country[0] = country[0]; w->Country[1] = country[1]; w->Country[2] = 1;
+    w->CountryValid = countryValid;
+    w->CountryPinned = countryPinned;
+    w->CountrySource = countrySource;
+    if (countryValid) {
+        w->Country[0] = (UCHAR)country[0];
+        w->Country[1] = (UCHAR)country[1];
+        w->Country[2] = 1;
+    } else {
+        RtlZeroMemory(w->Country, sizeof(w->Country));
+    }
+    WifiScanRefreshChannels(w);
     /* Step 9 used to create the NetAdapter here. The station adapter is now
      * created by WifiCx's EvtWifiDeviceCreateAdapter after prepare-hardware. */
     *Step = 9; status = WifiCxInitialize(w, device); if (!NT_SUCCESS(status)) return status;

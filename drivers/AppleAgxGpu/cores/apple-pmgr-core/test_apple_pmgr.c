@@ -243,7 +243,7 @@ static void fake_gpu_stall(void *opaque, uint32_t usec)
 static struct apple_pmgr_gpu_io fake_gpu_ops(struct fake_gpu_io *fake)
 {
     return (struct apple_pmgr_gpu_io){
-        fake, fake_gpu_read, fake_gpu_write, fake_gpu_stall};
+        fake, fake_gpu_read, fake_gpu_write, fake_gpu_stall, 0u};
 }
 
 static void check_gpu_active(const struct fake_gpu_io *fake, const char *what)

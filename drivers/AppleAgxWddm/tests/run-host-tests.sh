@@ -33,7 +33,7 @@
 # result.json ("not_run") exactly one line saying so; that is not a failure.
 #
 # Exit 0 only when every declared suite and check ran and passed (result.json
-# "PASS"): 33 plain suites, 34 with --m1n1-git. A missing input is a failure
+# "PASS"): 37 plain suites, 38 with --m1n1-git. A missing input is a failure
 # ("cannot run: input missing"), never a skip. See REPAIR-20261118.md.
 
 set -eu
@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=35
-EXPECTED_SANITIZE=34
+EXPECTED_PLAIN=37
+EXPECTED_SANITIZE=36
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -558,6 +558,11 @@ build_and_run agxw-clock \
     "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
     "$root/tests/AgxwClockTests.c"
 
+# The CRTC_VSYNC one-shot schedule: the callback's decision and the overlap of
+# an older callback with a newer swap-completion re-phase, in both orders.
+build_and_run agxw-vsync-schedule \
+    "$root/tests/AgxwVsyncScheduleTests.c"
+
 build_and_run agxw-history \
     "$root/core/agxw_history.c" \
     "$root/tests/AgxwHistoryTests.c"
@@ -720,6 +725,13 @@ build_and_run agxw-submit \
 # WDDM may remove an index-zero cross-pipe barrier only after exact paired
 # Event-stamp, queue-record, slot-generation and scheduler-terminal proof.
 # This suite also materializes preserved/elided plans and pins ring order.
+build_and_run agxw-g13-command \
+    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/tests/AgxwG13CommandTests.c"
+
 build_and_run agxw-barrier-elision \
     -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
     "$root/core/agxw_barrier_elision.c" \
@@ -782,6 +794,15 @@ build_and_run agxw-g17-pipeline \
     "$root/core/agxw_agx3_job.c" \
     "$root/core/agxw_g15_job.c" \
     "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_job.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_job.c" \
+    "$root/core/agxw_g18_boot.c" \
+    "$root/core/agxw_g18_uma.c" \
+    "$root/core/agxw_g18_render.c" \
+    "$root/core/agxw_g18_compute.c" \
+    "$root/core/agxw_g14_v27_2_job.c" \
+    "$root/core/agxw_g14_v27_2_boot.c" \
     "$root/core/agxw_agx3_bundle.c" \
     "$root/core/agxw_agx3_sksm.c" \
     "$root/core/agxw_agx3_render.c" \
@@ -796,6 +817,9 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/core/agxw_agx3_boot.c" \
     "$root/core/agxw_agx3_graph.c" \
     "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g16x_boot.c" \
+    "$root/core/agxw_g18_boot.c" \
+    "$root/core/agxw_g14_v27_2_boot.c" \
     "$root/core/agxw_kernel_uat.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwAgx3BootRegionCTests.c"
@@ -841,6 +865,10 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_clock.c" \
         "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
         "$root/tests/AgxwClockTests.c"
+
+    sanitize_and_run agxw-vsync-schedule \
+        -I "$root/core" \
+        "$root/tests/AgxwVsyncScheduleTests.c"
 
     sanitize_and_run agxw-history \
         -I "$root/core" \
@@ -1002,6 +1030,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/tests/AgxwSubmitTests.c"
 
+    sanitize_and_run agxw-g13-command \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/tests/AgxwG13CommandTests.c"
+
     sanitize_and_run agxw-barrier-elision \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
@@ -1066,6 +1102,15 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_job.c" \
         "$root/core/agxw_g15_job.c" \
         "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_job.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_job.c" \
+        "$root/core/agxw_g18_boot.c" \
+        "$root/core/agxw_g18_uma.c" \
+        "$root/core/agxw_g18_render.c" \
+        "$root/core/agxw_g18_compute.c" \
+        "$root/core/agxw_g14_v27_2_job.c" \
+        "$root/core/agxw_g14_v27_2_boot.c" \
         "$root/core/agxw_agx3_bundle.c" \
         "$root/core/agxw_agx3_sksm.c" \
         "$root/core/agxw_agx3_render.c" \
@@ -1081,6 +1126,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_agx3_boot.c" \
         "$root/core/agxw_agx3_graph.c" \
         "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g16x_boot.c" \
+        "$root/core/agxw_g18_boot.c" \
+        "$root/core/agxw_g14_v27_2_boot.c" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/tests/AgxwAgx3BootRegionCTests.c"

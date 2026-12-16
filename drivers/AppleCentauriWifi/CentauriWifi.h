@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include "../AppleCentauriCommon/Centauri.h"
+#include "../AppleWifiCommon/WifiCountry.h"
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 #include "CentauriWifiIoctl.h"
@@ -39,7 +40,35 @@ typedef struct _CEN_WIFI_JOIN {
     UCHAR Bssid[6];
     UCHAR SsidLength;
     UCHAR Ssid[32];
+    UCHAR Akm; /* CEN_JOIN_AKM_*; the RSN AKM the association request names */
 } CEN_WIFI_JOIN;
+#define CEN_JOIN_AKM_PSK 0u   /* 00-0f-ac:2, firmware AKM 4 (measured) */
+#define CEN_JOIN_AKM_8021X 1u /* 00-0f-ac:1, firmware AKM WIFI_TUNE.EnterpriseFwAkm */
+#define CEN_JOIN_AKM_OPEN 2u  /* 802.11 open system: no AKM, no cipher, no key */
+
+/* Registry tunables (REG_DWORD under the device's hardware key, the same
+ * "Device Parameters" key that holds WifiAddress/WifiCountry), read once in
+ * prepare-hardware so each change takes effect at the next device start. The
+ * effective values are written back as AppleCentauriWifiTuneV1. Defaults
+ * follow the Linux reference where it measured the behaviour on J813; the
+ * unmeasured ones default to the previous build's behaviour. */
+typedef struct _WIFI_TUNE {
+    ULONG RoamScanOff;      /* WifiRoamScanOff 1: firmware roam/background scans off after each join (Linux 0x20016) */
+    ULONG BusyScanDeferMs;  /* WifiBusyScanDeferMs 2000: answer manual/background WDI scans from the cache while data moved this recently; 0 = always scan */
+    ULONG RxExtendedPrefix; /* WifiRxExtendedPrefix 1: deliver RX footer-bit-24 frames at their prefix offset (Linux) instead of dropping them */
+    ULONG RxBadSkip;        /* WifiRxBadSkip 1: repost a malformed RX completion and continue (Linux) instead of stalling CR207 */
+    ULONG DataPollUs;       /* WifiDataPollUs 250: data-timer period while traffic is active (50-2000) */
+    ULONG DataIdleUs;       /* WifiDataIdleUs 1000: data-timer period when idle (100-20000) */
+    ULONG DataHoldMs;       /* WifiDataHoldMs 20: how long after the last activity the active period is kept (1-1000) */
+    ULONG DoorbellMinUs;    /* WifiDoorbellMinUs 0: >0 coalesces data doorbells to one per interval (Alpha plist min_interval_usec 1000) */
+    ULONG TxInflightMax;    /* WifiTxInflightMax 0: >0 caps frames posted to TR25 and not yet completed (Linux uses 64) */
+    ULONG LinkStatsMs;      /* WifiLinkStatsMs 2000: query link status/rates and report the real link speed; 0 = static speed */
+    ULONG Enterprise;       /* WifiEnterprise 1: advertise and join WPA2-Enterprise (RSNA 802.1X / CCMP) */
+    ULONG EnterpriseFwAkm;  /* WifiEnterpriseFwAkm 3: firmware AKM byte (connect +0x47) for 802.1X; unmeasured, see README */
+    ULONG PhyExtended;      /* WifiPhyExtended 1: advertise HE/EHT and 160 MHz to WiFiCx (falls back to HT/VHT if refused) */
+} WIFI_TUNE;
+#define WIFI_TUNE_RECORD 15u
+#define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
  * associated, unauthorized; only ethertype 0x888e frames pass either way.
@@ -119,6 +148,17 @@ typedef struct _WIFI_CX {
     BOOLEAN ScanTask, ScanCompletePending;
     USHORT ScanPort;
     ULONG ScanTransaction;
+    /* ScanDeferred: the pending scan completion answers from the cache (BSS
+     * entries indicated as cached), see WIFI_TUNE.BusyScanDeferMs. */
+    BOOLEAN ScanDeferred;
+    /* LinkStatsDue: the timer asked the worker for a link-status query.
+     * PhyExtended: WiFiCx accepted the HE/EHT PHY and 160 MHz capabilities.
+     * AuthAlgorithm: WDI_AUTH_ALGORITHM of the current association. */
+    BOOLEAN LinkStatsDue, PhyExtended;
+    ULONG AuthAlgorithm, ActivePhy;
+    ULONG IndicatedTxKbps, IndicatedRxKbps, IndicatedBandwidth;
+    UINT64 LinkRecordTime;
+    ULONG BusyScansDeferred;
     /* Connection owned by Windows. */
     BOOLEAN Associated, ConnectPending, ConnectAbort, DisconnectNotify;
     USHORT ConnectPort, DisconnectPort, AssociatedPort;
@@ -154,10 +194,21 @@ typedef struct _WIFI_DEVICE {
     CEN_PACKET Scratch;
     CEN_WIFI_SCAN_RESULT Scan;
     CEN_SCAN_STATE ScanState;
+    /* SSIDs the next scan probes for by name (TLV 258) and whether it must not
+     * transmit at all. WifiScanConfigure sets them, WifiScanFinish clears them. */
+    CEN_SCAN_SSID Directed[CEN_SCAN_SSID_MAX];
+    UCHAR DirectedCount;
+    BOOLEAN ScanPassive;
     CEN_WIFI_BSS Known[CEN_BSS_LIMIT];
     ULONG KnownCount;
     USHORT AssociationStatus;
     ULONG AssociationEvents, DisconnectEvents;
+    /* Event 0x80000003: the peer's 802.11 reason code, or 0 when the firmware
+     * itself ended the link (DisconnectLocal) or gave none. */
+    USHORT DisconnectReason;
+    BOOLEAN DisconnectLocal;
+    ULONG TxBadSkipped; /* malformed TX completions stepped over */
+    CHAR FirmwareVersion[40]; /* printable text of the command 0 reply, or empty */
     ULONGLONG AssociationTime;
     /* Port gate. Port (CEN_WIFI_PORT) and RxHold are read by the packet queue
      * callbacks without Bus.Lock; every write holds Bus.Lock. RxHold is set with
@@ -181,12 +232,23 @@ typedef struct _WIFI_DEVICE {
     BOOLEAN Tr25Tried;
     UCHAR Address[6];
     UCHAR Country[3];
+    BOOLEAN CountryValid, CountryPinned;
+    enum apple_wifi_country_source CountrySource;
     /* BAR window taken from the bus's resource requirement (WifiFilterResources). */
     PHYSICAL_ADDRESS BarStart;
     SIZE_T BarLength;
     BOOLEAN BarFromBus;
     NTSTATUS CountryStatus; /* setCountryCode (9) result; non-fatal. */
     NTSTATUS CountryStatus2; /* setCountryCode (9) resent after association; non-fatal. */
+    NTSTATUS CountryGetStatus; /* getCountryCode (10) probe result; non-fatal. */
+    NTSTATUS ChannelListStatus; /* getChannelList (19) probe result; non-fatal. */
+    /* Active regulatory scan channel list (from firmware command 19 when
+     * supported, otherwise country-aware fallback band plan) and per-scan
+     * 802.11d Country IE consensus tracker (Bus.Lock). */
+    struct apple_wifi_reg_channel ScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    ULONG ScanChannelCount;
+    BOOLEAN ScanChannelsFromFw;
+    struct apple_wifi_country_votes CountryVotes;
     ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
     /* Linux-matched setup command results (non-fatal) and connect/data-path
      * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
@@ -225,16 +287,75 @@ typedef struct _WIFI_DEVICE {
      * AppleCentauriWifiTestFaultV1. */
     BOOLEAN KeyEverInstalled, HostAuthorized, RecoveryRequested, TestFault;
     UINT64 TestFaultAt;
+    WIFI_TUNE Tune;
+    /* Data-path counters for AppleCentauriWifiPerfV1 (DataLock or Bus.Lock as
+     * for the counters next to them; diagnostics only). */
+    ULONG RxPrefixFrames, RxBadSkipped, TxCapped, DoorbellsRung, DoorbellsDeferred;
+    /* Doorbell coalescing (DataLock): last ring time (100 ns) and a pending
+     * ring per data doorbell, [0] = 0x1030 TX, [1] = 0x1050 RX. */
+    ULONG64 DoorbellLast[2];
+    BOOLEAN DoorbellPending[2];
+    /* Join AKM in use (CEN_JOIN_AKM_*), the RoamScanOff (0x20016) result of
+     * the last port open (~0 = not sent). */
+    UCHAR JoinAkm;
+    NTSTATUS RoamScanStatus;
+    /* Link status (command 20) and station rate (0xb0001 TLV 0xf901), Bus.Lock.
+     * Capture* hold the payload of the one reply being captured. */
+    UCHAR Capture[2048 - 24];
+    ULONG CaptureCommand, CaptureLength;
+    USHORT CaptureSequence;
+    BOOLEAN CaptureArmed, LinkStatsValid, LinkStatsOff;
+    ULONG LinkTxKbps, LinkRxKbps, LinkBandwidthMhz, LinkStatsQueries, LinkStatsFailures;
+    NTSTATUS LinkStatusStatus, LinkRateStatus;
+    UCHAR LinkChannel, LinkBand;
+    CHAR LinkRssi;
+    /* Negotiated TX rate (0xb0001 bit 29, TLV 0xf920): mode 3 HT, 4 VHT, 5 HE,
+     * 6 EHT; valid only while LinkTxMode is nonzero. LinkTxRateOff latches when
+     * the firmware fetches the query and never answers it. */
+    UCHAR LinkTxMode, LinkTxMcs, LinkTxNss;
+    CHAR LinkTxPowerDbm;
+    BOOLEAN LinkTxRateOff;
+    UINT64 LinkStatsNext, PerfRecordNext;
+    /* Busy-link detector (WIFI_TUNE.BusyScanDeferMs), Bus.Lock: BusyTime is the
+     * last 500 ms window that carried at least WIFI_BUSY_FRAMES data frames. */
+    ULONG TrafficSeen;
+    UINT64 TrafficWindow, BusyTime;
     WIFI_CX Cx;
 } WIFI_DEVICE;
 
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
+/* Regulatory country & channel-list helpers (CentauriWifiRadio.c, Bus.Lock). */
+VOID WifiScanRefreshChannels(WIFI_DEVICE *W);
+NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
+                          enum apple_wifi_country_source Source);
 /* DISPATCH_LEVEL-safe data-ring fast-path helpers (CentauriWifiRadio.c / AppleCentauriWifi.c). */
 VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql);
 VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql);
 VOID WifiDataPostRxSlot(WIFI_DEVICE *W, USHORT Slot, USHORT Cookie);
 NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell);
+/* DataLock held. Rings data doorbell Which (0 = TX 0x1030, 1 = RX 0x1050) now,
+ * or, with WIFI_TUNE.DoorbellMinUs set and Force clear, at most once per
+ * interval; the data timer and the next drain ring a deferred one. */
+VOID WifiDataDoorbell(WIFI_DEVICE *W, ULONG Which, BOOLEAN Force);
+VOID WifiDataDoorbellFlush(WIFI_DEVICE *W);
+/* Locates the Ethernet frame inside an RX buffer of Length bytes (Linux
+ * data_rx_frame): padding from footer bits 15:12, or, for footer bit 24 and
+ * WIFI_TUNE.RxExtendedPrefix, the 16-bit offset at +2. FALSE = drop. */
+BOOLEAN WifiRxLocate(const WIFI_DEVICE *W, const UCHAR *Packet, ULONG Length, ULONG Footer,
+                     ULONG *Offset, ULONG *Size);
+/* PASSIVE_LEVEL, no lock held: reads the WIFI_TUNE values (defaults for absent
+ * or out-of-range ones) and records AppleCentauriWifiTuneV1. */
+VOID WifiTuneLoad(WIFI_DEVICE *W);
+/* Bus.Lock held: link status (20) and station rates (0xb0001) into Link*.
+ * A firmware that does not answer turns the query off for this start. */
+NTSTATUS WifiLinkStatsQuery(WIFI_DEVICE *W);
+/* Bus.Lock held, PASSIVE_LEVEL: report the current link speed to NetAdapterCx
+ * if connected (does not change Connected). */
+VOID WifiLinkRefresh(WIFI_DEVICE *W);
+/* AppleCentauriWifiPerfV1 snapshot (Bus.Lock held). */
+#define WIFI_PERF_RECORD 24u
+ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);
@@ -245,7 +366,8 @@ NTSTATUS WifiDisconnect(WIFI_DEVICE *W);
  * gate to Closed, clears RxHold and both FIFOs and marks the port record dirty
  * when the gate was not already Closed. WifiPortOpen is the only writer of
  * CenPortOpen: it opens TR25 and then opens the gate, and fails (gate stays
- * EapolOnly) unless this association's pairwise key was installed. */
+ * EapolOnly) unless this association's pairwise key was installed or the join
+ * itself was an explicit open-system one (CEN_JOIN_AKM_OPEN), which has none. */
 VOID WifiPortClose(WIFI_DEVICE *W);
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W);
 /* Key install (CentauriWifiRadio.c), Bus.Lock held. WifiKeyInstall sends

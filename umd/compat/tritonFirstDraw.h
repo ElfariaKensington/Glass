@@ -34,6 +34,9 @@
 struct TRITON_DEVICE;
 
 int tritonFirstDrawGate(void);
+/* Clears HONEYKRISP_RT_DEVICE in both environment views after an admission
+ * on an adapter older than G15, which has no runtime-device bridge. */
+void tritonFdBridgeOff(unsigned generation);
 void tritonFdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void tritonFdLogStack(const char *who);
 /* Nonzero only when the driver key has AgxwFirstDrawPresent (REG_DWORD) =

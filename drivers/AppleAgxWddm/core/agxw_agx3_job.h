@@ -46,12 +46,13 @@ extern "C" {
 #define AGXW_G17_JOB_JOURNAL 256u
 /* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
  * remains owned and participates in scrub/rebind. */
-#define AGXW_G17_JOB_RETIRED_TARGETS 24u
-/* 48-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..47
+#define AGXW_G17_JOB_RETIRED_TARGETS 40u
+/* 64-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..63
  * lazily allocated on geometry-switch misses to eliminate WC memset +
  * encode_deflake, full UAT re-walks, and pipeline breaks across multi-surface
- * DWM Mica/blur/shadow and WinUI 3/XAML resize workloads). */
-#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 48u
+ * DWM Mica/blur/shadow and WinUI 3/XAML resize workloads, while allowing up to
+ * 8 concurrent early-tiling companion slots per hot fullscreen geometry). */
+#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 64u
 #define AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS \
     ((AGXW_G17_JOB_TARGET_CACHE_SLOTS - 1u) * 3u)
 /* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
@@ -64,7 +65,7 @@ extern "C" {
 #define AGXW_G17_JOB_PB_BLOCKS_DEFAULT 3u
 #define AGXW_G17_JOB_PB_BLOCKS_MAX 136u
 #define AGXW_G17_JOB_MAX_USER_OBJECTS \
-    (32u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS + \
+    (128u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS + \
      AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
@@ -592,6 +593,8 @@ struct agxw_g17_job {
     uint64_t target_cache_use_seq;
     uint64_t target_cache_hits;
     uint64_t target_cache_misses;
+    uint64_t target_cache_collision_mask;
+    uint64_t target_cache_no_companion_mask;
     uint64_t layermeta_offset;
     uint64_t heapmeta_offset;
     uint64_t compact_next, auxiliary_next;
@@ -715,9 +718,32 @@ struct agxw_g17_job {
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
     void *g15;
+    /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) job/PB/unit runtime state
+     * (allocated via ops->allocate when boot->config.is_g14_v27_2 != 0). */
+    void *g14;
+    /* Opaque J804/J873 T8152 M6 G18G (26A428/26B123) job/UMA/PB runtime state
+     * (allocated via ops->allocate when boot->config.is_g18g != 0). */
+    void *g18;
+    /* Opaque T6040/T6041 M4 Pro/Max G16S/G16C (single-ASC merged-root + HAL200 DUAL)
+     * job/PB/queue runtime state (allocated when boot->config.is_g16x != 0). */
+    void *g16x;
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;
+    /* Opt-in batched doorbell: while defer_doorbell != 0 (and split_delay == 0),
+     * agxw_g17_job_submit_ex queues outer ring records and sets doorbell_pending
+     * instead of ringing the ASC MMIO doorbell per command; the caller invokes
+     * agxw_g17_job_flush_doorbell once after the contiguous burst completes. */
+    uint8_t defer_doorbell;
+    uint8_t doorbell_pending;
+    uint8_t barriers_valid;
+    uint8_t reserved_barriers;
+    uint16_t vdm_barrier;
+    uint16_t cdm_barrier;
+    uint32_t render_flags;
+    uint32_t next_render_flags;
+    uint64_t early_tiling_no_barrier;
+    uint64_t early_tiling_slot_barrier;
 };
 
 enum agxw_g17_job_phase {
@@ -880,10 +906,13 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *comman
 /* Depth-8 same-VM on-chip compute pipelining: 1 iff Queue 12 is installed,
  * currently running compute work on this VM, and has a free pipeline slot. */
 int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *job);
+int agxw_g17_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
+                                          size_t bytes);
 /* 1 when the oldest in-flight paired draw has visible per-slot fragment
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */
 int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
+int agxw_g17_job_tail_needs_settle(const struct agxw_g17_job *job);
 /* Read hardware TA (+0x00/+0x08) and Fragment (+0x10/+0x18) timestamps for
  * `generation`'s pipeline slot. Returns 1 on success, 0 if unavailable. */
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -960,6 +989,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t co
 int agxw_g17_job_submit_ex(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                            const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
                            const struct agxw_g17_job_expect *expect);
+int agxw_g17_job_flush_doorbell(struct agxw_g17_job *job);
+void agxw_g17_job_set_barriers(struct agxw_g17_job *job, uint16_t vdm_barrier, uint16_t cdm_barrier);
 /* Translate a command; compare = 1 additionally diagnoses differences from
  * job->parameters for the historical fixed-shape refusal replay. Production
  * submit uses compare = 0 plus the owned target-rebuild admission,
