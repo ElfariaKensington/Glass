@@ -694,6 +694,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
 
+/* After a wake that may have cut the GPU's power (hibernation): whether this
+ * running session is gone, read from what a cold boot leaves behind. The
+ * caller holds every runtime user out. Never writes; reads no register of an
+ * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
+ * running, and for the firmware families with a boot of their own. */
+#define AGXW_G17_POWER_KEPT 0u
+#define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
+#define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
+/* The complete startup again, only after agxw_g17_boot_power_lost() says so
+ * (refused otherwise). Everything the old session owned is forgotten: no
+ * firmware holds it, so its memory may be used again for the new one. The
+ * contract is agxw_g17_boot_run's. */
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config);
+
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
  * firmware-visible mapping. This is not permission to free DMA memory. */
@@ -1017,7 +1035,11 @@ enum agxw_g17_ddi_reason {
      * every other VM go on. Journalled once per VM; status = the failure,
      * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
      * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
-    AGXW_G17_REASON_CONTAINED = 53
+    AGXW_G17_REASON_CONTAINED = 53,
+    /* SERVICE: the GPU had lost its power while suspended (hibernation) and
+     * its firmware was started again; status = the result, where = what showed
+     * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
+    AGXW_G17_REASON_COLD_RESTART = 54
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

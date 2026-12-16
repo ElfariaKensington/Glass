@@ -85,6 +85,29 @@ struct agxw_g17_prewarm
     volatile LONG64 live_us;
 };
 
+/* Every block the firmware may hold, so that a start after a power loss, when
+ * it holds none of them, uses them again instead of asking Windows for as much
+ * contiguous memory once more. A block the table has no room for is only never
+ * used again. */
+#define AGXW_G17_HELD_BLOCKS 1024u
+#define AGXW_G17_HELD_FREE 0u     /* from a session that lost its power */
+#define AGXW_G17_HELD_FIRMWARE 1u /* this session's */
+#define AGXW_G17_HELD_POOL 2u     /* prewarmed, not handed to a job yet */
+struct agxw_g17_held_block
+{
+    PUCHAR cpu;
+    uint64_t physical;
+    SIZE_T bytes;
+    uint8_t write_combined;
+    uint8_t state;
+};
+struct agxw_g17_held
+{
+    KSPIN_LOCK lock; /* the prewarm allocates without DeviceLock */
+    ULONG count;
+    struct agxw_g17_held_block block[AGXW_G17_HELD_BLOCKS];
+};
+
 struct agxw_g17_platform
 {
     PAGXW_ADAPTER adapter;
@@ -98,6 +121,7 @@ struct agxw_g17_platform
     struct agxw_g17_resource_record resources;
     struct agxw_g17_table_ref tables[AGXW_G17_TABLES];
     ULONG table_count;
+    struct agxw_g17_held held;
     struct agxw_g17_boot_config config;
     /* First render job (optional, armed separately). */
     PUCHAR gfx_data_view;
@@ -189,6 +213,82 @@ static PUCHAR AgxwG17AllocateContiguous(SIZE_T Size, BOOLEAN WriteCombined,
     KeMemoryBarrier();
     *Physical = aligned;
     return base;
+}
+
+/* As above, and entered in the held blocks as `State`; a free block of the
+ * same size and cache attribute first, zeroed like a new one. */
+static PUCHAR AgxwG17AllocateHeld(struct agxw_g17_platform *P, SIZE_T Size,
+                                  BOOLEAN WriteCombined, uint8_t State, uint64_t *Physical)
+{
+    struct agxw_g17_held *h = &P->held;
+    PUCHAR cpu = NULL;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&h->lock, &irql);
+    for (ULONG i = 0; i < h->count; i++)
+    {
+        struct agxw_g17_held_block *b = &h->block[i];
+        if (b->state != AGXW_G17_HELD_FREE || b->bytes != Size ||
+            (b->write_combined != 0u) != (WriteCombined != FALSE))
+            continue;
+        b->state = State;
+        cpu = b->cpu;
+        *Physical = b->physical;
+        break;
+    }
+    KeReleaseSpinLock(&h->lock, irql);
+    if (cpu != NULL)
+    {
+        RtlZeroMemory(cpu, Size);
+        if (!WriteCombined)
+            AgxwCleanDcachePoc(cpu, Size);
+        KeMemoryBarrier();
+        return cpu;
+    }
+    cpu = AgxwG17AllocateContiguous(Size, WriteCombined, Physical);
+    if (cpu == NULL)
+        return NULL;
+    KeAcquireSpinLock(&h->lock, &irql);
+    if (h->count < AGXW_G17_HELD_BLOCKS)
+    {
+        struct agxw_g17_held_block *b = &h->block[h->count++];
+        b->cpu = cpu;
+        b->physical = *Physical;
+        b->bytes = Size;
+        b->write_combined = WriteCombined != FALSE;
+        b->state = State;
+    }
+    KeReleaseSpinLock(&h->lock, irql);
+    return cpu;
+}
+
+/* A pooled block a job took: the firmware's from now on. */
+static VOID AgxwG17HeldTaken(struct agxw_g17_platform *P, uint64_t Physical)
+{
+    struct agxw_g17_held *h = &P->held;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&h->lock, &irql);
+    for (ULONG i = 0; i < h->count; i++)
+        if (h->block[i].physical == Physical)
+        {
+            h->block[i].state = AGXW_G17_HELD_FIRMWARE;
+            break;
+        }
+    KeReleaseSpinLock(&h->lock, irql);
+}
+
+/* Only once the firmware that held them has lost its power. */
+static VOID AgxwG17HeldRelease(struct agxw_g17_platform *P)
+{
+    struct agxw_g17_held *h = &P->held;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&h->lock, &irql);
+    for (ULONG i = 0; i < h->count; i++)
+        if (h->block[i].state == AGXW_G17_HELD_FIRMWARE)
+            h->block[i].state = AGXW_G17_HELD_FREE;
+    KeReleaseSpinLock(&h->lock, irql);
 }
 
 /* ---- Register windows ------------------------------------------------------------ */
@@ -1068,12 +1168,14 @@ static void AgxwG17CleanPoc(void *Context, const void *Ptr, size_t Len)
 static int AgxwG17AllocDma(void *Context, uint32_t Role, uint8_t Endpoint, uint64_t Size,
                            uint64_t *Physical)
 {
-    AGXW_UNUSED(Context);
     AGXW_UNUSED(Role);
     AGXW_UNUSED(Endpoint);
     if (Size == 0u || Size > (64u << 20))
         return -1;
-    return AgxwG17AllocateContiguous((SIZE_T)Size, FALSE, Physical) ? 0 : -1;
+    return AgxwG17AllocateHeld((struct agxw_g17_platform *)Context, (SIZE_T)Size, FALSE,
+                               AGXW_G17_HELD_FIRMWARE, Physical)
+               ? 0
+               : -1;
 }
 
 /* ---- Kernel UAT callbacks ----------------------------------------------------------- */
@@ -1087,7 +1189,7 @@ static int32_t AgxwG17UatAllocate(void *Context, uint32_t Level,
     AGXW_UNUSED(Level);
     if (p->table_count >= AGXW_G17_TABLES)
         return -1;
-    cpu = AgxwG17AllocateContiguous(AGXW_G17_ALIGN, FALSE, &pa);
+    cpu = AgxwG17AllocateHeld(p, AGXW_G17_ALIGN, FALSE, AGXW_G17_HELD_FIRMWARE, &pa);
     if (cpu == NULL)
         return -1;
     p->tables[p->table_count].physical = pa;
@@ -1171,7 +1273,6 @@ static int AgxwG17GraphAllocate(void *Context, uint32_t Object, uint32_t Pages,
     uint64_t pa;
     PUCHAR cpu;
     uint64_t *pages;
-    AGXW_UNUSED(Context);
     AGXW_UNUSED(Object);
     if (Pages == 0u || Pages > AGXW_G17_MAX_OBJECT_PAGES)
         return -1;
@@ -1180,7 +1281,9 @@ static int AgxwG17GraphAllocate(void *Context, uint32_t Object, uint32_t Pages,
     if (pages == NULL)
         return -1;
     /* Linux maps these as write-combined GEM objects on the CPU side. */
-    cpu = AgxwG17AllocateContiguous((SIZE_T)Pages * AGXW_G17_ALIGN, TRUE, &pa);
+    cpu = AgxwG17AllocateHeld((struct agxw_g17_platform *)Context,
+                              (SIZE_T)Pages * AGXW_G17_ALIGN, TRUE, AGXW_G17_HELD_FIRMWARE,
+                              &pa);
     if (cpu == NULL)
         return -1; /* `pages` is leaked with the rest of the attempt */
     for (uint32_t i = 0; i < Pages; i++)
@@ -1568,12 +1671,14 @@ static BOOLEAN AgxwG17PoolTake(struct agxw_g17_platform *P, uint32_t Purpose, ui
     KeAcquireSpinLock(&P->prewarm.lock, &irql);
     result = agxw_g17_job_pool_take(&P->prewarm.pool, Purpose, Bytes, Out);
     KeReleaseSpinLock(&P->prewarm.lock, irql);
+    if (result == 0)
+        AgxwG17HeldTaken(P, Out->physical);
     return result == 0;
 }
 
 /* Zeroed, physically contiguous, write-combined, never freed (agxw_agx3_job.h):
  * a prewarmed block when one matches exactly, else allocated here and now.
- * Both are zeroed by AgxwG17AllocateContiguous and written by nobody until
+ * Both are zeroed by AgxwG17AllocateHeld and written by nobody until
  * the job has them (AGXW_G17_JOB_ZEROED, item 87). */
 static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
                               struct agxw_g17_job_memory *Out)
@@ -1600,8 +1705,8 @@ static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
     {
         ULONGLONG start = KeQueryInterruptTime();
 
-        cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes,
-                                        Purpose != AGXW_G17_JOB_MEM_HOST, &pa);
+        cpu = AgxwG17AllocateHeld(p, (SIZE_T)Bytes, Purpose != AGXW_G17_JOB_MEM_HOST,
+                                  AGXW_G17_HELD_FIRMWARE, &pa);
         (VOID)InterlockedIncrement(&p->prewarm.live);
         (VOID)InterlockedExchangeAdd64(&p->prewarm.live_us,
                                        (LONG64)((KeQueryInterruptTime() - start) / 10u));
@@ -1657,7 +1762,8 @@ static VOID AgxwG17PrewarmPass(struct agxw_g17_platform *P)
         if (!claimed)
             continue;
         RtlZeroMemory(&memory, sizeof(memory));
-        memory.cpu = AgxwG17AllocateContiguous((SIZE_T)request.bytes, TRUE, &memory.physical);
+        memory.cpu = AgxwG17AllocateHeld(P, (SIZE_T)request.bytes, TRUE, AGXW_G17_HELD_POOL,
+                                         &memory.physical);
         memory.bytes = request.bytes;
         KeAcquireSpinLock(&w->lock, &irql);
         agxw_g17_job_pool_publish(&w->pool, i, memory.cpu != NULL ? &memory : NULL);
@@ -2287,7 +2393,7 @@ uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter)
 }
 #endif
 
-NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
+static VOID AgxwG17SessionOps(struct agxw_g17_platform *P, struct agxw_g17_boot_ops *Bound)
 {
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
@@ -2295,6 +2401,38 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
         NULL,           NULL,          AgxwG17CleanPoc, AgxwG17Read128,
         AgxwG17Write128};
+
+    *Bound = ops;
+    Bound->context = P;
+    Bound->counter = AgxwG17CounterPhysical;
+    if (P->adapter->J813InterruptCount != 0u && P->adapter->G17IrqRings != NULL)
+    {
+        Bound->rx_pop = AgxwG17RxPop;
+        Bound->on_power_state = AgxwG17OnPowerState;
+    }
+}
+
+static BOOLEAN AgxwG17SessionLowerRoot(struct agxw_g17_platform *P)
+{
+    P->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateHeld(
+        P, AGXW_G17_ALIGN, FALSE, AGXW_G17_HELD_FIRMWARE,
+        &P->config.lower_root.physical_address);
+    P->config.lower_root.platform_cookie = P->config.lower_root.physical_address;
+    return P->config.lower_root.cpu_cookie != 0u;
+}
+
+static VOID AgxwG17SessionRaiseFloor(struct agxw_g17_platform *P)
+{
+    if (P->pmc_floor != 0u && P->pmc_windows[0] != NULL && P->pmc_windows[1] != NULL)
+    {
+        struct agxw_g17_pmc_ops pmcOps = {P, AgxwG17PmcRead32, AgxwG17PmcWrite32};
+        agxw_g17_pmc_init(&P->pmc, &pmcOps);
+        (VOID)agxw_g17_pmc_raise(&P->pmc);
+    }
+}
+
+NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
+{
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -2373,10 +2511,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
         __dsb(_ARM64_BARRIER_SY);
     }
-    p->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateContiguous(
-        AGXW_G17_ALIGN, FALSE, &p->config.lower_root.physical_address);
-    p->config.lower_root.platform_cookie = p->config.lower_root.physical_address;
-    if (p->config.lower_root.cpu_cookie == 0u)
+    if (!AgxwG17SessionLowerRoot(p))
     {
         AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2443,14 +2578,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->render_doorbell_low = 0u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobDoorbellLow", &value))
         p->render_doorbell_low = value;
-    bound = ops;
-    bound.context = p;
-    bound.counter = AgxwG17CounterPhysical;
-    if (Adapter->J813InterruptCount != 0u && Adapter->G17IrqRings != NULL)
-    {
-        bound.rx_pop = AgxwG17RxPop;
-        bound.on_power_state = AgxwG17OnPowerState;
-    }
+    AgxwG17SessionOps(p, &bound);
     AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
     /* Request 0.5 ms timer resolution only across firmware boot waits; runtime
      * completion uses hardware IRQs (AIC 1126/1130) and EX_TIMER_HIGH_RESOLUTION,
@@ -2470,12 +2598,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17IrqSilence(Adapter);
         return STATUS_DEVICE_HARDWARE_ERROR; /* `p` retained: firmware-visible */
     }
-    if (p->pmc_floor != 0u && p->pmc_windows[0] != NULL && p->pmc_windows[1] != NULL)
-    {
-        struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
-        agxw_g17_pmc_init(&p->pmc, &pmcOps);
-        (VOID)agxw_g17_pmc_raise(&p->pmc);
-    }
+    AgxwG17SessionRaiseFloor(p);
     Adapter->G17Session = p;
     return STATUS_SUCCESS;
 }
@@ -2824,6 +2947,77 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock held, PASSIVE. Reads only (agxw_g17_boot_power_lost). */
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        return AGXW_G17_POWER_KEPT;
+    return agxw_g17_boot_power_lost(&p->boot);
+}
+
+/* DeviceLock held, PASSIVE: the firmware started again after its power was
+ * cut. The caller has dropped everything that pointed into the old session
+ * (its job, its mappings in the clients' tables), because the memory of it is
+ * used again here. Nothing in this path waits for the disk: the wake that
+ * calls it may be the one the disk's own power-up follows. On failure the GPU
+ * is off for good, as after AgxwG17SessionGpuOffLocked. */
+NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_boot_ops bound;
+    ULONG step;
+    ULONG64 last;
+    int result = AGXW_G17_BOOT_ERR_STATE;
+    BOOLEAN ran = FALSE; /* until then the boot trace is the old session's */
+
+    if (AgxwG17SessionPowerLostLocked(Adapter) == AGXW_G17_POWER_KEPT)
+        return STATUS_INVALID_DEVICE_STATE;
+    /* No interrupt routine in the mailbox windows, and no word of the old
+     * session left in the rings, until the boot core powers GFX and arms. */
+    AgxwG17OnPowerState(p, 0u);
+    if (Adapter->G17IrqRings != NULL)
+        RtlZeroMemory(Adapter->G17IrqRings, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
+    if (Adapter->J813InterruptCount != 0u)
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+    __dsb(_ARM64_BARRIER_SY);
+    /* The floor votes went with the power: forget them, do not restore them. */
+    agxw_g17_pmc_init(&p->pmc, NULL);
+    p->job = NULL;
+    p->table_count = 0;
+    AgxwG17HeldRelease(p);
+    if (AgxwG17SessionLowerRoot(p))
+    {
+        AgxwG17SessionOps(p, &bound);
+        AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
+        (VOID)ExSetTimerResolution(5000u, TRUE);
+        ran = TRUE;
+        result = agxw_g17_boot_run_cold(&p->boot, &bound, &p->config);
+        (VOID)ExSetTimerResolution(0u, FALSE);
+    }
+    if (result == AGXW_G17_BOOT_OK)
+    {
+        AgxwG17SessionRaiseFloor(p);
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 0);
+        return STATUS_SUCCESS;
+    }
+    if (ran && p->boot.trace.cpu_started_mask != 0u)
+    {
+        agxw_g17_boot_fault(&p->boot, result, 0u);
+        (VOID)AgxwG17SessionGpuOffLocked(Adapter, &step, &last);
+    }
+    /* Off even when the power is not confirmed off: this session never had a
+     * client's pages in its tables, and its own memory stays its own. */
+    AgxwG17OnPowerState(p, 0u);
+    (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 0);
+    (VOID)InterlockedExchange(&p->dead, 1);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->G17GpuOff, 1);
+    return STATUS_DEVICE_HARDWARE_ERROR;
+}
+
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
@@ -2861,7 +3055,7 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     Ops->context = p;
     Ops->allocate = AgxwG17JobAllocate;
     /* Item 87: AgxwG17JobAllocate returns only memory zeroed by
-     * AgxwG17AllocateContiguous and unwritten since, so the open does not
+     * AgxwG17AllocateHeld and unwritten since, so the open does not
      * zero ~46 MiB of write-combined memory a second time inside the DDI. */
     Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED |
                  AGXW_G17_JOB_NO_LIVE_SGX_READ;

@@ -2772,6 +2772,47 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     return status;
 }
 
+/* ---- After a power loss (hibernation) ------------------------------------------------ */
+
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
+{
+    const struct agxw_g17_memory_region *g;
+    uint32_t role;
+
+    if (b == NULL || b->config.is_g15c != 0u || b->config.is_g14_v27_2 != 0u ||
+        b->config.is_g18g != 0u || b->config.is_g16x != 0u)
+        return AGXW_G17_POWER_KEPT;
+    if (!b->attempted || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_POWER_KEPT;
+    g = b->config.regions;
+    /* Memory first: these pages are the boot loader's, so a restored system
+     * image does not bring this session's words back. No register is read. */
+    if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, 0) != HANDOFF_MAGIC_AP)
+        return AGXW_G17_POWER_LOST_HANDOFF;
+    if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0) != (b->trace.lower_root | TTB_VALID) ||
+        ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID))
+        return AGXW_G17_POWER_LOST_ROOT;
+    /* The PS words read in any state; the ASC ones only with GFX powered,
+     * which running firmware always keeps. */
+    if (PS_ACTUAL(sgx_read(b, PMGR_GFX)) != PS_ACTIVE)
+        return AGXW_G17_POWER_LOST_DOMAIN;
+    for (role = 0; role < AGXW_G17_ROLES; role++)
+        if ((hw_read32(b, b->roles[role].window, CPU_CONTROL) & 0x30u) == 0u)
+            return AGXW_G17_POWER_LOST_CPU;
+    return AGXW_G17_POWER_KEPT;
+}
+
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config)
+{
+    if (b == NULL || !ops_complete(ops) || config == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_KEPT)
+        return AGXW_G17_BOOT_ERR_STATE; /* the firmware still runs */
+    b->attempted = 0;
+    return agxw_g17_boot_run(b, ops, config);
+}
+
 /* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
 
 static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
