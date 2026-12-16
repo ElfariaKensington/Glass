@@ -167,6 +167,9 @@ profile. Fixing it unblocks the battery and this driver at once.
   and leaves the lid unreported.
 - `LidSwitch` = 1 (devnode Device Parameters, read when the device is added)
   publishes the lid as a `GUID_DEVICE_LID` switch instead, so the Control Panel
-  lid-close action applies. The System Sleep / Wake Up lid reports are then not
-  sent, so a lid close is reported once.
+  lid-close action applies. Once the power manager has asked the switch for an
+  event (`LidEventRequests` > 0) the System Sleep / Wake Up lid reports are not
+  sent, so a lid close is reported once; until then they are the fallback.
+  `LidCapsQueries`, `LidEventRequests` and `LidEventsDelivered` show which path
+  Windows used.
 - Everything past the two host-tested cores is unproven on hardware.

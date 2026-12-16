@@ -128,6 +128,8 @@ AppleSmcButtonsLidDeliverLocked(
         }
         *out = Context->LidPendingEvent;
         Context->LidPendingEvent = 0;
+        Context->LidEventsDelivered++;
+        Context->TelemetryDirty = TRUE;
         WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(ULONG));
     }
 }
@@ -181,6 +183,8 @@ AppleSmcButtonsEvtIoDeviceControl(
         if (!NT_SUCCESS(status))
             break;
         *word = SYS_BUTTON_LID;
+        InterlockedIncrement((volatile LONG *)&context->LidCapsQueries);
+        context->TelemetryDirty = TRUE;
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
         return;
 
@@ -190,9 +194,12 @@ AppleSmcButtonsEvtIoDeviceControl(
         if (!NT_SUCCESS(status))
             break;
         WdfWaitLockAcquire(context->LidLock, NULL);
+        context->LidEventRequests++;
+        context->TelemetryDirty = TRUE;
         if (context->LidPendingEvent != 0) {
             *word = context->LidPendingEvent;
             context->LidPendingEvent = 0;
+            context->LidEventsDelivered++;
             WdfWaitLockRelease(context->LidLock);
             WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
                                               sizeof(ULONG));

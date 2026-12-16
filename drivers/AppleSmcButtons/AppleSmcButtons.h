@@ -103,6 +103,11 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     ULONG LidLastEvent;
     UINT32 LidEventsReported;
     UINT32 LidQueries;
+    /* What the power manager did with the interface: caps queries, event
+     * requests parked or answered, and events completed to it. */
+    UINT32 LidCapsQueries;
+    UINT32 LidEventRequests;
+    UINT32 LidEventsDelivered;
 
     /* Transport to the SMC. */
     APPLE_SMC_BUTTONS_LINK Link;

@@ -361,6 +361,12 @@ AppleSmcButtonsPublishTelemetry(
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidLastEvent);
     RtlInitUnicodeString(&name, L"LidQueries");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidQueries);
+    RtlInitUnicodeString(&name, L"LidCapsQueries");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidCapsQueries);
+    RtlInitUnicodeString(&name, L"LidEventRequests");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventRequests);
+    RtlInitUnicodeString(&name, L"LidEventsDelivered");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->LidEventsDelivered);
     RtlInitUnicodeString(&name, L"LastNotification");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LastNotificationSeen);
     RtlInitUnicodeString(&name, L"NotificationCount");
@@ -427,11 +433,13 @@ AppleSmcButtonsPollOnce(
                 Context->LidClosed = closed;
                 /* HID has no lid usage: closed is System Sleep, opened is
                  * System Wake Up, which Windows' modern standby acts on.
-                 * With LidSwitch=1 the lid already reaches Windows as a
-                 * GUID_DEVICE_LID switch (AppleSmcButtonsLidReport above),
-                 * which honours the lid-close action; a second report here
-                 * would sleep the machine twice. */
-                if (Context->PowerButtonMode == 0u && !Context->LidSwitchEnabled)
+                 * With LidSwitch=1 and the power manager reading the
+                 * GUID_DEVICE_LID switch (it has asked for an event), the lid
+                 * already reaches Windows there and honours the lid-close
+                 * action; a second report here would sleep the machine twice.
+                 * Until it asks, the HID report is the only path. */
+                if (Context->PowerButtonMode == 0u &&
+                    !(Context->LidSwitchEnabled && Context->LidEventRequests != 0u))
                     (VOID)AppleSmcButtonsSubmitSystem(
                         Context, (UCHAR)(closed ? NTASI_SMCBTN_HID_SYS_SLEEP
                                                 : NTASI_SMCBTN_HID_SYS_WAKE));
