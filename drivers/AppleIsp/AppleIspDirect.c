@@ -609,12 +609,10 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
     if (Req->arg[0] != 0ULL) {
         /*
          * A release.  The firmware frees what it allocated for a stream when
-         * the stream is set up again; the surface is only marked here and
-         * freed after the stream has stopped (AppleIspDirectFreeReleasedShared),
-         * as Linux does for resident firmware.  Acknowledging without freeing
-         * at all made every stream allocate its pipeline buffers again on
-         * top of the last stream's (J815 boot 58: the second CH_START ran past its deadline
-         * while the host was still answering SHAREDMALLOC).
+         * the stream is set up again.  The surface is only marked here, so
+         * the ANE no longer looks it up; it is freed with the device, as on
+         * the base.  Freeing released surfaces once a stream has stopped is
+         * left to a later change.
          */
         ULONGLONG iova = DirectFwIova(Device->Backend, Req->arg[0]);
         KIRQL irql;
@@ -935,142 +933,6 @@ VOID AppleIspDirectServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
     }
 
     (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-}
-
-/*
- * Resolve an IO request that timed out before anything else is written to the
- * ring (Linux isp_ipc_resync).  The firmware may still be working on it -- a
- * CH_START waits on its own pipeline start -- so it gets one more doorbell and
- * NTASI_ISP_IPC_RESYNC_MS to answer while the other channels are serviced.  If
- * it answers, the ring is back in step.  If not, where the firmware is in the
- * ring is unknown and no more commands are sent until it is torn down.
- * Called with CommandLock held.
- */
-static NTSTATUS DirectIoResync(_Inout_ PNTASI_ISP_DEVICE Device,
-                               _Inout_ struct ntasi_isp_channel *Mut)
-{
-    const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
-    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
-
-    if (s->IpcFailed)
-        return STATUS_IO_DEVICE_ERROR;
-    if (!s->IoStale)
-        return STATUS_SUCCESS;
-
-    s->IoStale = FALSE;
-    AppleIspDirectRingDoorbell(Device, Mut);
-
-    ULONGLONG deadline = KeQueryInterruptTime() +
-                         (ULONGLONG)NTASI_ISP_IPC_RESYNC_MS * 10000ULL;
-    for (;;) {
-        struct ntasi_isp_message rsp;
-        DirectReadMsg(Device, Mut, s->IoStaleSlot, &rsp);
-        if (DirectTxAcked(b, s->IoStaleReq0, rsp.arg[0])) {
-            Mut->cursor = ntasi_isp_channel_next_cursor(s->IoStaleSlot, Mut->num);
-            AppleIspDirectLogStr(s, "IO resync: late answer, ring back in step\n");
-            return STATUS_SUCCESS;
-        }
-        if (KeQueryInterruptTime() >= deadline)
-            break;
-        AppleIspDirectServiceChannels(Device);
-        if (b->WdtKick && s->LastCispOpcode == NTASI_ISP_CMD_CH_START)
-            b->WdtKick(Device);
-        AppleIspDelayMs(1);
-    }
-
-    s->IpcFailed = TRUE;
-    AppleIspAneFirmwareFailed(Device);
-    AppleIspDirectLogStr(s, "IO resync: no answer, sending no more commands\n");
-    NTASI_ISP_ERR("%s IO: no answer to the timed-out request", b->Name);
-    return STATUS_IO_DEVICE_ERROR;
-}
-
-VOID AppleIspDirectIpcReset(_Inout_ APPLE_ISP_DIRECT_STATE *S)
-{
-    KIRQL irql;
-    KeAcquireSpinLock(&S->PeerSurfLock, &irql);
-    RtlZeroMemory(S->SharedReleased, sizeof(S->SharedReleased));
-    RtlZeroMemory(S->SharedId, sizeof(S->SharedId));
-    RtlZeroMemory(S->SharedAneRef, sizeof(S->SharedAneRef));
-    S->SharedReleasedCount = 0;
-    KeReleaseSpinLock(&S->PeerSurfLock, irql);
-    S->IoStale = FALSE;
-    S->IpcFailed = FALSE;
-    S->ChannelConfigured = FALSE;
-}
-
-VOID AppleIspDirectFreeReleasedShared(_Inout_ PNTASI_ISP_DEVICE Device)
-{
-    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
-    ULONG freed = 0;
-
-    PAGED_CODE();
-
-    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
-    if (s->SharedReleasedCount != 0u) {
-        NTASI_ISP_SURFACE *toFreeSurf = (NTASI_ISP_SURFACE *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            NTASI_ISP_DIRECT_SHARED_MAX * sizeof(NTASI_ISP_SURFACE),
-            NTASI_ISP_POOL_TAG);
-        APPLE_ISP_CHUNK_LIST *toFreeChunks = (APPLE_ISP_CHUNK_LIST *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            NTASI_ISP_DIRECT_SHARED_MAX * sizeof(APPLE_ISP_CHUNK_LIST),
-            NTASI_ISP_POOL_TAG);
-
-        if (toFreeSurf && toFreeChunks) {
-            KIRQL irql;
-            ULONG out = 0;
-            ULONG remainingReleased = 0;
-            KeAcquireSpinLock(&s->PeerSurfLock, &irql);
-            for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
-                /*
-                 * Keep any surface the ANE still maps (SharedAneRef > 0); it stays
-                 * marked released and will be reclaimed once PutSurface drops it.
-                 */
-                if (s->SharedReleased[i] && s->SharedAneRef[i] == 0u) {
-                    toFreeSurf[freed] = Device->SharedSurface[i];
-                    toFreeChunks[freed] = s->SharedChunks[i];
-                    freed++;
-                    continue;
-                }
-                if (out != i) {
-                    Device->SharedSurface[out] = Device->SharedSurface[i];
-                    s->SharedChunks[out] = s->SharedChunks[i];
-                    s->SharedId[out] = s->SharedId[i];
-                    s->SharedAneRef[out] = s->SharedAneRef[i];
-                    s->SharedReleased[out] = s->SharedReleased[i];
-                    RtlZeroMemory(&Device->SharedSurface[i], sizeof(Device->SharedSurface[i]));
-                    RtlZeroMemory(&s->SharedChunks[i], sizeof(s->SharedChunks[i]));
-                    s->SharedId[i] = 0u;
-                    s->SharedAneRef[i] = 0u;
-                    s->SharedReleased[i] = FALSE;
-                }
-                if (s->SharedReleased[out])
-                    remainingReleased++;
-                out++;
-            }
-            for (ULONG i = out; i < Device->SharedSurfaceCount; ++i) {
-                s->SharedReleased[i] = FALSE;
-                s->SharedId[i] = 0u;
-                s->SharedAneRef[i] = 0u;
-            }
-            Device->SharedSurfaceCount = out;
-            s->SharedReleasedCount = remainingReleased;
-            KeReleaseSpinLock(&s->PeerSurfLock, irql);
-
-            for (ULONG i = 0; i < freed; ++i) {
-                AppleIspDirectSurfaceDestroy(Device, &toFreeSurf[i]);
-                AppleIspDirectFreeChunkList(&toFreeChunks[i]);
-            }
-            s->SharedFreedTotal += freed;
-        }
-        if (toFreeSurf)
-            ExFreePoolWithTag(toFreeSurf, NTASI_ISP_POOL_TAG);
-        if (toFreeChunks)
-            ExFreePoolWithTag(toFreeChunks, NTASI_ISP_POOL_TAG);
-    }
-    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
-    (VOID)freed;
 }
 
 NTSTATUS AppleIspDirectCommandSend(_Inout_ PNTASI_ISP_DEVICE Device,

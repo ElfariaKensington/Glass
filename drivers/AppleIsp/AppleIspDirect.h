@@ -145,7 +145,6 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
      */
     BOOLEAN SharedReleased[NTASI_ISP_DIRECT_SHARED_MAX];
     ULONG SharedReleasedCount;
-    ULONG SharedFreedTotal;
 
     /* ANE peer endpoint (MLVNR) state and surface ID/refcount tables. */
     KSPIN_LOCK PeerSurfLock;
@@ -172,12 +171,6 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG AneAttachCount;
     ULONG AneMcacheSize;
     ULONG AneFwStatus;
-
-    /* An IO request that timed out; resolved before the next one is sent. */
-    BOOLEAN IoStale;
-    BOOLEAN IpcFailed;
-    ULONG IoStaleSlot;
-    ULONGLONG IoStaleReq0;
 
     /* Set once the channel is configured; cleared by CH_STOP. */
     BOOLEAN ChannelConfigured;

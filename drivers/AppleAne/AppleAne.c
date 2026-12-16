@@ -395,6 +395,7 @@ static const ANE_SOC_PROFILE g_ProfileT6030 = {
     },
     L"Apple H15 RTKit",
     L"Apple M3 Pro ANE (T6030 H15)",
+    0u, 0u, 0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
@@ -440,6 +441,7 @@ static const ANE_SOC_PROFILE g_ProfileT8152 = {
     },
     L"Apple H18 RTKit",
     L"Apple M6 ANE (T8152 H18)",
+    0u, 0u, 0u,
 };
 
 typedef struct _ANE_RTK_TX {
@@ -2283,8 +2285,8 @@ AnePeerEndpoint(_Inout_ ANE_DEVICE_STATE *Dev, _In_ BOOLEAN Set)
 /*
  * Take one IO_T2H report and drop it. With the endpoint set the firmware posts
  * reports for the peer's work while nothing waits; an unread report holds one
- * of its command slots, and with all of them held it asserts ("out of command
- * cache") a few seconds into an MLVNR stream.
+ * of its command slots, and once all of them are held the firmware stops a few
+ * seconds into an MLVNR stream.
  */
 static NTSTATUS
 AnePeerDropT2H(_Inout_ ANE_DEVICE_STATE *Dev)
@@ -4345,9 +4347,21 @@ AneHwPeerStop(_In_ ANE_HW_HANDLE Handle)
     if (revoke)
         revoke(ctx);
 
+    /*
+     * The state must outlive every reference: a peer that still holds one may
+     * call in. Past the grace period this is counted and the wait goes on;
+     * a stop that never ends is recoverable, a freed engine in use is not.
+     */
     LARGE_INTEGER timeout;
     timeout.QuadPart = ANE_PEER_REF_WAIT_100NS;
-    (VOID)KeWaitForSingleObject(&dev->PeerRefsZero, Executive, KernelMode, FALSE, &timeout);
+    if (KeWaitForSingleObject(&dev->PeerRefsZero, Executive, KernelMode, FALSE, &timeout) ==
+        STATUS_TIMEOUT) {
+        ExAcquireFastMutex(&dev->Lock);
+        dev->PeerErrors++;
+        dev->PeerLastError = (uint32_t)STATUS_TIMEOUT;
+        ExReleaseFastMutex(&dev->Lock);
+        (VOID)KeWaitForSingleObject(&dev->PeerRefsZero, Executive, KernelMode, FALSE, NULL);
+    }
 
     ExAcquireFastMutex(&dev->Lock);
     AnePeerDetachLocked(dev);

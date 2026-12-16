@@ -1403,7 +1403,7 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
-    if (s->IpcFailed || Device->Telemetry.CommandTimeouts > 0u)
+    if (Device->Telemetry.CommandTimeouts > 0u)
         AppleIspAneFirmwareFailed(Device);
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&

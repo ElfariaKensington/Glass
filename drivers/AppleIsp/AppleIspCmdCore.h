@@ -251,7 +251,6 @@ size_t ntasi_isp_cmd_apple_ch_temporal_filter_enable(uint8_t *buf, size_t len,
                                                      uint32_t chan);
 #define NTASI_ISP_CMD_CH_SHARPNESS_SET             0x0a09u
 #define NTASI_ISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET 0xc11fu
-#define NTASI_ISP_IPC_RESYNC_MS                    1000u
 
 #define NTASI_ISP_CMD_SIZE_IPC_ENDPOINT_SET2       0x30u
 #define NTASI_ISP_CMD_SIZE_MLVNR_MODE_CONFIG_SET   0x24u

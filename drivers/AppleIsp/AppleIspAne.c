@@ -370,8 +370,7 @@ static VOID AppleIspAneUnsetLocked(_Inout_ PNTASI_ISP_DEVICE Device)
     if (!s->AneSet)
         return;
     s->AneSet = FALSE;
-    if (!s->IpcFailed &&
-        Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive) {
+    if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive) {
         NTSTATUS st = AppleIspAneSendEndpointSet2(Device, FALSE);
         if (!NT_SUCCESS(st))
             NTASI_ISP_ERR("ANE: ISP UNSET2 failed 0x%08lx", st);
