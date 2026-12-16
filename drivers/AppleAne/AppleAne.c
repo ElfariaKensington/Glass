@@ -616,6 +616,12 @@ typedef struct _ANE_DEVICE_STATE {
     volatile BOOLEAN PeerOn;
     BOOLEAN GateHeld;
     APPLE_ANE_PEER Peer;            /* page lists are not kept: NULL after attach */
+    /*
+     * The attached peer's Revoke, kept until the peer detaches itself. A detach
+     * on the engine side (power-down, reset) clears Peer but not the peer's hold.
+     */
+    PAPPLE_ANE_PEER_REVOKE PeerRevoke;
+    PVOID PeerRevokeContext;
     uint64_t PeerTxDva;
     uint64_t PeerRxDva;
     uint64_t PeerAfppDva;
@@ -4160,6 +4166,10 @@ AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
                   AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+    if (NT_SUCCESS(st)) {
+        dev->PeerRevoke = Peer->Revoke;
+        dev->PeerRevokeContext = Peer->Context;
+    }
     ExReleaseFastMutex(&dev->Lock);
     if (NT_SUCCESS(st)) {
         *Doorbell = db;
@@ -4178,6 +4188,8 @@ AnePeerIfDetach(_In_ PVOID EngineContext)
     if (!dev)
         return;
     ExAcquireFastMutex(&dev->Lock);
+    dev->PeerRevoke = NULL;
+    dev->PeerRevokeContext = NULL;
     AnePeerDetachLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
 }
@@ -4316,7 +4328,9 @@ AneHwPeerStart(_In_ ANE_HW_HANDLE Handle)
 /*
  * Before the engine stops: no new peers, ask an attached one to let go
  * (Revoke: it unsets its own endpoint first, then detaches), wait for every
- * reference, then detach whatever is still attached ourselves.
+ * reference, then detach whatever is still attached ourselves. A peer that
+ * the engine already dropped on its side is still asked: it holds a reference
+ * until it detaches.
  */
 VOID
 AneHwPeerStop(_In_ ANE_HW_HANDLE Handle)
@@ -4339,10 +4353,8 @@ AneHwPeerStop(_In_ ANE_HW_HANDLE Handle)
     PAPPLE_ANE_PEER_REVOKE revoke = NULL;
     PVOID ctx = NULL;
     ExAcquireFastMutex(&dev->Lock);
-    if (dev->PeerOn) {
-        revoke = dev->Peer.Revoke;
-        ctx = dev->Peer.Context;
-    }
+    revoke = dev->PeerRevoke;
+    ctx = dev->PeerRevokeContext;
     ExReleaseFastMutex(&dev->Lock);
     if (revoke)
         revoke(ctx);
