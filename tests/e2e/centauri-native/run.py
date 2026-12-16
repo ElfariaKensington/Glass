@@ -233,7 +233,7 @@ def main():
             image[va: va + rs] = b[ra: ra + rs]
         raw = out / "replay.bin"
         raw.write_bytes(image)
-        cmd = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-accel", "tcg", "-m", "256M", "-display", "none",
+        cmd = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-accel", "tcg", "-m", "256M", "-display", "none", "-nic", "none",
                "-monitor", "none", "-serial", "stdio", "-semihosting-config", "enable=on,target=native",
                "-device", f"loader,file={raw},addr={base},force-raw=on", "-device", f"loader,addr={entry},cpu-num=0"]
         report["commands"].append([str(x) for x in cmd])
