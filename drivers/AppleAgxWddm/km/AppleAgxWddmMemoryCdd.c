@@ -3798,7 +3798,26 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     }
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
     struct ntasi_agx_uat_walk_cache walk_cache;
+    PAGXW_DEVICE range_cache_dev = NULL;
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    if (read_count != 0u && VmId > 0u && VmId < AGXW_VM_CONTEXT_COUNT) {
+        PAGXW_DEVICE cand_dev = Adapter->UserDevices[VmId];
+        if (cand_dev != NULL && cand_dev->Magic == AGXW_DEVICE_MAGIC &&
+            cand_dev->Adapter == Adapter && cand_dev->VmId == VmId) {
+            uint64_t cur_uat_gen =
+                ((Adapter->UatMutationGeneration & 0xffffffffULL) << 32) |
+                (AgxwG17RenderVmUatGenLocked(Adapter, VmId) & 0xffffffffULL);
+            uint64_t cur_shadow_gen = Adapter->AllocationShadowLookupGeneration;
+            if (cand_dev->DirectReadRangeCacheUatGen != cur_uat_gen ||
+                cand_dev->DirectReadRangeCacheShadowGen != cur_shadow_gen) {
+                cand_dev->DirectReadRangeCacheUatGen = cur_uat_gen;
+                cand_dev->DirectReadRangeCacheShadowGen = cur_shadow_gen;
+                cand_dev->DirectReadRangeCacheCount = 0u;
+                cand_dev->DirectReadRangeCacheNext = 0u;
+            }
+            range_cache_dev = cand_dev;
+        }
+    }
 #endif
     uint64_t shadow_epoch = 0u;
     BOOLEAN owns_shadow_epoch = FALSE;
@@ -3819,7 +3838,41 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
         owns_shadow_epoch = TRUE;
     }
     for (uint32_t i = 0; i < count; i++) {
+        uint64_t start_va = ranges[i].gpu_va & ~UINT64_C(0x3fff);
         uint64_t end = ranges[i].gpu_va + ranges[i].length;
+        uint64_t end_va = (end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff);
+        BOOLEAN range_hit_shadow = FALSE;
+        if (i < read_count) {
+            if (Adapter->AllocationShadowLookupCount == 0u)
+                continue;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+            if (range_cache_dev != NULL && end_va > start_va) {
+                BOOLEAN cached_direct = FALSE;
+                for (uint32_t ci = 0u; ci < range_cache_dev->DirectReadRangeCacheCount; ci++) {
+                    if (start_va >= range_cache_dev->DirectReadRangeCache[ci].StartVa &&
+                        end_va <= range_cache_dev->DirectReadRangeCache[ci].EndVa) {
+                        cached_direct = TRUE;
+                        break;
+                    }
+                }
+                if (cached_direct) {
+                    prev_alloc = NULL;
+                    if (shadow_run_alloc != NULL) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, shadow_run_alloc, shadow_run_start,
+                            shadow_run_count);
+                        shadow_run_alloc = NULL;
+                        shadow_run_count = 0u;
+                        if (!NT_SUCCESS(status)) {
+                            fail_site = 8u; fail_range = shadow_run_range;
+                            fail_detail = shadow_run_va; goto Fail;
+                        }
+                    }
+                    continue;
+                }
+            }
+#endif
+        }
         if (i >= read_count && shadow_run_alloc != NULL) {
             status = AgxwSyncAllocationShadowRunForGpuLocked(
                 Adapter, shadow_run_alloc, shadow_run_start, shadow_run_count);
@@ -3938,6 +3991,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             if (!NT_SUCCESS(status)) {
                 fail_site = 7u; fail_range = i; fail_detail = physical; goto Fail;
             }
+            range_hit_shadow = TRUE;
             prev_alloc = allocation;
             prev_page_index = page_index;
             if (!allocation->Plan.primary && !allocation->DirectScanout) {
@@ -4099,6 +4153,17 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                 status = STATUS_INTEGER_OVERFLOW; goto Fail;
             }
         }
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+        if (i < read_count && !range_hit_shadow && range_cache_dev != NULL &&
+            end_va > start_va) {
+            uint32_t slot = range_cache_dev->DirectReadRangeCacheNext & 511u;
+            range_cache_dev->DirectReadRangeCache[slot].StartVa = start_va;
+            range_cache_dev->DirectReadRangeCache[slot].EndVa = end_va;
+            range_cache_dev->DirectReadRangeCacheNext++;
+            if (range_cache_dev->DirectReadRangeCacheCount < 512u)
+                range_cache_dev->DirectReadRangeCacheCount++;
+        }
+#endif
     }
     if (shadow_run_alloc != NULL) {
         status = AgxwSyncAllocationShadowRunForGpuLocked(

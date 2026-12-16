@@ -115,10 +115,10 @@ case $gpu_diag in
     *) print -u2 "AGX_GPU_DIAG must be 0, 1, or 2"; exit 2 ;;
 esac
 # Public Mesa's per-submit completion tracking (hk_cmd_pending) on Windows:
-# Mesa's HK_WIN32_COMPLETION_TRACKING (src/asahi/vulkan/hk_cmd_pool.h), off
-# unless 1 (drivers/AppleAgxWddm/core/agxw_agreement.h section 5). On, every
-# submit gets one more fence signal after its job, outside the v6 blob.
-completion_tracking=${HONEYKRISP_COMPLETION_TRACKING:-0}
+# Mesa's HK_WIN32_COMPLETION_TRACKING (src/asahi/vulkan/hk_cmd_pool.h), on
+# by default (drivers/AppleAgxWddm/core/agxw_agreement.h section 5) so compute
+# submit packing and the pack cache run out of the box; set 0 to disable.
+completion_tracking=${HONEYKRISP_COMPLETION_TRACKING:-1}
 case $completion_tracking in
     0|1) ;;
     *) print -u2 "HONEYKRISP_COMPLETION_TRACKING must be 0 or 1"; exit 2 ;;
@@ -818,6 +818,9 @@ configure_mesa() {
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
         "${pinned_args[@]}" \
         --wrap-mode=nodownload \
+        --buildtype=release \
+        -Doptimization=3 \
+        -Ddebug=true \
         -Dzlib:default_library=static \
         -Db_ndebug=true \
         -Dvulkan-drivers=asahi -Dgallium-drivers= -Dplatforms=windows \

@@ -8749,7 +8749,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
             if (NT_SUCCESS(status) && prepPrimary != NULL)
                 status = AgxwPrimaryWritesValidateLocked(St->Adapter, prepPrimary, TRUE);
             if (NT_SUCCESS(status) && St->PendingCount > 0u &&
-                p->Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
+                (p->Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER ||
+                 p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE) &&
                 nextVm->Job != NULL && !nextVm->Job->defer_doorbell &&
                 St->Boot != NULL && !St->Boot->config.is_g15c && !St->Boot->config.is_g14_v27_2 &&
                 !St->Boot->config.is_g16x && !St->Boot->config.is_g18g)

@@ -4758,7 +4758,11 @@ static int compute_dispatch_ex(struct agxw_g17_job *j, uint32_t generation, int 
         (void)agxw_g17_boot_m5_host_port_compute(j->boot, AGXW_G17_COMPUTE_QUEUE_ID,
                                                  AGXW_G17_COMPUTE_ENTRY_LOW, 2u,
                                                  generation == 1u ? 1 : 0);
-    if ((status = doorbell(j)) != 0)
+    if (j->defer_doorbell)
+    {
+        j->doorbell_pending = 1u;
+    }
+    else if ((status = doorbell(j)) != 0)
         return status;
     t_since = now(j);
     if (since_out != NULL)

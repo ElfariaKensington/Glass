@@ -623,7 +623,9 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
                     AGXW_G17_FEATURE_COMPUTE_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |
-                    AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS;
+                    AGXW_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                    AGXW_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                    AGXW_G17_FEATURE_TILE_BUFFER_48K;
     return 0;
 }
 
