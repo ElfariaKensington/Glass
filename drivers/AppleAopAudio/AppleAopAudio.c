@@ -411,14 +411,12 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
 
     if (adapter->IsT8152) {
-        AppleAopT8152D0Entry(adapter);
-    } else if (PreviousState == WdfPowerDeviceD3 && adapter != NULL &&
+        AppleAopT8152D0Entry(adapter, PreviousState);
+    } else if (PreviousState == WdfPowerDeviceD3 &&
                adapter->HardwareReady &&
                adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
-        /* On S4/D3 cold resume, re-run AOP bring-up so mic & audio endpoints recover
-         * cleanly while keeping all speaker safety clamps intact. */
         WdfWaitLockAcquire(adapter->TransportLock, NULL);
-        (VOID)AppleAopBringUp(adapter);
+        AppleAopResume(adapter, adapter->HibernateExit);
         WdfWaitLockRelease(adapter->TransportLock);
     }
     return STATUS_SUCCESS;
@@ -427,16 +425,18 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
-
-    UNREFERENCED_PARAMETER(TargetState);
+    BOOLEAN hibernating =
+        (TargetState == WdfPowerDeviceD3 &&
+         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
 
     if (adapter->IsT8152) {
-        AppleAopT8152D0Exit(adapter);
+        AppleAopT8152D0Exit(adapter, hibernating);
         return STATUS_SUCCESS;
     }
 
     WdfWaitLockAcquire(adapter->TransportLock, NULL);
     AppleAopCaptureStop(adapter);
+    adapter->HibernateExit = hibernating;
     WdfWaitLockRelease(adapter->TransportLock);
     return STATUS_SUCCESS;
 }

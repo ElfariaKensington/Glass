@@ -187,6 +187,21 @@ bool ntasi_aop_cpu_running(uint32_t cpu_control);
 /* The value to write back to CPU_CONTROL to release the core. */
 uint32_t ntasi_aop_cpu_run_value(uint32_t cpu_control);
 
+/* What a D0 entry finds. D3 does not stop the AOP; hibernation does. */
+enum ntasi_aop_resume_action {
+    NTASI_AOP_RESUME_LIVE = 0,    /* still running, the old session is valid  */
+    NTASI_AOP_RESUME_RESTART = 1, /* halted by hibernation: boot it again     */
+    NTASI_AOP_RESUME_LOST = 2,    /* halted for no known reason: stay stopped */
+};
+
+/*
+ * hibernated: the matching D0 exit was part of entering hibernation. An aborted
+ * hibernation also sets it, and then the AOP is still running. Without it a
+ * halted AOP was stopped by something else, and nothing staged its firmware
+ * and bootargs afresh, so it must not be released.
+ */
+enum ntasi_aop_resume_action ntasi_aop_resume_plan(uint32_t cpu_control, bool hibernated);
+
 int ntasi_aop_boot_plan(const struct ntasi_aop_boot_probe *probe,
                         enum ntasi_aop_boot_policy policy,
                         struct ntasi_aop_boot_plan *out);
