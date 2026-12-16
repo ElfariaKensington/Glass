@@ -69,6 +69,153 @@ Found while writing the session (added before its code):
     pages, a D452 DVA without the offset inside its first page, or a D454 /
     D202 that leaves a mapping behind.
 
+## Cold restart after hibernation (F16)
+
+Written before the cold-restart code (2026-12-16). After S4 resume Windows'
+memory is back, but iBoot has cold-booted the machine: the DCP runs iBoot's
+firmware again, and the DART roots (in iBoot's carveout, not OS RAM) hold
+iBoot's fresh mappings. The arena slots that held our L2 tables are empty.
+Our L2 tables, surfaces and firmware buffers are in OS RAM and came back
+with the image. The session must rebuild the RTKit, AFK and IOMFB layers on
+the fresh firmware while keeping the owner's scanout state. Ways it can
+fail:
+
+C1. A live DCP judged cold: hybrid sleep, an aborted hibernation or a plain
+    D3 with the firmware still running. A second WAKE on a live IOP, new
+    buffers mapped over old ones. Restart only when every owned arena slot
+    in every stream is empty. If any owned slot still holds our entry, the
+    session is live and nothing is sent.
+C2. A cold DCP judged live: the driver keeps waiting on firmware that no
+    longer knows it, and every swap times out. Any owned slot that is empty
+    means the firmware is not ours.
+C3. A mixed state: some owned slots empty, others ours or foreign, or
+    iBoot's new boot placed its own table in an arena slot. Never overwrite
+    a foreign root entry. Refuse with no root write and no mailbox word, and
+    leave the session stopped.
+C4. Old firmware buffers freed while still mapped, or never freed. The D451
+    buffers, syslog/ioreport pages, the AFK ring and the 1 MiB shmem are
+    unmapped through our tables first, after those tables are republished
+    in the new roots, and only then released. A failed unmap keeps the
+    pages (C14).
+C5. A leak per resume: if the old buffers are never released, each cycle
+    costs about 1.1 MiB of contiguous memory and arena space, and the Nth
+    resume fails to map the shmem. After two cycles the session must hold
+    the same allocations and tables as after one.
+C6. The owner's surfaces lost: the Windows surface, the flip back buffer,
+    external v3 surfaces and cursor pages live only in the SCANOUT stream's
+    owned tables. After the restart, the new firmware must reach them
+    through the new roots, or the first present DMA-faults.
+C7. The SCANOUT republish refused: scanout_invalidate needs a pending range
+    within one slot, and a slot not in live_slots. The restart sets the
+    range of each republished window and clears live_slots (the new
+    firmware scans nothing of ours).
+C8. The DART fault baseline from the previous boot compared with the fresh
+    DARTs, so the first flush stops the owner (ruling F). Reset the baseline
+    before the republish and take it again after the restart.
+C9. s2r_state left DOMAINS_OFF from an S2R before hibernation: panel D0
+    would warm-restart fresh firmware. A cold restart leaves it RUNNING.
+C10. Stale swap state: open_swap_id, owed, channel_dirty or the DCPEP async
+    stack from the old firmware. The first present after resume would wait
+    for a D590 that never comes. All of it is reset.
+C11. Stale mailbox words from before hibernation, left in the IRQ ring and
+    read as replies to the new WAKE (platform). The ring is emptied before
+    the restart.
+C12. The panel left black: the owner still believes the panel is on, and
+    skips the restore present as redundant. After a cold restart the panel
+    is treated as off. If it was on before, the owner presents its surface
+    again at the saved level.
+C13. An external v3 swap in flight across hibernation never completes, and
+    the WDDM side waits forever. It completes as ABANDONED.
+C14. A restart failing halfway: the session stays stopped and never
+    reports RUNNING, every buffer it handed to the new firmware stays
+    mapped, panel power calls fail with STATE instead of touching hardware,
+    and D0 still completes.
+C15. A restart called while the session is running or was never started:
+    refused.
+C16. The client's property buffer leaked on each restart.
+C17. Cursor flags from the old firmware: cursor_hw_visible stays set, so
+    the hide on the new firmware is skipped. Reset them.
+C18. iBoot's framebuffer moved, so the owner's iBoot scanout names an IOVA
+    no longer mapped, and a blank present faults. The owner takes the new
+    probe's scanout.
+
+C19. A D451 buffer the old firmware still held at hibernation: its DVA
+    stays mapped in DCP and PIODMA leaves we own, and its pages leak. The
+    restart unmaps it from both streams and returns the pages.
+C20. A swap a late A406 left open, or a call still owed, at hibernation:
+    the first present on the new firmware sends A408 for a swap it never
+    started, or reads a reply that is not its own. Both are dropped.
+C21. A root entry written but not invalidated before the DART walks it.
+    The simulator caches each DCP and PIODMA root page at every
+    whole-stream invalidate, and DMA through an entry that differs from the
+    cached one is a violation.
+
+Fault injections (the code changed one fault at a time, then the
+j813-session suite rerun):
+
+| Fault | Result |
+|---|---|
+| skip republish | caught: the start fails |
+| keep the old DART fault baseline | caught: the start fails |
+| no new baseline after the restart | caught |
+| s2r_state left as it was | caught |
+| skip reclaim | caught: allocations leak |
+| skip the D451 buffer release | caught: the restart fails (C19) |
+| skip the RTKit transport release | caught: allocations leak |
+| live_slots left set | caught: the start fails |
+| open_swap_id and owed left as they were | caught: the reused swap shows in the counters (C20) |
+| cursor flags left as they were | caught |
+| resume state reported COLD for MIXED | caught |
+| restart does not check the resume state | caught |
+| owner keeps panel_on | caught |
+| owner fixup runs on a stopped session | caught |
+| external: no ABANDONED event | caught |
+| external: last_id kept | caught: the first present is refused |
+| external: target not retired | caught |
+| no client memset | not caught, and harmless: the client init during the start clears it. The memset is kept for a start that fails before that point |
+| republish skips its invalidate | not caught: the start maps SHMEM and invalidates before the firmware's first DMA, so C21 still passes. Kept, so the restart does not rely on that order |
+| republish skips its barriers | not observable on a single-threaded host. Checked by review |
+| rebase or republish accept a foreign root entry | cannot happen here: restart_cold has already refused MIXED (C1-C3). Kept as defense in depth |
+
+### Kernel side (AppleDisplayDirectOwnerSuspend / Resume)
+
+Adapter D3 calls Suspend and adapter D0 calls
+Resume, both at PASSIVE and before AppleDisplay's fast mutex. Nothing here
+runs in the host suite: the hibernate/resume pass on hardware is the test
+(DcpResume* values under the AppleAgxWddm Parameters key, plus the owner
+record).
+
+P1. The service thread services a cold DCP between thaw and adapter D0,
+    so the old session reads the new firmware's first messages. While
+    Suspended it does not call the session.
+P2. The resume reads the DART or ASC while the display domains are off,
+    which raises an SError. With S2R on, all three PS actual states must be
+    non-zero first. If they are off after our own S2R power-down, the
+    resume is warm and s2r_resume handles it later. If they are off while
+    the session thought it was running, the run stops and nothing is
+    touched.
+P3. iBoot builds the new roots at a different PA. Each moved root is
+    mapped and checked against OS RAM like at the start. A moved root
+    whose slots still look like ours is refused.
+P4. Old mailbox traffic reaches the restarted session: ISR ring entries or
+    a staged message. Before the restart the ISR is muted, ProducerBusy is
+    drained, the ring is emptied and HasRxMsg is cleared. The ISR is
+    re-armed before RTKit WAKE, as at the start.
+P5. The S2R re-arm flag survives the restart and re-arms the ISR again at
+    the next panel-on. It is cleared at the restart.
+P6. The restart fails after it adopted the new roots. Both mappings are
+    kept (ResumeRoots) and the run stops.
+P7. A refused or failed resume stops the run through the normal stop path:
+    it sends no flip-disable swap and reads no crashlog from a DCP that is
+    not ours.
+P8. The hypervisor's fb shadow comes back unpaused after S4 and writes
+    over our scanout. The resume pauses it again if it was paused.
+P9. An external ABANDONED event is never delivered. Delivery runs after
+    the restart, outside the lock.
+P10. The panel was on at hibernation with no child D3 first. The resume
+    turns it on through SetPanelPower, which owns the external and cursor
+    ordering.
+
 ## Tests
 
 The RTKit flags are tested in AppleRtkitRuntimeCoreTests.c next to the

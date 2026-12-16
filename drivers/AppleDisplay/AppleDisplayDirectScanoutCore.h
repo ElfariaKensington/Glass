@@ -57,6 +57,11 @@ int asi_direct_external_set_brightness(struct asi_direct_external *b,
     struct asi_direct_owner *o, uint32_t nits);
 int asi_direct_external_panel_power(struct asi_direct_external *b,
     struct asi_direct_owner *o, struct asi_direct_gate *g, int on);
+/* After asi_direct_session_restart_cold: an in-flight external swap is
+ * reported ABANDONED, internal and cursor swaps are dropped and the swap id
+ * floor follows the new firmware. The caller then re-presents with
+ * asi_direct_external_panel_power(b, o, g, 1). */
+int asi_direct_external_cold_restarted(struct asi_direct_external *b);
 /* Submit an async cursor-only swap re-presenting the currently active primary
  * surface with the session's updated cursor plane. Does not disturb external
  * completion events or primary retirement. */
