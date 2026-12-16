@@ -536,7 +536,6 @@ AneDdiSetPowerState(_In_ PVOID MiniportDeviceContext, _In_ ULONG DeviceUid,
                     _In_ DEVICE_POWER_STATE DevicePowerState, _In_ POWER_ACTION ActionType)
 {
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
-    static volatile LONG s_AneInD3 = 0;
 
     UNREFERENCED_PARAMETER(DeviceUid);
     UNREFERENCED_PARAMETER(ActionType);
@@ -544,13 +543,14 @@ AneDdiSetPowerState(_In_ PVOID MiniportDeviceContext, _In_ ULONG DeviceUid,
     if (!a || !a->Hw)
         return STATUS_SUCCESS;
 
-    if (DevicePowerState != PowerDeviceD0) {
-        (VOID)InterlockedExchange(&s_AneInD3, 1);
-    } else {
-        if (InterlockedExchange(&s_AneInD3, 0) != 0) {
-            a->StartHwStatus = AneHwInit(a->Hw, ANE_STAGE_READY);
-        }
-    }
+    /*
+     * The engine is stopped on the way down, so D0 can always boot it from the
+     * powered-off state: after a short D3, an aborted sleep and hibernation alike.
+     */
+    if (DevicePowerState != PowerDeviceD0)
+        AneHwSuspend(a->Hw);
+    else
+        a->StartHwStatus = AneHwResume(a->Hw);
     return STATUS_SUCCESS;
 }
 
