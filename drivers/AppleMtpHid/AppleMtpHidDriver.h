@@ -188,6 +188,11 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     volatile LONG Active;
     volatile LONG StmReady;
     volatile LONG PrebootReplaying;
+    /* Set by a D0 exit into hibernation, cleared once the coprocessor has
+     * proven which way the machine came back: a fresh preboot handoff or a
+     * second INIT batch means it lost power and booted again. */
+    volatile LONG PowerLossPossible;
+    ULONG PowerLossCount;
     ULONG InterruptCount;
     ULONG PacketCount;
     ULONG FramingErrors;
