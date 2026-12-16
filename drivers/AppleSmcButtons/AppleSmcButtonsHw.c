@@ -193,8 +193,9 @@ AppleSmcButtonsProcessButton(
             if (Context->PowerButtonMode == 0u) {
                 /* System Power Down: Windows' power-button action (sleep,
                  * shut down or nothing, by power policy). */
-                (VOID)AppleSmcButtonsSubmitSystem(
-                    Context, (UCHAR)NTASI_SMCBTN_HID_SYS_POWER);
+                if (NT_SUCCESS(AppleSmcButtonsSubmitSystem(
+                        Context, (UCHAR)NTASI_SMCBTN_HID_SYS_POWER)))
+                    Context->PressCount++;
             } else {
                 /* Win+L -> lock the session. */
                 AppleSmcButtonsBeginTap(Context, (UCHAR)NTASI_SMCBTN_HID_MOD_LGUI,
@@ -350,6 +351,8 @@ AppleSmcButtonsPublishTelemetry(
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidTransitions);
     RtlInitUnicodeString(&name, L"LidPollCount");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidPollCount);
+    RtlInitUnicodeString(&name, L"PowerButtonModeActive");
+    (VOID)WdfRegistryAssignULong(key, &name, Context->PowerButtonMode);
     RtlInitUnicodeString(&name, L"LidSwitchActive");
     (VOID)WdfRegistryAssignULong(key, &name, Context->LidSwitchEnabled ? 1u : 0u);
     RtlInitUnicodeString(&name, L"LidEventsReported");
@@ -423,8 +426,12 @@ AppleSmcButtonsPollOnce(
             } else if (closed != Context->LidClosed) {
                 Context->LidClosed = closed;
                 /* HID has no lid usage: closed is System Sleep, opened is
-                 * System Wake Up, which Windows' modern standby acts on. */
-                if (Context->PowerButtonMode == 0u)
+                 * System Wake Up, which Windows' modern standby acts on.
+                 * With LidSwitch=1 the lid already reaches Windows as a
+                 * GUID_DEVICE_LID switch (AppleSmcButtonsLidReport above),
+                 * which honours the lid-close action; a second report here
+                 * would sleep the machine twice. */
+                if (Context->PowerButtonMode == 0u && !Context->LidSwitchEnabled)
                     (VOID)AppleSmcButtonsSubmitSystem(
                         Context, (UCHAR)(closed ? NTASI_SMCBTN_HID_SYS_SLEEP
                                                 : NTASI_SMCBTN_HID_SYS_WAKE));

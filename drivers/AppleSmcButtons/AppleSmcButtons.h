@@ -116,7 +116,7 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
      * PowerButtonMode (driver parameter, default 0): 0 = a press is a Windows
      * power-button event and the lid reports sleep/wake, both through the HID
      * System Control collection; 1 = the earlier Win+L lock chord, lid not
-     * reported.
+     * reported.  With LidSwitch=1 the lid goes through GUID_DEVICE_LID only.
      */
     ULONG PowerButtonMode;
 

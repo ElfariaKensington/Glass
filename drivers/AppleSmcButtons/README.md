@@ -165,4 +165,8 @@ profile. Fixing it unblocks the battery and this driver at once.
   lid device, so the Control Panel lid action does not apply.
 - `PowerButtonMode` = 1 (driver parameter) restores the earlier Win+L lock chord
   and leaves the lid unreported.
+- `LidSwitch` = 1 (devnode Device Parameters, read when the device is added)
+  publishes the lid as a `GUID_DEVICE_LID` switch instead, so the Control Panel
+  lid-close action applies. The System Sleep / Wake Up lid reports are then not
+  sent, so a lid close is reported once.
 - Everything past the two host-tested cores is unproven on hardware.
