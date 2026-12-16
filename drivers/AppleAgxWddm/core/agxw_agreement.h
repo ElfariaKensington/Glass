@@ -197,8 +197,9 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *   HK_WIN32_COMPLETION_TRACKING  Mesa build-time switch, not a driver-key
  *                          value: set by build-windows.sh from
  *                          HONEYKRISP_COMPLETION_TRACKING (hk_cmd_pool.h),
- *                          default off; on adds one fence signal after each
- *                          job, outside the v6 blob.
+ *                          default on; adds one fence signal after each
+ *                          job, outside the v6 blob, enabling compute submit
+ *                          packing and the pack cache.
  *
  * The DLL admits a process to CreateDevice ONLY through AgxwFirstDrawUmd,
  * AgxwFirstDrawTest or AgxwFirstDrawAll; the process environment is never an

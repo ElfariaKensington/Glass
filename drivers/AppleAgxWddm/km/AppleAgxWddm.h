@@ -4989,6 +4989,19 @@ typedef struct _AGXW_DEVICE {
     BOOLEAN SystemDevice;
     BOOLEAN GdiDevice;
     PAGXW_USER_UAT_STATE UserUatState;
+    /* Per-VM direct-only read-range cache for AgxwPrimaryWritesAcquireLocked
+     * (DeviceLock held). Keyed on (UatMutationGeneration, VmUatGen,
+     * AllocationShadowLookupGeneration). Each entry proves [StartVa, EndVa)
+     * contains zero shadow, primary, or DirectScanout leaves under the current
+     * UAT and shadow generations. */
+    uint64_t DirectReadRangeCacheUatGen;
+    uint64_t DirectReadRangeCacheShadowGen;
+    uint32_t DirectReadRangeCacheCount;
+    uint32_t DirectReadRangeCacheNext;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectReadRangeCache[512];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */

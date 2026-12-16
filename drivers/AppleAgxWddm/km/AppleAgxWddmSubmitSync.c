@@ -4205,7 +4205,8 @@ NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     if (Source->vm_id != 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT)
         device = Adapter->UserDevices[Source->vm_id];
     certificate_enabled =
-        ((Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        (((Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+           Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) &&
           agxw_submit_private_host_writes_released(Private)) ||
          (Adapter->Identity.gpu_generation == 13u &&
           (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
@@ -4369,7 +4370,8 @@ NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
 
         if (certificate_ready)
             flush_run->WcCertificateDevice = device;
-        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        if ((Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+             Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) &&
             agxw_submit_private_host_writes_released(Private)) {
             NTSTATUS publication_status = STATUS_NOT_FOUND;
 
@@ -4872,7 +4874,8 @@ NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     if (result == STATUS_INSUFFICIENT_RESOURCES) {
         legacy_fallback = TRUE;
     } else if (NT_SUCCESS(result)) {
-        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
+        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+            Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) {
             NTSTATUS plan_status =
                 AgxwReadRetentionSnapshotBeginPublicationPlanLocked(
                     snapshot,
@@ -4886,10 +4889,12 @@ NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
              * on its unchanged exact path. */
             AGXW_UNUSED(plan_status);
         }
-        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        if (((Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+              (Private->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0u) ||
+             (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+              (Private->flags & AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) != 0u)) &&
             agxw_submit_private_host_writes_released(Private) &&
             (Private->flags & AGXW_SUBMIT_READ_SET_COMPLETE) != 0u &&
-            (Private->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0u &&
             read_range_count != 0u) {
             enum agxw_read_range_certificate_match match_reason =
                 AGXW_READ_RANGE_CERTIFICATE_INVALID;
