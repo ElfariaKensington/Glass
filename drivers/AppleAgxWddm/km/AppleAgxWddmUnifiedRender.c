@@ -2299,10 +2299,10 @@ static NTSTATUS AgxwG17rSendPmpIoctl(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj
     return status;
 }
 
-static VOID AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
+static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
 {
     if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
+        return FALSE;
 
     if (!Teardown && St->PmpDevObj == NULL)
     {
@@ -2348,7 +2348,7 @@ static VOID AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
     }
 
     if (St->PmpFileObj == NULL || St->PmpDevObj == NULL)
-        return;
+        return FALSE;
 
     if (Teardown)
     {
@@ -2367,7 +2367,7 @@ static VOID AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
         }
         (VOID)InterlockedExchange(&St->PmpLastBusySent, 0);
         AgxwG17rClosePmpHandle(St);
-        return;
+        return FALSE;
     }
 
     if (InterlockedCompareExchange(&St->PmpAgxHandshook, 0, 0) == 0)
@@ -2382,7 +2382,7 @@ static VOID AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
         if (!NT_SUCCESS(st))
         {
             AgxwG17rClosePmpHandle(St);
-            return;
+            return FALSE;
         }
         if (agxOut.Result == 0)
             (VOID)InterlockedExchange(&St->PmpAgxHandshook, 1);
@@ -2400,20 +2400,35 @@ static VOID AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
             if (NT_SUCCESS(st))
                 (VOID)InterlockedExchange(&St->PmpLastBusySent, desired);
             else
+            {
                 AgxwG17rClosePmpHandle(St);
+                return FALSE;
+            }
         }
     }
+    return TRUE;
 }
+
+static VOID AgxwG17rQueuePmpWorker(AGXW_G17R_STATE *St);
 
 static VOID AgxwG17rPmpWorker(PDEVICE_OBJECT IoObject, PVOID Context)
 {
     AGXW_G17R_STATE *st = (AGXW_G17R_STATE *)Context;
+    BOOLEAN synced;
 
     UNREFERENCED_PARAMETER(IoObject);
     if (st == NULL)
         return;
-    AgxwG17rPmpSyncPassive(st, InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) != 0);
+    synced = AgxwG17rPmpSyncPassive(st, InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) != 0);
     (VOID)InterlockedExchange(&st->PmpWorkPending, 0);
+
+    /* An edge during the IOCTL can match the old sent value or find the
+     * worker pending. Drop ownership before rechecking so a later edge
+     * can queue itself. Leave failed sends to the normal retry path. */
+    if (synced &&
+        InterlockedCompareExchange(&st->PmpDesiredBusy, 0, 0) !=
+        InterlockedCompareExchange(&st->PmpLastBusySent, 0, 0))
+        AgxwG17rQueuePmpWorker(st);
 }
 
 static VOID AgxwG17rQueuePmpWorker(AGXW_G17R_STATE *St)
@@ -2550,7 +2565,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         step.QuadPart = -10000ll; /* 1 ms */
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
     }
-    AgxwG17rPmpSyncPassive(st, TRUE);
+    (VOID)AgxwG17rPmpSyncPassive(st, TRUE);
     AgxwG17rCloseSmcHandle(st);
 }
 
