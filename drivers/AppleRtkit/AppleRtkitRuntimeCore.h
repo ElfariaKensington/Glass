@@ -135,6 +135,14 @@ enum ntasi_rtkit_boot_mode {
 /* Start the advertised system endpoints in ascending order 1, 2, 3, 4, 8,
  * 0xa (rtkit.c:272-315); 0xa stays optional. */
 #define NTASI_RTKIT_COMPAT_ASCENDING_STARTEP 0x08u
+/* Enable and service system endpoint 7 (CoreAnalytics: CA_BUFFER_REQUEST /
+ * CA_EVENT -> CA_EVENT_ACK). Required by T6041/T8142/T8152 PMP firmware before
+ * it sends IOP_PWR_STATE_ACK(ON). */
+#define NTASI_RTKIT_COMPAT_COREANALYTICS 0x10u
+/* Do not spin waiting for AP_PWR_STATE ACK after sending AP_PWR_STATE(ON):
+ * coprocessors such as PMP may immediately send EP 0x20 RPCs before or
+ * interleaved with the AP ACK, which the caller's service loop handles. */
+#define NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT 0x20u
 #define NTASI_RTKIT_COMPAT_LINUX_DCP_T8142                                  \
     (NTASI_RTKIT_COMPAT_LINUX_BUFFERS | NTASI_RTKIT_COMPAT_OSLOG_SILENT |   \
      NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM | NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)
