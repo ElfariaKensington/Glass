@@ -322,6 +322,70 @@ const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6030_aliases(size_t *count)
 }
 
 /*
+ * T8122 / J613 (MacBook Air 13-inch, M3, Mac15,12, Board-ID 0x30).
+ * Public m1n1 boot log of the same board:
+ *   "AIC3 with 1/8 dies, 1600/4096 IRQs, reg_size:40004, config:10000",
+ *   all strides zero.
+ * Public macOS 27.3 J613 ADT (adt-collection) /arm-io/aic reg[0]:
+ *   0x2d1000000 size 0x184000, aic-iack-offset 0x40000.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t8122_fixture(void)
+{
+    return (struct ntasi_aic3_csrt_v1){
+        .signature = NTASI_AIC3_CSRT_SIGNATURE,
+        .length = sizeof(struct ntasi_aic3_csrt_v1),
+        .abi_major = NTASI_AIC3_CSRT_ABI_MAJOR,
+        .abi_minor = NTASI_AIC3_CSRT_ABI_MINOR,
+        .aic_version = 3,
+        .flags = NTASI_AIC3_CSRT_FLAG_VALUES_RESOLVED,
+        .chip_id = UINT32_C(0x8122),
+        .board_id = UINT32_C(0x30), /* J613 */
+        .controller_base = UINT64_C(0x2d1000000),
+        .controller_size = UINT64_C(0x184000),
+        .event_base = UINT64_C(0x2d1040000),
+        .event_size = UINT64_C(0x4000),
+        .event_offset = 0,
+        .cap0_offset = 4,
+        .maxnumirq_offset = 12,
+        .config_offset = UINT32_C(0x10000),
+        .nr_irq = 1600,
+        .max_irq = 4096,
+        .nr_die = 1,
+        .max_die = 8,
+        .extintrcfg_stride = 0,
+        .intmaskset_stride = 0,
+        .intmaskclear_stride = 0,
+        .hwstate_stride = 0,
+        .aic_die_offset_stride = 0,
+        .aic_soc_offset_stride = 0,
+        .reserved = {8, 0, 0, 0},
+    };
+}
+
+/*
+ * T8122 / J613 published-GSIV <-> physical-AIC-line aliases.
+ * Bit-identical to hv_aic_aliases_t8122[] in aura src/hv/windows/hv_aic_alias.c.
+ * usb-drd0 (972) and dart-usb0 (976) are < 1020 and identity-mapped; port 1's
+ * lines are not. J514s's published numbers must not be reused here: J613's
+ * ADT assigns several of them to real devices. 982 and 983 are unused in it.
+ * USB4/ACIO lines >= 1020 get aliases when those devices are published.
+ */
+static const struct ntasi_csrt_alias_entry_v1 t8122_aliases[] = {
+    {983, 1030}, /* usb-drd1: Type-C port 1 xHCI host */
+    {982, 1034}, /* dart-usb1: USB1 DART fault */
+};
+
+_Static_assert(sizeof(t8122_aliases) / sizeof(t8122_aliases[0]) ==
+                   NTASI_AIC3_T8122_ALIAS_COUNT,
+               "T8122 alias count must match the declared constant");
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8122_aliases(size_t *count)
+{
+    *count = sizeof(t8122_aliases) / sizeof(t8122_aliases[0]);
+    return t8122_aliases;
+}
+
+/*
  * T8152 / J804 (MacBook Pro 14-inch, M6, Mac18,1, Board-ID 0x22, 12 cores).
  * Live T8152 AIC3 readback & 27.2 J804 ADT:
  *   controller_base   0x301000000, size 0x1cc000

@@ -86,6 +86,10 @@ AppleMtpLoadSettings(
     WDFSTRING firmwareString = NULL;
     WDF_OBJECT_ATTRIBUTES stringAttributes;
 
+    /* Windows Setup's WinPE turns no Precision Touchpad input into a pointer
+     * (seen on J613).  MiniNT is the key that marks a running WinPE. */
+    Context->TrackpadMouseMode = NT_SUCCESS(RtlCheckRegistryKey(
+        RTL_REGISTRY_CONTROL, (PWSTR)L"MiniNT"));
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
     Context->TapMaxTime100us =
@@ -466,6 +470,7 @@ AppleMtpFindOrCreateEndpoint(
         }
         if (kind == AppleMtpHidMultiTouch) {
             AppleTrackpadPrecisionReset(&endpoint->Precision);
+            AppleTrackpadMouseReset(&endpoint->Mouse);
             AppleTrackpadPrecisionConfigureTap(
                 &endpoint->Precision, Context->TapToClickFallback,
                 Context->TapMaxTime100us, Context->TapMaxDistanceRaw,
@@ -1445,6 +1450,8 @@ AppleMtpHandleInputReport(
     APPLE_KBD_FN_OUTPUT fnOut;
     UCHAR precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
     UCHAR tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    UCHAR mouseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH];
+    UCHAR mouseReleaseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH];
     BOOLEAN submitTapRelease = FALSE;
     BOOLEAN submitConsumer = FALSE;
     BOOLEAN submitGlobe = FALSE;
@@ -1557,14 +1564,32 @@ AppleMtpHandleInputReport(
                     Context->Haptics.DeepClicksPlayed++;
             }
         }
+        if (NT_SUCCESS(status) && Context->TrackpadMouseMode) {
+            (void)AppleTrackpadMouseFromContacts(
+                &endpoint->Mouse, endpoint->Precision.LastConfidentSlots,
+                endpoint->Precision.LastConfidentX,
+                endpoint->Precision.LastConfidentY,
+                endpoint->Precision.LastConfidentCount,
+                precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U],
+                mouseReport);
+            /* The same report with no button and no motion. */
+            RtlZeroMemory(mouseReleaseReport, sizeof(mouseReleaseReport));
+            mouseReleaseReport[0] = APPLE_TRACKPAD_MOUSE_REPORT_ID;
+        }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
         if (!NT_SUCCESS(status)) {
             Context->ReportsDropped++;
             return;
         }
-        transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
-        transfer.reportBuffer = precisionReport;
-        transfer.reportBufferLen = sizeof(precisionReport);
+        if (Context->TrackpadMouseMode) {
+            transfer.reportId = APPLE_TRACKPAD_MOUSE_REPORT_ID;
+            transfer.reportBuffer = mouseReport;
+            transfer.reportBufferLen = sizeof(mouseReport);
+        } else {
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+            transfer.reportBuffer = precisionReport;
+            transfer.reportBufferLen = sizeof(precisionReport);
+        }
     } else if (endpoint->Kind == AppleMtpHidKeyboard &&
                endpoint->UsesReportIds) {
         BOOLEAN translated;
@@ -1655,7 +1680,8 @@ AppleMtpHandleInputReport(
     if (queueKbl && Context->KblWorkItem != NULL)
         WdfWorkItemEnqueue(Context->KblWorkItem);
     if (submitTapRelease && NT_SUCCESS(status)) {
-        transfer.reportBuffer = tapReleaseReport;
+        transfer.reportBuffer = Context->TrackpadMouseMode ?
+            mouseReleaseReport : tapReleaseReport;
         status = VhfReadReportSubmit(endpoint->Vhf, &transfer);
         if (NT_SUCCESS(status))
             Context->ReportsSubmitted++;
@@ -3078,6 +3104,9 @@ AppleMtpPublishTelemetry(
         AppleMtpWriteStatusUlong(
             statusKey, L"DriverVersion", APPLE_MTP_HID_TELEMETRY_VERSION);
         AppleMtpWriteStatusUlong(
+            statusKey, L"TrackpadMouseMode",
+            Context->TrackpadMouseMode ? 1U : 0U);
+        AppleMtpWriteStatusUlong(
             statusKey, L"PalmRejectionEnabled",
             Context->PalmRejectionEnabled ? 1U : 0U);
         AppleMtpWriteStatusUlong(
@@ -3355,7 +3384,15 @@ AppleMtpEvtEndpointWorkItem(
                     endpoint->Interface, status);
         }
 
-        if (endpoint->Kind == AppleMtpHidMultiTouch) {
+        if (endpoint->Kind == AppleMtpHidMultiTouch &&
+            context->TrackpadMouseMode) {
+            NT_ASSERT(AppleTrackpadMouseDescriptorLength <=
+                      sizeof(endpoint->Descriptor));
+            RtlCopyMemory(endpoint->Descriptor, AppleTrackpadMouseDescriptor,
+                          AppleTrackpadMouseDescriptorLength);
+            endpoint->DescriptorLength =
+                (USHORT)AppleTrackpadMouseDescriptorLength;
+        } else if (endpoint->Kind == AppleMtpHidMultiTouch) {
             size_t precisionDescriptorLength;
 
             if (AppleTrackpadPrecisionBuildDescriptor(

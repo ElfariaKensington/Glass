@@ -103,6 +103,39 @@ static inline int ntasi_aic3_is_t6030_msi_profile(
 }
 
 /*
+ * T8122 / J613 (MacBook Air 13-inch, M3, Mac15,12, Board-ID 0x30, 8 cores).
+ * Geometry from the public ADT and a public m1n1 boot log of the same board
+ * ("AIC3 with 1/8 dies, 1600/4096 IRQs, reg_size:40004, config:10000");
+ * see aic3_platform.c.  Windows 11 runs on J613 with this profile.
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t8122_fixture(void);
+
+#define NTASI_AIC3_T8122_ALIAS_COUNT 2u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8122_aliases(size_t *count);
+
+/*
+ * T8122 /arm-io/apcie MSI bank, from the public t8122 device tree:
+ *   msi-ranges 1075, 32 vectors -> AIC3 lines [1075, 1107)
+ *   msi-address = 0xfffff000, msi-data base = 0
+ *   AIC3 total lines nr_irq = 1600.
+ */
+#define NTASI_AIC3_T8122_MSI_FIRST   UINT32_C(1075)
+#define NTASI_AIC3_T8122_MSI_LAST    UINT32_C(1107)
+#define NTASI_AIC3_T8122_MSI_COUNT                                       \
+    (NTASI_AIC3_T8122_MSI_LAST - NTASI_AIC3_T8122_MSI_FIRST)
+#define NTASI_AIC3_T8122_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC3_T8122_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC3_T8122_NR_IRQ      UINT32_C(1600)
+
+static inline int ntasi_aic3_is_t8122_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 3 && chip_id == UINT32_C(0x8122) &&
+           nr_irq == NTASI_AIC3_T8122_NR_IRQ;
+}
+
+/*
  * T8152 / J804 (MacBook Pro 14-inch, M6, Mac18,1, Board-ID 0x22, 12 cores).
  * Provenance from live T8152 hardware AIC3 readback (nr_irq=2400, max_irq=4096,
  * nr_die=1, max_die=4, config=0x10000, event=0x40000, strides=0x4a00) and live
