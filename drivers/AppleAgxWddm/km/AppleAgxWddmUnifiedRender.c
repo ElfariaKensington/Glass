@@ -613,6 +613,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG CdmLinkSyncs;
     volatile LONG G15Recoveries;
     volatile LONG PowerSuspended;
+    volatile LONG DisplayOff;
     /* G15C per-context fault containment (DeviceLock writers): faults
      * reported to dxgkrnl without an adapter reset, and the newest GMMU VA. */
     volatile LONG G15ContextFaults;
@@ -2498,7 +2499,8 @@ static VOID AgxwG17rQueueSmcThermal(AGXW_G17R_STATE *St)
     if (St == NULL || St->SmcPollWorkItem == NULL)
         return;
     if (InterlockedCompareExchange(&St->SmcPollStopping, 0, 0) != 0 ||
-        InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0)
+        InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0 ||
+        InterlockedCompareExchange(&St->DisplayOff, 0, 0) != 0)
         return;
     now = KeQueryInterruptTime();
     last = (ULONGLONG)InterlockedCompareExchange64(&St->LastSmcPoll, 0, 0);
@@ -7341,7 +7343,11 @@ static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
     AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_COLD_RESTART, status, cause,
                    ((ULONGLONG)(KeQueryInterruptTime() - (ULONGLONG)now) / 10u));
     if (NT_SUCCESS(status) && !outstanding)
+    {
+        /* Re-run PMP AGX handshake after S4 cold power loss once ApplePmp resumes. */
+        (VOID)InterlockedExchange(&St->PmpAgxHandshook, 0);
         return STATUS_SUCCESS;
+    }
     /* Work that was still out when the power went can never report its end. */
     AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_STATE);
     AgxwG17rDropOutstanding(St);
@@ -9275,6 +9281,36 @@ BOOLEAN AgxwG17RenderIsPowerSuspended(PAGXW_ADAPTER Adapter)
            InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0;
 }
 
+static VOID AgxwG17rCancelThermalTimer(AGXW_G17R_STATE *St)
+{
+    KIRQL oldIrql;
+    PEX_TIMER coolTimer;
+
+    if (St == NULL)
+        return;
+    KeAcquireSpinLock(&St->ThermalCoolLock, &oldIrql);
+    coolTimer = St->ThermalCoolTimer;
+    if (coolTimer != NULL)
+        (VOID)ExCancelTimer(coolTimer, NULL);
+    KeReleaseSpinLock(&St->ThermalCoolLock, oldIrql);
+    (VOID)KeSetEvent(&St->ThermalCoolEvent, IO_NO_INCREMENT, FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL)
+        return;
+    (VOID)InterlockedExchange(&st->DisplayOff, DisplayOff ? 1 : 0);
+    if (DisplayOff)
+    {
+        AgxwG17rCancelThermalTimer(st);
+        AgxwG17rNotifyPmpBusy(st, FALSE);
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
 {
@@ -9285,6 +9321,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         return STATUS_SUCCESS;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
         return STATUS_SUCCESS;
+
+    AgxwG17rCancelThermalTimer(st);
 
     /* Drain any in-flight or queued GPU commands cleanly before marking the
      * adapter power-suspended so firmware is idle with effort floor 0. */
@@ -10754,7 +10792,9 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
                  * signal the teardown wakeup between lookup and ExSetTimer. */
                 KeAcquireSpinLock(&st->ThermalCoolLock, &oldIrql);
                 coolTimer = st->ThermalCoolTimer;
-                armed = (coolTimer != NULL);
+                armed = (coolTimer != NULL &&
+                         InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
+                         InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0);
                 if (armed)
                 {
                     (VOID)KeResetEvent(&st->ThermalCoolEvent);

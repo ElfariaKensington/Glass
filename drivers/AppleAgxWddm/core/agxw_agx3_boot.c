@@ -2795,7 +2795,11 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
     const struct agxw_g17_memory_region *g;
     uint32_t role;
 
-    if (b == NULL || b->config.is_g15c != 0u || b->config.is_g14_v27_2 != 0u ||
+    if (b == NULL)
+        return AGXW_G17_POWER_KEPT;
+    if (b->config.is_g15c != 0u)
+        return agxw_g15_boot_power_lost(b);
+    if (b->config.is_g14_v27_2 != 0u ||
         b->config.is_g18g != 0u || b->config.is_g16x != 0u)
         return AGXW_G17_POWER_KEPT;
     if (!b->attempted || !b->running || b->faulted || b->powered_off)

@@ -2100,9 +2100,14 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     if (iomaps == NULL || iomap_count > 32u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
 
-    b->attempted = 1u;
-    b->ops = *ops;
-    b->config = *config;
+    {
+        struct agxw_g17_boot_ops saved_ops = *ops;
+        struct agxw_g17_boot_config saved_cfg = *config;
+        memset(b, 0, sizeof(*b));
+        b->attempted = 1u;
+        b->ops = saved_ops;
+        b->config = saved_cfg;
+    }
     b->roles[0].window = AGXW_G17_WINDOW_GFX;
     b->trace.magic = AGXW_G17_TRACE_MAGIC;
     b->trace.version = AGXW_G17_TRACE_VERSION;
@@ -2110,25 +2115,25 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
     /* 1. Admit config, regions, and counter rate. */
     enter(b, AGXW_G17_STAGE_ADMIT);
-    if (ops->read32 == NULL || ops->write32 == NULL || ops->read64 == NULL ||
-        ops->write64 == NULL || ops->sleep_us == NULL || ops->stall_us == NULL ||
-        ops->barrier == NULL || ops->tlbi_all == NULL ||
-        config->graph_ops.allocate == NULL || config->graph_ops.sync == NULL ||
-        config->uat_ops.allocate_page == NULL || config->uat_ops.read64 == NULL ||
-        config->uat_ops.write64 == NULL || config->uat_ops.resolve_page == NULL ||
-        config->lower_root.physical_address == 0u || config->lower_root.cpu_cookie == 0u)
+    if (b->ops.read32 == NULL || b->ops.write32 == NULL || b->ops.read64 == NULL ||
+        b->ops.write64 == NULL || b->ops.sleep_us == NULL || b->ops.stall_us == NULL ||
+        b->ops.barrier == NULL || b->ops.tlbi_all == NULL ||
+        b->config.graph_ops.allocate == NULL || b->config.graph_ops.sync == NULL ||
+        b->config.uat_ops.allocate_page == NULL || b->config.uat_ops.read64 == NULL ||
+        b->config.uat_ops.write64 == NULL || b->config.uat_ops.resolve_page == NULL ||
+        b->config.lower_root.physical_address == 0u || b->config.lower_root.cpu_cookie == 0u)
         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 1u);
 
-    if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_HANDOFF].size < AGXW_G15C_HANDOFF_MIN ||
-        config->regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
-        config->regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
-        config->regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
-        config->regions[AGXW_G17_REGION_DATA_GFX].size < chip->min_data_size ||
-        config->g15c_text.size < chip->min_text_size)
+    if (b->config.regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_HANDOFF].size < AGXW_G15C_HANDOFF_MIN ||
+        b->config.regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
+        b->config.regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
+        b->config.regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
+        b->config.regions[AGXW_G17_REGION_DATA_GFX].size < chip->min_data_size ||
+        b->config.g15c_text.size < chip->min_text_size)
         return fail(b, AGXW_G17_BOOT_ERR_REGION, 2u);
 
     if ((status = admit_clock(b)) != 0)
@@ -2137,7 +2142,7 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     /* Allocate single-ASC runtime state via graph_ops (zero WDK dependency). */
     memset(&state_buf, 0, sizeof(state_buf));
     uint32_t state_pages = (uint32_t)((sizeof(*s) + PAGE - 1u) / PAGE);
-    if (config->graph_ops.allocate(config->graph_ops.context, 0x100u, state_pages, &state_buf) != 0 ||
+    if (b->config.graph_ops.allocate(b->config.graph_ops.context, 0x100u, state_pages, &state_buf) != 0 ||
         state_buf.cpu == NULL)
         return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 3u);
     s = (struct agxw_g15_boot_state *)state_buf.cpu;
@@ -2719,6 +2724,58 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     b->running = 1u;
     enter(b, AGXW_G17_STAGE_RUNNING);
     return AGXW_G17_BOOT_OK;
+}
+
+/*
+ * Detect cold power loss (S4 hibernate / full GPU power gate) on single-ASC
+ * G15C/G15S/G15G/G16G SoCs (T6031, T6030, T8122, T8132).
+ *
+ * CRITICAL: Must NOT dereference b->g15 because AgxwG17SessionColdRestartLocked
+ * releases held allocations (including b->g15) before agxw_g17_boot_run_cold()
+ * calls agxw_g17_boot_power_lost() a second time. Derive chip PMGR offsets
+ * directly from b->config.chip_id.
+ */
+uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b)
+{
+    const struct agxw_g17_memory_region *g;
+    const struct agxw_g15_chip_spec *chip;
+    uint32_t chip_id;
+    uint32_t ps;
+    uint32_t asc_ctrl;
+
+    if (b == NULL || b->config.is_g15c == 0u)
+        return AGXW_G17_POWER_KEPT;
+    if (!b->attempted || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_POWER_KEPT;
+    g = b->config.regions;
+    if (g[AGXW_G17_REGION_HANDOFF].cpu == NULL || g[AGXW_G17_REGION_TTBS].cpu == NULL)
+        return AGXW_G17_POWER_KEPT;
+
+    /* Memory checks first (zero MMIO reads on cold S4 image restore). */
+    if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, HANDOFF_MAGIC_AP) != PPL_MAGIC_27_2 ||
+        ld64(g[AGXW_G17_REGION_HANDOFF].cpu, HANDOFF_MAGIC_FW) != PPL_MAGIC_27_2)
+        return AGXW_G17_POWER_LOST_HANDOFF;
+    if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0x00u) != ((b->trace.lower_root & PA_MASK) | TTB_VALID) ||
+        ld64(g[AGXW_G17_REGION_TTBS].cpu, 0x08u) != ((b->trace.upper_root & PA_MASK) | TTB_VALID))
+        return AGXW_G17_POWER_LOST_ROOT;
+
+    chip_id = b->config.chip_id;
+    if (chip_id == 0u && b->config.is_g15c == 2u)
+        chip_id = 0x6030u;
+    chip = agxw_g15_chip_lookup(chip_id);
+    if (chip == NULL || b->ops.read32 == NULL)
+        return AGXW_G17_POWER_KEPT;
+
+    /* Check PMGR GFX power state before touching ASC registers. */
+    ps = hw_r32(b, AGXW_G17_WINDOW_SGX, chip->pmgr_gfx);
+    if (((ps >> PMGR_ACTUAL_SHIFT) & PMGR_TARGET_MASK) != PMGR_PS_ACTIVE)
+        return AGXW_G17_POWER_LOST_DOMAIN;
+
+    asc_ctrl = hw_r32(b, AGXW_G17_WINDOW_GFX, ASC_CPU_CONTROL);
+    if ((asc_ctrl & ASC_RUN_BIT) == 0u)
+        return AGXW_G17_POWER_LOST_CPU;
+
+    return AGXW_G17_POWER_KEPT;
 }
 
 /* ---- Runtime Polling, Submit Channels, Contexts, Effort, Telemetry ----------------- */

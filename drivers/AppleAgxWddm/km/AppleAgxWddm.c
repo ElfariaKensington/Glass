@@ -4900,6 +4900,9 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
+        if (DeviceUid == APPLE_DISPLAY_CHILD_UID && AgxwUsesAgx3Backend(adapter)) {
+            AgxwG17RenderSetDisplayOff(adapter, DevicePowerState != PowerDeviceD0);
+        }
         if (DeviceUid == APPLE_DISPLAY_CHILD_UID &&
             DevicePowerState == PowerDeviceD0) {
             displayStatus =
