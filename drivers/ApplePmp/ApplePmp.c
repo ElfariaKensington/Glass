@@ -1063,6 +1063,10 @@ ApplePmpEvtD0Exit(
         if (ctx->Running && ctx->Ready && !ctx->Crashed) {
             apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
         }
+        /* D0Entry reopens status IOCTLs even on a retired device.
+         * Keep Started latched, but never service this transport again. */
+        ctx->Running = FALSE;
+        ctx->Ready = FALSE;
         InterlockedExchange(&g_ApplePmpRetired, 1);
     }
     WdfWaitLockRelease(ctx->Lock);
@@ -1227,6 +1231,12 @@ ApplePmpEvtIoDeviceControl(
         if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
             WdfWaitLockRelease(ctx->Lock);
             status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
+        /* The immediate governor tick can write PTD without RTKit. */
+        if (!ctx->Running || ctx->Crashed) {
+            WdfWaitLockRelease(ctx->Lock);
+            status = STATUS_DEVICE_NOT_READY;
             break;
         }
         apple_pmp_report_set_floor_override(&ctx->Report, in->Mode,
