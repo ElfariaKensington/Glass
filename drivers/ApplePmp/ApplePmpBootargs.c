@@ -7,8 +7,6 @@
     (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
      ((uint32_t)(uint8_t)(c) << 8)  |  (uint32_t)(uint8_t)(d))
 
-#define PMP_MAX_BOOTARGS_BYTES 16384u
-
 static int hex_nibble(char c)
 {
     if (c >= '0' && c <= '9')
@@ -76,6 +74,7 @@ int apple_pmp_patch_bootargs(const struct apple_pmp_sram_io *io,
                              const AURA_PMP_HANDOFF_HEADER *handoff,
                              const void *handoff_blob,
                              bool require_uuid_match,
+                             struct apple_pmp_bootargs_scratch *scratch,
                              struct apple_pmp_bootargs_result *out)
 {
     struct pmp_patch_kv patches[9];
@@ -85,10 +84,13 @@ int apple_pmp_patch_bootargs(const struct apple_pmp_sram_io *io,
     uint32_t pos;
     uint32_t tlv_count = 0;
     uint32_t patched = 0;
-    uint8_t buf[PMP_MAX_BOOTARGS_BYTES];
+    uint8_t *buf;
 
     if (out != NULL)
         memset(out, 0, sizeof(*out));
+    if (scratch == NULL)
+        return APPLE_PMP_BOOTARGS_ERR_NOMEM;
+    buf = scratch->bytes;
     if (io == NULL || io->read32 == NULL || io->read_bytes == NULL ||
         io->write_bytes == NULL || handoff == NULL || sram_size < 0x1000u)
         return APPLE_PMP_BOOTARGS_ERR_ARGUMENT;
@@ -179,7 +181,7 @@ int apple_pmp_patch_bootargs(const struct apple_pmp_sram_io *io,
 
     off = io->read32(io->ctx, APPLE_PMP_SRAM_BOOTARGS_OFF);
     sz  = io->read32(io->ctx, APPLE_PMP_SRAM_BOOTARGS_SIZE);
-    if (sz == 0u || sz > PMP_MAX_BOOTARGS_BYTES ||
+    if (sz == 0u || sz > sizeof(scratch->bytes) ||
         off > sram_size || sz > sram_size - off)
         return APPLE_PMP_BOOTARGS_ERR_BOUNDS;
 
