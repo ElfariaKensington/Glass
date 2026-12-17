@@ -577,6 +577,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG ThermalPstateCap;   /* 0=default, else x100 RegionC cap (e.g. 1000=P10) */
     volatile LONG ThermalPowerCapMw;  /* 0=default, else RegionC max power (mW) */
     volatile LONG LastActualPstate;   /* snapshot of actual_pstate during thermal load */
+    KSPIN_LOCK ThermalCoolLock;
     PEX_TIMER ThermalCoolTimer;
     KEVENT ThermalCoolEvent;
     /* 128-entry (64x2 2-way set-associative, 2 MiB) WC Local Segment 2 read
@@ -2515,8 +2516,14 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         return;
     (VOID)InterlockedExchange(&st->SmcPollStopping, 1);
     {
-        PEX_TIMER coolTimer = (PEX_TIMER)InterlockedExchangePointer(
-            (PVOID volatile *)&st->ThermalCoolTimer, NULL);
+        KIRQL oldIrql;
+        PEX_TIMER coolTimer;
+
+        /* Drain any arm before detaching. ExDeleteTimer can wait for the callback. */
+        KeAcquireSpinLock(&st->ThermalCoolLock, &oldIrql);
+        coolTimer = st->ThermalCoolTimer;
+        st->ThermalCoolTimer = NULL;
+        KeReleaseSpinLock(&st->ThermalCoolLock, oldIrql);
         if (coolTimer != NULL)
             (VOID)ExDeleteTimer(coolTimer, TRUE, TRUE, NULL);
         (VOID)KeSetEvent(&st->ThermalCoolEvent, IO_NO_INCREMENT, FALSE);
@@ -4379,6 +4386,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         st->SmcPollWorkItem = IoAllocateWorkItem(Adapter->PhysicalDeviceObject);
         st->PmpWorkItem = IoAllocateWorkItem(Adapter->PhysicalDeviceObject);
     }
+    KeInitializeSpinLock(&st->ThermalCoolLock);
     KeInitializeEvent(&st->ThermalCoolEvent, SynchronizationEvent, FALSE);
     ExInitializePushLock(&st->ReadPhysCacheLock);
     st->ThermalCoolTimer = ExAllocateTimer(
@@ -10522,14 +10530,25 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
 
             if (cool100ns < 0)
             {
-                PEX_TIMER coolTimer = (PEX_TIMER)InterlockedCompareExchangePointer(
-                    (PVOID volatile *)&st->ThermalCoolTimer, NULL, NULL);
-                if (coolTimer != NULL)
+                KIRQL oldIrql;
+                PEX_TIMER coolTimer;
+                BOOLEAN armed;
+
+                /* Reset and arm together so stop cannot delete the timer or
+                 * signal the teardown wakeup between lookup and ExSetTimer. */
+                KeAcquireSpinLock(&st->ThermalCoolLock, &oldIrql);
+                coolTimer = st->ThermalCoolTimer;
+                armed = (coolTimer != NULL);
+                if (armed)
+                {
+                    (VOID)KeResetEvent(&st->ThermalCoolEvent);
+                    (VOID)ExSetTimer(coolTimer, cool100ns, 0, NULL);
+                }
+                KeReleaseSpinLock(&st->ThermalCoolLock, oldIrql);
+                if (armed)
                 {
                     LARGE_INTEGER waitCap;
                     waitCap.QuadPart = cool100ns - 50000ll; /* +5 ms teardown safety cap */
-                    (VOID)KeResetEvent(&st->ThermalCoolEvent);
-                    (VOID)ExSetTimer(coolTimer, cool100ns, 0, NULL);
                     (VOID)KeWaitForSingleObject(
                         &st->ThermalCoolEvent, Executive, KernelMode, FALSE, &waitCap);
                 }
