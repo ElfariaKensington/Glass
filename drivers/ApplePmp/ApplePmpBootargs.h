@@ -21,6 +21,12 @@
 #define APPLE_PMP_BOOTARGS_ERR_UUID       -3
 #define APPLE_PMP_BOOTARGS_ERR_BOUNDS     -4
 #define APPLE_PMP_BOOTARGS_ERR_TLV        -5
+#define APPLE_PMP_BOOTARGS_ERR_NOMEM      -6
+
+/* Caller-owned, nonpaged workspace for one patch operation. */
+struct apple_pmp_bootargs_scratch {
+    uint8_t bytes[16384];
+};
 
 struct apple_pmp_sram_io {
     void *ctx;
@@ -54,6 +60,7 @@ int apple_pmp_patch_bootargs(const struct apple_pmp_sram_io *io,
                              const AURA_PMP_HANDOFF_HEADER *handoff,
                              const void *handoff_blob,
                              bool require_uuid_match,
+                             struct apple_pmp_bootargs_scratch *scratch,
                              struct apple_pmp_bootargs_result *out);
 
 #endif /* APPLE_PMP_BOOTARGS_H_ */

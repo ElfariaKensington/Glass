@@ -860,12 +860,18 @@ ApplePmpEvtD0Entry(
 
     /* 1. Two-pass atomic SRAM bootargs patching (PMPv2). */
     if (!ctx->Profile->pmp_v1) {
+        struct apple_pmp_bootargs_scratch *scratch =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*scratch), PMP_POOL_TAG);
+
         rc = apple_pmp_patch_bootargs(&sramIo,
                                       ctx->Sram.Length,
                                       ctx->Handoff,
                                       ctx->HandoffCopy,
                                       ctx->Profile->check_uuid,
+                                      scratch,
                                       &ctx->BootargsRes);
+        if (scratch != NULL)
+            ExFreePoolWithTag(scratch, PMP_POOL_TAG);
         if (rc != APPLE_PMP_BOOTARGS_OK) {
             ctx->LastError = rc;
             PMP_LOG(DPFLTR_ERROR_LEVEL, "SRAM bootargs patch failed rc=%d\n", rc);
