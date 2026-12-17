@@ -21,16 +21,23 @@
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
 
-/* Aura HV capability query & deep-retention idle HVC contract. */
+/* Aura HV capability query & deep-retention / SoC deep-sleep HVC contract. */
 #define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
 #define HV_AURA_CAP_VALID           (1ULL << 63)
 #define HV_AURA_CAP_DEEP_WFI        (1ULL << 0)
 #define HV_AURA_CAP_STANDBY_WAKE    (1ULL << 1)
+#define HV_AURA_CAP_SOC_SLEEP       (1ULL << 2)
 #define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
+#define HV_AURASLP_MAGIC            0x41555241534C5000ULL /* "AURASLP\0" */
+#define HV_AURASLP_QUERY            0ULL
+#define HV_AURASLP_PREPARE          1ULL
+#define HV_AURASLP_ENTER_IDLE       2ULL
+#define HV_AURASLP_RESUME           3ULL
+#define HV_AURASLP_STATS            4ULL
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
 #define HV_DEEP_WFI_ENTER           1ULL
 
@@ -86,7 +93,15 @@ static volatile LONG64 gDeepIdleExecutes = 0;
 static volatile LONG64 gPlatformIdleStart = 0;
 static volatile LONG64 gPlatformIdleTicks = 0;
 static volatile LONG64 gPlatformIdleEntries = 0;
+static volatile LONG64 gDeepSleepEntries = 0;
+static volatile LONG64 gDeepSleepTicks = 0;
+static KSPIN_LOCK gSleepLock;
+static APPLE_CPUFREQ_SLEEP_STATE gSleep;
 static BOOLEAN gDeepWfiSupported = FALSE;
+static BOOLEAN gAuraHasSocSleep = FALSE;
+static volatile LONG gAuraSleepPrepared = 0;
+static volatile LONG gDisplayOff = 0;
+static BOOLEAN gVerboseTrace = FALSE;
 static NTSTATUS gRegistrationStatus = STATUS_UNSUCCESSFUL;
 static PEP_KERNEL_INFORMATION gKernelInfo;
 static UNICODE_STRING gLinkName;
@@ -178,6 +193,20 @@ AuraStandbyCtl(ULONGLONG Op)
 #endif
 }
 
+static ULONGLONG
+AuraSleepCtl(ULONGLONG Op)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_AURASLP_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = Op;
+    __asm__ __volatile__("dsb sy\n\thvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    return x0;
+#else
+    UNREFERENCED_PARAMETER(Op);
+    return 0ULL;
+#endif
+}
+
 static ULONG64
 ReadGenericTimerCount(VOID)
 {
@@ -258,6 +287,17 @@ EntryTraceDone(ULONG Phase, NTSTATUS Status)
     return Status;
 }
 
+static uint64_t
+ReadAuraAdtPa(VOID)
+{
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    return AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    return APPLE_ADT_AURA_EL2_PA;
+#endif
+}
+
 static const APPLE_CPUFREQ_SOC_PROFILE *
 DetectSocProfileFromAdt(VOID)
 {
@@ -266,12 +306,7 @@ DetectSocProfileFromAdt(VOID)
     uint32_t chipId;
     uint32_t fullSize;
     bool resolved;
-#if defined(_M_ARM64)
-    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
-    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
-#else
-    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
-#endif
+    uint64_t adtPa = ReadAuraAdtPa();
 
     pa.QuadPart = (LONGLONG)adtPa;
     adt = (const uint8_t *)MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
@@ -344,7 +379,10 @@ ReadLowPowerParamsFromAdt(ULONG *OutMhz, ULONG *OutTargetMw)
     *OutMhz = 0u;
     *OutTargetMw = 0u;
     bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    {
+        uint64_t adtPa = ReadAuraAdtPa();
+        pa.QuadPart = (LONGLONG)adtPa;
+    }
     adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
     if (adt == NULL)
         return;
@@ -537,6 +575,84 @@ ReapplyDomainCap(ULONG DomainIndex, ULONG PrevCap)
     KeReleaseSpinLock(&d->Lock, oldIrql);
 }
 
+static VOID
+ClampAllDomainsMinOpp(VOID)
+{
+    ULONG i;
+
+    if (gProfile == NULL)
+        return;
+    for (i = 0; i < gProfile->DomainCount; i++) {
+        APPLE_PEP_DOMAIN *dom = &gDomains[i];
+        KIRQL oldIrql;
+
+        if (dom->Base == NULL ||
+            InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
+            continue;
+        KeAcquireSpinLock(&dom->Lock, &oldIrql);
+        (VOID)ApplyDomainPStateLocked(i, dom->MinState);
+        KeReleaseSpinLock(&dom->Lock, oldIrql);
+    }
+}
+
+/*
+ * Serializes DisplayOff and LowPowerEpoch transitions so PREPARE/RESUME and
+ * ENTER/EXIT HVCs are strictly ordered and never duplicated or premature.
+ * Safe at <= DISPATCH_LEVEL.
+ */
+static BOOLEAN
+UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
+                   BOOLEAN UpdateLpe, BOOLEAN NewLowPowerEpoch)
+{
+    KIRQL oldIrql;
+    BOOLEAN dispOff;
+    BOOLEAN lpe;
+    APPLE_CPUFREQ_SLEEP_ACTION act;
+    BOOLEAN clampNow;
+    BOOLEAN wakeThread;
+
+    KeAcquireSpinLock(&gSleepLock, &oldIrql);
+    dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
+    lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
+    act = AppleCpuFreqSleepUpdateEpoch(&gSleep, dispOff ? true : false,
+                                       lpe ? true : false);
+    if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE) {
+        ULONGLONG r = AuraSleepCtl(HV_AURASLP_PREPARE);
+        bool ok = ((LONGLONG)r >= 0);
+        AppleCpuFreqSleepSetPrepared(&gSleep, ok);
+        InterlockedExchange(&gAuraSleepPrepared, gSleep.Prepared ? 1 : 0);
+        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        InterlockedIncrement(&gStandbyCalls);
+    } else if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME) {
+        ULONGLONG r = AuraSleepCtl(HV_AURASLP_RESUME);
+        InterlockedExchange(&gAuraSleepPrepared, 0);
+        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        InterlockedIncrement(&gStandbyCalls);
+    } else if (act == APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER) {
+        ULONGLONG r = AuraStandbyCtl(HV_STANDBY_CTL_ENTER);
+        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        InterlockedIncrement(&gStandbyCalls);
+    } else if (act == APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT) {
+        ULONGLONG r = AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        InterlockedIncrement(&gStandbyCalls);
+    }
+    clampNow = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
+    wakeThread = !AppleCpuFreqSleepShouldPausePoll(&gSleep) ? TRUE : FALSE;
+    KeReleaseSpinLock(&gSleepLock, oldIrql);
+
+    InterlockedExchange(&gDisplayOff, dispOff ? 1 : 0);
+    InterlockedExchange(&gStandbyDisplayOff, dispOff ? 1 : 0);
+    InterlockedExchange(&gLowPowerEpoch, lpe ? 1 : 0);
+
+    if (clampNow) {
+        ClampAllDomainsMinOpp();
+    } else if (wakeThread) {
+        (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return act != APPLE_CPUFREQ_SLEEP_ACT_NONE;
+}
+
 static BOOLEAN
 PepDeviceNotify(ULONG Notification, PVOID Data)
 {
@@ -592,27 +708,7 @@ PepDeviceNotify(ULONG Notification, PVOID Data)
     if (Notification == APPLE_PEP_DPM_LOW_POWER_EPOCH) {
         const APPLE_PEP_LOW_POWER_EPOCH *p =
             (const APPLE_PEP_LOW_POWER_EPOCH *)Data;
-        LONG entering = p->LowPowerEpoch ? 1 : 0;
-        ULONG i;
-
-        InterlockedExchange(&gLowPowerEpoch, entering);
-        if (entering) {
-            /* Clamp all CPU clusters to minimum P-state during Modern Standby. */
-            for (i = 0; i < gProfile->DomainCount; i++) {
-                APPLE_PEP_DOMAIN *dom = &gDomains[i];
-                KIRQL oldIrql;
-
-                if (dom->Base == NULL ||
-                    InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
-                    continue;
-                KeAcquireSpinLock(&dom->Lock, &oldIrql);
-                (VOID)ApplyDomainPStateLocked(i, dom->MinState);
-                KeReleaseSpinLock(&dom->Lock, oldIrql);
-            }
-        } else {
-            /* Wake thermal monitor from indefinite standby wait. */
-            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
-        }
+        (VOID)UpdateStandbyEpoch(FALSE, FALSE, TRUE, p->LowPowerEpoch ? TRUE : FALSE);
         return TRUE;
     }
     if (Notification == PEP_DPM_WORK) {
@@ -636,16 +732,20 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         return FALSE;
 
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATES) {
-        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount = 1u;
+        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount =
+            AppleCpuFreqSleepPlatformStateCount(&gSleep);
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE) {
         PPEP_PPM_QUERY_PLATFORM_STATE p = (PPEP_PPM_QUERY_PLATFORM_STATE)Data;
         ULONG i;
         ULONG used = 0u;
+        ULONG platCount = AppleCpuFreqSleepPlatformStateCount(&gSleep);
+        ULONG expState;
 
-        if (p->StateIndex != 0u)
+        if (p->StateIndex >= platCount)
             return FALSE;
+        expState = (p->StateIndex == 1u && gDeepWfiSupported) ? 1u : 0u;
         /*
          * Any CPU may complete the state, from its WFI (state 0) or deeper, but only while every
          * other registered CPU is idle too. DependencyArrayCount is the OS's array size: read
@@ -657,7 +757,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             if (used >= p->State.DependencyArrayCount)
                 return FALSE;
             p->State.DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle;
-            p->State.DependencyArray[used].ExpectedState = 0u;
+            p->State.DependencyArray[used].ExpectedState = expState;
             p->State.DependencyArray[used].AllowDeeperStates = TRUE;
             p->State.DependencyArray[used].LooseDependency = FALSE;
             used++;
@@ -665,26 +765,52 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         if (used == 0u)
             return FALSE;
         p->State.InitiatingProcessor = NULL;
-        p->State.InitiatingState = 0u;
-        p->State.Latency = 100u;            /* 10 us */
-        p->State.BreakEvenDuration = 2000u; /* 200 us */
+        p->State.InitiatingState = expState;
+        if (p->StateIndex == 1u) {
+            p->State.Latency = 250u;             /* 25 us */
+            p->State.BreakEvenDuration = 10000u; /* 1 ms */
+        } else {
+            p->State.Latency = 100u;             /* 10 us */
+            p->State.BreakEvenDuration = 2000u;  /* 200 us */
+        }
         p->State.DependencyArrayUsed = used;
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES) {
         PPEP_PPM_PLATFORM_STATE_RESIDENCIES p =
             (PPEP_PPM_PLATFORM_STATE_RESIDENCIES)Data;
+        ULONG64 freq = ReadGenericTimerFrequency();
         if (p->Count >= 1u && p->States != NULL) {
             ULONG64 ticks = (ULONG64)InterlockedCompareExchange64(&gPlatformIdleTicks, 0, 0);
-            p->States[0].Residency =
-                AppleCpuFreqTicksTo100ns(ticks, ReadGenericTimerFrequency());
+            p->States[0].Residency = AppleCpuFreqTicksTo100ns(ticks, freq);
             p->States[0].TransitionCount =
                 (ULONG64)InterlockedCompareExchange64(&gPlatformIdleEntries, 0, 0);
+        }
+        if (gAuraHasSocSleep && p->Count >= 2u && p->States != NULL) {
+            ULONG64 deepTicks = (ULONG64)InterlockedCompareExchange64(&gDeepSleepTicks, 0, 0);
+            p->States[1].Residency = AppleCpuFreqTicksTo100ns(deepTicks, freq);
+            p->States[1].TransitionCount =
+                (ULONG64)InterlockedCompareExchange64(&gDeepSleepEntries, 0, 0);
         }
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_VETO_REASONS) {
-        ((PPEP_PPM_QUERY_VETO_REASONS)Data)->VetoReasonCount = 0;
+        ((PPEP_PPM_QUERY_VETO_REASONS)Data)->VetoReasonCount =
+            gAuraHasSocSleep ? 1u : 0u;
+        return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_VETO_REASON) {
+        static const WCHAR kVetoName[] = L"SoCDeepSleepNotPrepared";
+        PPEP_PPM_QUERY_VETO_REASON p = (PPEP_PPM_QUERY_VETO_REASON)Data;
+        USHORT needed = (USHORT)(sizeof(kVetoName) / sizeof(WCHAR));
+        if (!gAuraHasSocSleep || p->VetoReason != 1u)
+            return FALSE;
+        if (p->Name == NULL || p->NameSize < needed) {
+            p->NameSize = needed;
+            return TRUE;
+        }
+        RtlCopyMemory(p->Name, kVetoName, needed * sizeof(WCHAR));
+        p->NameSize = needed;
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_COORDINATED_STATES) {
@@ -772,21 +898,18 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_TEST_IDLE_STATE: {
         PPEP_PPM_TEST_IDLE_STATE p = (PPEP_PPM_TEST_IDLE_STATE)Data;
-        ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
-        if (p->ProcessorState <= maxIdle &&
-            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
-             p->PlatformState == 0u)) {
-            p->VetoReason = PEP_IDLE_VETO_NONE;
+        uint32_t veto = PEP_IDLE_VETO_NONE;
+        if (AppleCpuFreqSleepTestIdle(&gSleep, p->ProcessorState, p->PlatformState, &veto)) {
+            p->VetoReason = veto;
             return TRUE;
         }
         return FALSE;
     }
     case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
-        ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
-        if (p->ProcessorState <= maxIdle &&
-            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
-             p->PlatformState == 0u)) {
+        uint32_t veto = PEP_IDLE_VETO_NONE;
+        if (AppleCpuFreqSleepTestIdle(&gSleep, p->ProcessorState, p->PlatformState, &veto) &&
+            veto == PEP_IDLE_VETO_NONE) {
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
@@ -794,10 +917,36 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
-        BOOLEAN platOk = (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
-                          p->PlatformState == 0u);
+        BOOLEAN plat0Ok = (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+                           p->PlatformState == 0u);
+        BOOLEAN plat1Ok = (gAuraHasSocSleep && p->PlatformState == 1u);
         BOOLEAN platformEnter = (p->PlatformState == 0u);
-        if (p->ProcessorState == 0u && platOk) {
+        if (plat1Ok && (p->ProcessorState == 0u || (gDeepWfiSupported && p->ProcessorState == 1u))) {
+            InterlockedExchange(&cpu->IsIdle, 1);
+            if (InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0) != 0 &&
+                (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
+                 InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0)) {
+                ULONG64 t0 = ReadGenericTimerCount();
+                (VOID)AuraSleepCtl(HV_AURASLP_ENTER_IDLE);
+                {
+                    ULONG64 t1 = ReadGenericTimerCount();
+                    InterlockedIncrement64(&gDeepSleepEntries);
+                    if (t1 > t0)
+                        InterlockedAdd64(&gDeepSleepTicks, (LONG64)(t1 - t0));
+                }
+            } else if (gDeepWfiSupported && p->ProcessorState == 1u) {
+                ExecuteAuraDeepWfi();
+                InterlockedIncrement64(&gDeepIdleExecutes);
+            } else {
+                __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+            }
+            PlatformIdleLeave();
+            InterlockedExchange(&cpu->IsIdle, 0);
+            InterlockedIncrement64(&gIdleExecutes);
+            p->Status = STATUS_SUCCESS;
+            return TRUE;
+        }
+        if (p->ProcessorState == 0u && plat0Ok) {
             InterlockedExchange(&cpu->IsIdle, 1);
             if (platformEnter) {
                 InterlockedIncrement64(&gPlatformIdleEntries);
@@ -810,7 +959,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
-        if (gDeepWfiSupported && p->ProcessorState == 1u && platOk) {
+        if (gDeepWfiSupported && p->ProcessorState == 1u && plat0Ok) {
             InterlockedExchange(&cpu->IsIdle, 1);
             if (platformEnter) {
                 InterlockedIncrement64(&gPlatformIdleEntries);
@@ -946,7 +1095,9 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             d->LastDesiredState = aggState;
             thermalCap = DomainCapState(cpu->Domain);
             targetState = (aggState < thermalCap) ? aggState : thermalCap;
-            if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0)
+            if (AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ||
+                InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
+                InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0)
                 targetState = d->MinState;
             st = ApplyDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
@@ -1060,11 +1211,11 @@ ThermalMonitorThread(PVOID Context)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     for (;;) {
-        if (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
-            /* Zero 1 Hz SMC wakeups only while Modern Standby (LowPowerEpoch)
-             * is active and P-states are clamped to MinState; keep thermal
-             * monitoring running whenever gLowPowerEpoch == 0 even if the
-             * display is off under active CPU load. */
+        if (AppleCpuFreqSleepShouldPausePoll(&gSleep) ||
+            InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0 ||
+            InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
+            /* Zero SMC/LPM wakeups while DisplayOff or LowPowerEpoch is active
+             * so 200 ms LPM / 1 s thermal polling never prevents DRIPS / Deep Sleep. */
             (VOID)KeWaitForSingleObject(&gThermalWakeEvent, Executive,
                                         KernelMode, FALSE, NULL);
             continue;
@@ -1293,13 +1444,13 @@ UnmapDomains(VOID)
 }
 
 static VOID
-LowPowerTrace(VOID)
+LowPowerTrace(BOOLEAN Force)
 {
     UNICODE_STRING name;
     ULONG v;
     ULONG i;
 
-    if (gLpmKey == NULL)
+    if (gLpmKey == NULL || (!Force && !gVerboseTrace))
         return;
     v = (ULONG)InterlockedCompareExchange(&gLowPowerActive, 0, 0);
     RtlInitUnicodeString(&name, L"LowPowerActive");
@@ -1347,7 +1498,7 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
               InterlockedCompareExchange(&gLowPowerSource[1], 0, 0) |
               InterlockedCompareExchange(&gLowPowerSource[2], 0, 0)) ? 1 : 0;
     if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) == active) {
-        LowPowerTrace();
+        LowPowerTrace(FALSE);
         return STATUS_SUCCESS;
     }
     for (i = 0; i < gProfile->DomainCount; i++)
@@ -1363,21 +1514,27 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     InterlockedIncrement(&gLowPowerToggles);
     for (i = 0; i < gProfile->DomainCount; i++)
         ReapplyDomainCap(i, prevCap[i]);
-    LowPowerTrace();
+    LowPowerTrace(FALSE);
     return STATUS_SUCCESS;
 }
 
 static VOID
-StandbyTrace(VOID)
+StandbyTrace(BOOLEAN Force)
 {
     UNICODE_STRING name;
     ULONG v;
     ULONGLONG q;
 
-    if (gLpmKey == NULL)
+    if (gLpmKey == NULL || (!Force && !gVerboseTrace))
         return;
     v = gStandbyWakeSupported ? 1u : 0u;
     RtlInitUnicodeString(&name, L"StandbyWakeCap");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = gAuraHasSocSleep ? 1u : 0u;
+    RtlInitUnicodeString(&name, L"AuraSocSleepCap");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (ULONG)InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0);
+    RtlInitUnicodeString(&name, L"AuraSleepPrepared");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     v = (ULONG)InterlockedCompareExchange(&gStandbyDisplayOff, 0, 0);
     RtlInitUnicodeString(&name, L"StandbyDisplayOff");
@@ -1388,6 +1545,20 @@ StandbyTrace(VOID)
     v = (ULONG)InterlockedCompareExchange(&gStandbyLastRet, 0, 0);
     RtlInitUnicodeString(&name, L"StandbyLastRet");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    q = (ULONGLONG)InterlockedCompareExchange64(&gDeepSleepEntries, 0, 0);
+    RtlInitUnicodeString(&name, L"DeepSleepEntries");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    q = (ULONGLONG)InterlockedCompareExchange64(&gDeepSleepTicks, 0, 0);
+    RtlInitUnicodeString(&name, L"DeepSleepTicks");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    if (gAuraHasSocSleep) {
+        q = AuraSleepCtl(HV_AURASLP_QUERY);
+        RtlInitUnicodeString(&name, L"AuraSleepQuery");
+        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+        q = AuraSleepCtl(HV_AURASLP_STATS);
+        RtlInitUnicodeString(&name, L"AuraSleepResidencyTicks");
+        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    }
     if (gStandbyWakeSupported) {
         q = AuraStandbyCtl(HV_STANDBY_CTL_QUERY);
         v = (ULONG)(q & 1ULL);
@@ -1403,46 +1574,36 @@ StandbyTrace(VOID)
 static NTSTATUS
 ConsoleDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
 {
-    LONG off;
+    BOOLEAN off;
+    BOOLEAN changed;
 
     UNREFERENCED_PARAMETER(SettingGuid);
     UNREFERENCED_PARAMETER(Context);
     if (Value == NULL || ValueLength < sizeof(ULONG))
         return STATUS_SUCCESS;
-    off = (*(const ULONG *)Value == 0u) ? 1 : 0;   /* dimmed (2) counts as on */
-    if (InterlockedExchange(&gStandbyDisplayOff, off) != off || off == 0) {
-        ULONGLONG r = AuraStandbyCtl(off ? HV_STANDBY_CTL_ENTER : HV_STANDBY_CTL_EXIT);
-        InterlockedExchange(&gStandbyLastRet, (LONG)r);
-        InterlockedIncrement(&gStandbyCalls);
-    }
-    StandbyTrace();
+    off = (*(const ULONG *)Value == 0u) ? TRUE : FALSE;   /* dimmed (2) counts as on */
+    changed = UpdateStandbyEpoch(TRUE, off, FALSE, FALSE);
+    /* Write diagnostics only on actual wake transition or when verbose tracing is enabled. */
+    if (changed && !off)
+        StandbyTrace(TRUE);
+    else if (gVerboseTrace)
+        StandbyTrace(FALSE);
     return STATUS_SUCCESS;
 }
 
 static VOID
 RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
 {
-    UNICODE_STRING name;
-    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-    PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
-    ULONG got = 0;
-    BOOLEAN disabled = FALSE;
-
-    if (gLpmKey != NULL) {
-        RtlInitUnicodeString(&name, L"StandbyWakeDisable");
-        if (NT_SUCCESS(ZwQueryValueKey(gLpmKey, &name, KeyValuePartialInformation, kv, sizeof(buf), &got)) &&
-            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG) && *(const ULONG *)kv->Data != 0u)
-            disabled = TRUE;
-    }
-    gStandbyWakeSupported = (!disabled && (Caps & HV_AURA_CAP_VALID) != 0ULL &&
-                             (Caps & HV_AURA_CAP_STANDBY_WAKE) != 0ULL) ? TRUE : FALSE;
-    if (gStandbyWakeSupported) {
-        /* A previous instance may have left the epoch on; start from "display on". */
+    UNREFERENCED_PARAMETER(Caps);
+    /* Clear any stale standby/sleep epoch left by a previous instance before subscribing. */
+    if (gAuraHasSocSleep)
+        (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
+    else if (gStandbyWakeSupported)
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
-        (VOID)PoRegisterPowerSettingCallback(DevObj, &kConsoleDisplayState,
-                                             ConsoleDisplayCallback, NULL, &gDisplayStateHandle);
-    }
-    StandbyTrace();
+    /* Subscribe unconditionally so Display Off always pauses SMC polling and clamps OPP. */
+    (VOID)PoRegisterPowerSettingCallback(DevObj, &kConsoleDisplayState,
+                                         ConsoleDisplayCallback, NULL, &gDisplayStateHandle);
+    StandbyTrace(TRUE);
 }
 
 /* Fastest cluster gets the ceiling: highest usable state at or below it. */
@@ -1491,7 +1652,7 @@ RegisterEnergySaver(PDEVICE_OBJECT DevObj)
     (VOID)PoRegisterPowerSettingCallback(DevObj, &kPowerSchemePersonality,
                                          EnergySaverCallback, (PVOID)(ULONG_PTR)2u,
                                          &gPowerSettingHandle[2]);
-    LowPowerTrace();
+    LowPowerTrace(TRUE);
 }
 
 NTSTATUS
@@ -1512,6 +1673,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     KeInitializeEvent(&gThermalWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&gSleepLock);
 
     InitializeObjectAttributes(
         &oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
@@ -1617,10 +1779,27 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     ULONGLONG auraCaps = QueryAuraHvCaps();
     {
-        ULONGLONG caps = auraCaps;
-        gDeepWfiSupported =
-            ((caps & HV_AURA_CAP_VALID) != 0ULL &&
-             (caps & HV_AURA_CAP_DEEP_WFI) != 0ULL) ? TRUE : FALSE;
+        BOOLEAN standbyDisabled = FALSE;
+        if (gLpmKey != NULL) {
+            UNICODE_STRING name;
+            UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+            PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+            ULONG got = 0;
+
+            RtlInitUnicodeString(&name, L"StandbyWakeDisable");
+            if (NT_SUCCESS(ZwQueryValueKey(gLpmKey, &name, KeyValuePartialInformation, kv, sizeof(buf), &got)) &&
+                kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG) && *(const ULONG *)kv->Data != 0u)
+                standbyDisabled = TRUE;
+
+            RtlInitUnicodeString(&name, L"VerboseTrace");
+            if (NT_SUCCESS(ZwQueryValueKey(gLpmKey, &name, KeyValuePartialInformation, kv, sizeof(buf), &got)) &&
+                kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG) && *(const ULONG *)kv->Data != 0u)
+                gVerboseTrace = TRUE;
+        }
+        AppleCpuFreqSleepInit(&gSleep, auraCaps, standbyDisabled ? true : false);
+        gDeepWfiSupported = gSleep.HasDeepWfi ? TRUE : FALSE;
+        gStandbyWakeSupported = gSleep.HasStandbyWake ? TRUE : FALSE;
+        gAuraHasSocSleep = gSleep.HasSocSleep ? TRUE : FALSE;
     }
 
     EntryTraceWrite(6u, STATUS_PENDING);

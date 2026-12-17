@@ -1970,3 +1970,131 @@ AppleCpuFreqTicksTo100ns(uint64_t Ticks, uint64_t FrequencyHz)
     rest = rest * UINT64_C(10000000) / FrequencyHz;
     return whole > UINT64_MAX - rest ? UINT64_MAX : whole + rest;
 }
+
+void
+AppleCpuFreqSleepInit(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint64_t AuraCaps,
+    bool StandbyWakeDisable)
+{
+    bool valid;
+
+    if (State == NULL)
+        return;
+    *State = (APPLE_CPUFREQ_SLEEP_STATE){ 0 };
+    valid = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_VALID) != 0u;
+    if (!valid)
+        return;
+    State->HasDeepWfi = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_DEEP_WFI) != 0u;
+    if (!StandbyWakeDisable) {
+        State->HasStandbyWake = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_STANDBY_WAKE) != 0u;
+        State->HasSocSleep = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_SOC_SLEEP) != 0u;
+    }
+}
+
+uint32_t
+AppleCpuFreqSleepPlatformStateCount(const APPLE_CPUFREQ_SLEEP_STATE *State)
+{
+    return (State != NULL && State->HasSocSleep) ? 2u : 1u;
+}
+
+APPLE_CPUFREQ_SLEEP_ACTION
+AppleCpuFreqSleepUpdateEpoch(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    bool DisplayOff,
+    bool LowPowerEpoch)
+{
+    bool wantStandby;
+
+    if (State == NULL)
+        return APPLE_CPUFREQ_SLEEP_ACT_NONE;
+
+    State->DisplayOff = DisplayOff;
+    State->LowPowerEpoch = LowPowerEpoch;
+    wantStandby = DisplayOff || LowPowerEpoch;
+
+    if (wantStandby == State->StandbyActive)
+        return APPLE_CPUFREQ_SLEEP_ACT_NONE;
+
+    State->StandbyActive = wantStandby;
+    if (wantStandby) {
+        if (State->HasSocSleep)
+            return APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE;
+        if (State->HasStandbyWake)
+            return APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER;
+        return APPLE_CPUFREQ_SLEEP_ACT_NONE;
+    }
+
+    State->Prepared = false;
+    if (State->HasSocSleep)
+        return APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME;
+    if (State->HasStandbyWake)
+        return APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT;
+    return APPLE_CPUFREQ_SLEEP_ACT_NONE;
+}
+
+void
+AppleCpuFreqSleepSetPrepared(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    bool Prepared)
+{
+    if (State == NULL)
+        return;
+    State->Prepared = Prepared && State->StandbyActive && State->HasSocSleep;
+}
+
+bool
+AppleCpuFreqSleepShouldPausePoll(const APPLE_CPUFREQ_SLEEP_STATE *State)
+{
+    return State != NULL && (State->DisplayOff || State->LowPowerEpoch);
+}
+
+bool
+AppleCpuFreqSleepShouldClampMinOpp(const APPLE_CPUFREQ_SLEEP_STATE *State)
+{
+    return State != NULL && (State->DisplayOff || State->LowPowerEpoch);
+}
+
+bool
+AppleCpuFreqSleepTestIdle(
+    const APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint32_t ProcessorState,
+    uint32_t PlatformState,
+    uint32_t *OutVetoReason)
+{
+    uint32_t maxProc;
+    uint32_t platCount;
+
+    if (State == NULL || OutVetoReason == NULL)
+        return false;
+
+    maxProc = State->HasDeepWfi ? 1u : 0u;
+    platCount = AppleCpuFreqSleepPlatformStateCount(State);
+
+    if (ProcessorState > maxProc)
+        return false;
+    if (PlatformState != UINT32_MAX && PlatformState >= platCount)
+        return false;
+
+    if (PlatformState == 1u) {
+        if (!State->Prepared || (!State->LowPowerEpoch && !State->DisplayOff)) {
+            *OutVetoReason = 1u;
+            return true;
+        }
+    }
+    *OutVetoReason = 0u;
+    return true;
+}
+
+void
+AppleCpuFreqSleepRecordDeepEntry(
+    APPLE_CPUFREQ_SLEEP_STATE *State,
+    uint64_t StartTick,
+    uint64_t EndTick)
+{
+    if (State == NULL)
+        return;
+    State->DeepSleepEntries++;
+    if (EndTick > StartTick)
+        State->DeepSleepTicks += (EndTick - StartTick);
+}

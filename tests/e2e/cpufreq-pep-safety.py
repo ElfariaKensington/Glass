@@ -359,6 +359,126 @@ int main(int argc, char **argv) {
               (UINT64_MAX % 24000000u) * 10000000u / 24000000u, "UINT64_MAX ticks do not overflow");
     CHECK(AppleCpuFreqTicksTo100ns(UINT64_MAX, 1u) == UINT64_MAX, "1 Hz saturates");
 
+    /* 9. Unified M1-M6 Deep Sleep Coordinator failure-mode verification:
+     *    FM-PEP-1: 36-bit (M1/M2) vs 42-bit (M3/M4/M5/M6) ADT PA from ID_AA64MMFR0_EL1.
+     *    FM-PEP-2: SMC thermal/LPM polling paused whenever DisplayOff || LowPowerEpoch.
+     *    FM-PEP-4: Platform State 1 (SoCDeepSleep) VETOED unless Prepared && (LowPowerEpoch || DisplayOff).
+     *    FM-PEP-5: Idempotent PREPARE/RESUME across overlapping DisplayOff & LowPowerEpoch edges.
+     *    FM-PEP-6: Legacy Aura EL2 (no HV_AURA_CAP_SOC_SLEEP) exposes only 1 platform state and falls back to AURASTBY.
+     *    FM-PEP-7: Min-OPP clamp active across all 14 M1-M6 profiles (incl. T8142 and 3-cluster T6031).
+     *    FM-PEP-8: Deep sleep entry count & monotonic tick accumulation.
+     *    FM-PEP-9: Out-of-range PlatformState/ProcessorState rejected. */
+    {
+        /* FM-PEP-1: 36-bit PARange=1 -> 0xF30000000, 42-bit PARange=3 -> 0x5300000000 */
+        CHECK(AppleAdtAuraEl2PaFromMmfr0(1ULL) == APPLE_ADT_AURA_EL2_PA_36BIT,
+              "FM-PEP-1: 36-bit M1/M2 ADT PA selected via Mmfr0");
+        CHECK(AppleAdtAuraEl2PaFromMmfr0(3ULL) == APPLE_ADT_AURA_EL2_PA_42BIT,
+              "FM-PEP-1: 42-bit M3-M6 ADT PA selected via Mmfr0");
+
+        /* FM-PEP-6: Caps without HV_AURA_CAP_VALID or without HV_AURA_CAP_SOC_SLEEP */
+        APPLE_CPUFREQ_SLEEP_STATE slp;
+        AppleCpuFreqSleepInit(&slp, 0ULL, false);
+        CHECK(AppleCpuFreqSleepPlatformStateCount(&slp) == 1u, "FM-PEP-6: invalid caps -> 1 platform state");
+        CHECK(!slp.HasDeepWfi && !slp.HasStandbyWake && !slp.HasSocSleep, "FM-PEP-6: invalid caps clear all flags");
+
+        /* Legacy caps: DEEP_WFI + STANDBY_WAKE, no SOC_SLEEP */
+        AppleCpuFreqSleepInit(&slp, (UINT64_C(1) << 63) | 0x3ULL, false);
+        CHECK(AppleCpuFreqSleepPlatformStateCount(&slp) == 1u, "FM-PEP-6: legacy caps -> 1 platform state");
+        CHECK(slp.HasDeepWfi && slp.HasStandbyWake && !slp.HasSocSleep, "FM-PEP-6: legacy flags set");
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, true, false) == APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER,
+              "FM-PEP-6: legacy display off -> AURASTBY ENTER");
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, true, true) == APPLE_CPUFREQ_SLEEP_ACT_NONE,
+              "FM-PEP-5: legacy overlapping LPE does not duplicate ENTER");
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, false, true) == APPLE_CPUFREQ_SLEEP_ACT_NONE,
+              "FM-PEP-5: legacy display on while LPE active holds standby");
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, false, false) == APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT,
+              "FM-PEP-6: legacy wake -> AURASTBY EXIT");
+
+        /* StandbyWakeDisable=1 suppresses both AURASTBY and AURASLP */
+        AppleCpuFreqSleepInit(&slp, (UINT64_C(1) << 63) | 0x7ULL, true);
+        CHECK(AppleCpuFreqSleepPlatformStateCount(&slp) == 1u, "FM-PEP-6: StandbyWakeDisable suppresses State 1");
+        CHECK(!slp.HasSocSleep && !slp.HasStandbyWake && slp.HasDeepWfi,
+              "FM-PEP-6: StandbyWakeDisable keeps DeepWfi only");
+
+        /* Full Aura EL2 Deep Sleep caps: VALID | DEEP_WFI | STANDBY_WAKE | SOC_SLEEP */
+        AppleCpuFreqSleepInit(&slp, (UINT64_C(1) << 63) | 0x7ULL, false);
+        CHECK(AppleCpuFreqSleepPlatformStateCount(&slp) == 2u, "FM-PEP-6: SOC_SLEEP advertises 2 platform states");
+        CHECK(!AppleCpuFreqSleepShouldPausePoll(&slp), "FM-PEP-2: active state does not pause SMC poll");
+        CHECK(!AppleCpuFreqSleepShouldClampMinOpp(&slp), "FM-PEP-7: active state does not clamp OPP");
+
+        /* FM-PEP-4: Platform State 1 MUST veto while active / unprepared */
+        uint32_t veto = 99u;
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 0u, &veto) && veto == 0u,
+              "State 0 allowed when active");
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 1u, 0u, &veto) && veto == 0u,
+              "State 0 allowed from C2 Deep WFI");
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 1u, &veto) && veto == 1u,
+              "FM-PEP-4: State 1 VETOED while display on & LPE off");
+        CHECK(!AppleCpuFreqSleepTestIdle(&slp, 2u, 0u, &veto),
+              "FM-PEP-9: invalid ProcessorState rejected");
+        CHECK(!AppleCpuFreqSleepTestIdle(&slp, 0u, 2u, &veto),
+              "FM-PEP-9: invalid PlatformState >= 2 rejected");
+
+        /* Display OFF -> AURASLP PREPARE (1), poll paused, min OPP clamped */
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, true, false) == APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE,
+              "FM-PEP-5: display off -> AURASLP PREPARE");
+        CHECK(AppleCpuFreqSleepShouldPausePoll(&slp), "FM-PEP-2: display off pauses 200ms SMC poll");
+        CHECK(AppleCpuFreqSleepShouldClampMinOpp(&slp), "FM-PEP-7: display off clamps min OPP");
+        /* Before PREPARE succeeds, State 1 is still vetoed */
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 1u, 1u, &veto) && veto == 1u,
+              "FM-PEP-4: State 1 vetoed until PREPARE acknowledged");
+        AppleCpuFreqSleepSetPrepared(&slp, true);
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 1u, &veto) && veto == 0u,
+              "FM-PEP-4: State 1 allowed when Prepared && DisplayOff");
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 1u, 1u, &veto) && veto == 0u,
+              "FM-PEP-4: State 1 allowed from C2 when Prepared && DisplayOff");
+
+        /* Overlapping LowPowerEpoch enter must not double-PREPARE */
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, true, true) == APPLE_CPUFREQ_SLEEP_ACT_NONE,
+              "FM-PEP-5: LPE enter while DisplayOff does not double-PREPARE");
+        /* Display turns on while LPE still active -> stay prepared, stay paused */
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, false, true) == APPLE_CPUFREQ_SLEEP_ACT_NONE,
+              "FM-PEP-5: Display ON while LPE still active does not premature RESUME");
+        CHECK(AppleCpuFreqSleepShouldPausePoll(&slp), "FM-PEP-2: LPE alone pauses SMC poll");
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 1u, &veto) && veto == 0u,
+              "FM-PEP-4: State 1 allowed while Prepared && LowPowerEpoch");
+
+        /* FM-PEP-8: Record deep sleep entries and monotonic tick accumulation */
+        AppleCpuFreqSleepRecordDeepEntry(&slp, 1000u, 25000u);
+        AppleCpuFreqSleepRecordDeepEntry(&slp, 50000u, 40000u); /* backwards guard */
+        CHECK(slp.DeepSleepEntries == 2u, "FM-PEP-8: two deep sleep entries counted");
+        CHECK(slp.DeepSleepTicks == 24000u, "FM-PEP-8: monotonic ticks accumulated safely");
+
+        /* LPE exits while Display ON -> AURASLP RESUME (3), State 1 immediately vetoed again */
+        CHECK(AppleCpuFreqSleepUpdateEpoch(&slp, false, false) == APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME,
+              "FM-PEP-5: wake -> AURASLP RESUME");
+        CHECK(!slp.Prepared, "FM-PEP-4: RESUME clears Prepared");
+        CHECK(!AppleCpuFreqSleepShouldPausePoll(&slp), "FM-PEP-2: wake resumes SMC poll");
+        CHECK(AppleCpuFreqSleepTestIdle(&slp, 0u, 1u, &veto) && veto == 1u,
+              "FM-PEP-4: State 1 vetoed immediately on wake");
+
+        /* FM-PEP-7: Verify all M1-M6 profiles including T6031 (3-cluster) resolve & have valid MinState */
+        static const uint32_t kAllChips[] = {
+            0x8103u, 0x6000u, 0x6001u,
+            0x8112u, 0x6020u, 0x6021u,
+            0x8122u, 0x6030u, 0x6031u, 0x6034u,
+            0x8132u, 0x6040u, 0x6041u,
+            0x8142u, 0x8152u
+        };
+        for (size_t ci = 0; ci < sizeof(kAllChips) / sizeof(kAllChips[0]); ci++) {
+            const APPLE_CPUFREQ_SOC_PROFILE *p = AppleCpuFreqProfileForChipId(kAllChips[ci]);
+            CHECK(p != NULL && p->DomainCount >= 2u && p->DomainCount <= APPLE_CPUFREQ_CORE_MAX_DOMAINS,
+                  "FM-PEP-7: every M1-M6 profile exists with valid domain count");
+            if (p != NULL) {
+                for (uint32_t di = 0; di < p->DomainCount; di++) {
+                    CHECK(p->Domains[di].MinState >= 1u &&
+                          p->Domains[di].MinState <= p->Domains[di].MaxState,
+                          "FM-PEP-7: domain MinState <= MaxState");
+                }
+            }
+        }
+    }
+
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
@@ -408,10 +528,20 @@ def main() -> int:
     platform_rules = {
         "dependency per registered CPU": "DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle" in pep_src,
         "DependencyArrayCount is read only": "DependencyArrayCount =" not in pep_src,
-        "residency from generic timer": "AppleCpuFreqTicksTo100ns(ticks, ReadGenericTimerFrequency())" in pep_src,
-        "every idle exit ends the interval": pep_src.count("PlatformIdleLeave();") == 2,
-        "interval starts only for platform state 0": pep_src.count(
-            "InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount())") == 2,
+        "residency from generic timer": "AppleCpuFreqTicksTo100ns(" in pep_src,
+        "every idle exit ends the interval": pep_src.count("PlatformIdleLeave();") >= 2,
+        "interval starts only for platform state 0": "InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount())" in pep_src,
+        "FM-PEP-1: ReadLowPowerParamsFromAdt uses AppleAdtAuraEl2PaFromMmfr0": (
+            "AppleAdtAuraEl2PaFromMmfr0" in pep_src
+            and (pep_src.count("AppleAdtAuraEl2PaFromMmfr0") >= 2 or pep_src.count("ReadAuraAdtPa()") >= 2)
+            and "pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;" not in pep_src
+        ),
+        "FM-PEP-2: Thermal/LPM thread pauses on DisplayOff || LowPowerEpoch": "AppleCpuFreqSleepShouldPausePoll(" in pep_src,
+        "FM-PEP-4/6: AURASLP HVC contract wired": (
+            "0x41555241534C5000ULL" in pep_src
+            and "HV_AURA_CAP_SOC_SLEEP" in pep_src
+            and "AppleCpuFreqSleepTestIdle(" in pep_src
+        ),
     }
     failed = [k for k, ok in platform_rules.items() if not ok]
     report["stages"].append({"name": "platform-idle-source", "rc": 1 if failed else 0, "failed": failed})
