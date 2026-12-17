@@ -513,6 +513,44 @@ static void inflight_clear(struct agxw_g17_job *j)
     clear_prepared_command(j);
 }
 
+static uint32_t inflight_count_phase(const struct agxw_g17_job *j, uint32_t phase)
+{
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *ie =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        if (ie->phase == phase)
+            n++;
+    }
+    return n;
+}
+
+static uint32_t inflight_latest_gen(const struct agxw_g17_job *j, uint32_t phase)
+{
+    uint32_t latest = 0u;
+    for (uint32_t i = 0u; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *ie =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        if (ie->phase == phase && ie->generation > latest)
+            latest = ie->generation;
+    }
+    return latest;
+}
+
+static int inflight_has_blocking_phase(const struct agxw_g17_job *j)
+{
+    for (uint32_t i = 0u; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *ie =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        if (ie->phase != AGXW_G17_JOB_PHASE_DRAW && ie->phase != AGXW_G17_JOB_PHASE_COMPUTE)
+            return 1;
+    }
+    return 0;
+}
+
 /* ---- Trace and failure ---------------------------------------------------------------- */
 
 static void enter(struct agxw_g17_job *j, enum agxw_g17_job_stage stage)
@@ -2026,28 +2064,29 @@ static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t genera
 {
     struct agxw_g17_sksm_queue queue = {queue_ids[stage], 2, generation, 0,
                                         generation != 1u, generation - 1u};
-    struct agxw_g17_sksm_dependency barrier_dep;
+    struct agxw_g17_sksm_dependency barriers[2];
+    uint32_t barrier_count = 0u;
     struct agxw_g17_sksm_operands o;
     const uint32_t slot = pipeline_slot(j, generation);
     uint64_t low = slot_desc_low(slot, stage);
     int status;
 
     memset(&o, 0, sizeof(o));
-    memset(&barrier_dep, 0, sizeof(barrier_dep));
+    memset(barriers, 0, sizeof(barriers));
     if (generation == 0u || generation > GENERATION_MAX)
         return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, generation);
     if (stage != 0u)
     {
-        barrier_dep.queue_id = queue_ids[0];
-        barrier_dep.stamp = generation;
-        barrier_dep.kind = 1u;
-        o.barriers = &barrier_dep;
-        o.barrier_count = 1u;
+        barriers[0].queue_id = queue_ids[0];
+        barriers[0].stamp = generation;
+        barriers[0].kind = 1u;
+        barrier_count = 1u;
     }
     else if (pipelined && generation > 1u)
     {
-        uint32_t frag_dep_gen = generation - 1u;
-        if (early_tiling)
+        uint32_t frag_dep_gen = inflight_latest_gen(j, AGXW_G17_JOB_PHASE_DRAW);
+        const uint32_t comp_dep_gen = inflight_latest_gen(j, AGXW_G17_JOB_PHASE_COMPUTE);
+        if (early_tiling && frag_dep_gen != 0u)
         {
             /* Early Tiling on G17G: vertex stage has no dependency on prior
              * renders (either FRAGMENT_BARRIERS or vdm_barrier == NONE),
@@ -2078,23 +2117,21 @@ static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t genera
         }
         if (frag_dep_gen != 0u)
         {
-            barrier_dep.queue_id = queue_ids[1];
-            barrier_dep.stamp = frag_dep_gen;
-            barrier_dep.kind = 1u;
-            o.barriers = &barrier_dep;
-            o.barrier_count = 1u;
+            barriers[barrier_count].queue_id = queue_ids[1];
+            barriers[barrier_count].stamp = frag_dep_gen;
+            barriers[barrier_count].kind = 1u;
+            barrier_count++;
         }
-        else
+        if (comp_dep_gen != 0u)
         {
-            o.barriers = NULL;
-            o.barrier_count = 0u;
+            barriers[barrier_count].queue_id = (uint8_t)AGXW_G17_COMPUTE_QUEUE_ID;
+            barriers[barrier_count].stamp = comp_dep_gen;
+            barriers[barrier_count].kind = 1u;
+            barrier_count++;
         }
     }
-    else
-    {
-        o.barriers = NULL;
-        o.barrier_count = 0u;
-    }
+    o.barriers = barrier_count != 0u ? barriers : NULL;
+    o.barrier_count = barrier_count;
     o.first_predecessor = 0;
     o.implicit_dependency_type = 1;
     o.payload[0] = slot_desc_high(slot, stage);
@@ -3464,7 +3501,8 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
         j->boot->roles[1].crashed || j->desc_ring.cpu == NULL ||
         j->desc_ring.bytes != DESC_RING_BYTES || j->generation == 0u ||
         j->inflight_count == 0u || j->inflight_count >= job_max_inflight(j) ||
-        j->inflight_phase != AGXW_G17_JOB_PHASE_DRAW || split_delay(j) != 0u ||
+        job_max_inflight(j) <= 1u || inflight_has_blocking_phase(j) ||
+        split_delay(j) != 0u ||
         j->submitted_generation < j->generation || j->submitted_generation >= GENERATION_MAX ||
         (j->external_vm && !ttbat_names_vm(j)))
         return 0;
@@ -3556,8 +3594,10 @@ int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
         j->compute_signals.cpu == NULL || j->compute_graph.cpu == NULL ||
         j->compute_entry.cpu == NULL || j->compute_list.cpu == NULL ||
         j->compute_generation == 0u || j->inflight_count == 0u ||
-        j->inflight_count >= compute_max_inflight(j) ||
-        j->inflight_phase != AGXW_G17_JOB_PHASE_COMPUTE ||
+        j->inflight_count >= job_max_inflight(j) ||
+        inflight_count_phase(j, AGXW_G17_JOB_PHASE_COMPUTE) >= compute_max_inflight(j) ||
+        compute_max_inflight(j) <= 1u || inflight_has_blocking_phase(j) ||
+        split_delay(j) != 0u ||
         j->compute_submitted_generation < j->compute_generation ||
         j->compute_submitted_generation >= AGXW_G17_MAX_GRAPHICS_GENERATION ||
         (j->external_vm && !ttbat_names_vm(j)))
@@ -4006,9 +4046,10 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
         if ((status = publish_next_draw(j, generation, pipelined, early_tiling)) != 0)
             goto failed;
     }
-    /* Item 55: fresh flags when submitting to an idle job; preserve signalled
-     * flags while earlier pipelined generations are still in flight. */
-    if (!pipelined)
+    /* Item 55: fresh flags when no draw is in flight (including cross-queue
+     * pipelining behind compute); preserve bits 10|11 while earlier draws are
+     * still in flight. Never touch queue-12 bit. */
+    if (inflight_count_phase(j, AGXW_G17_JOB_PHASE_DRAW) == 0u)
         j->boot->signalled[0] &= ~((UINT64_C(1) << 10) | (UINT64_C(1) << 11));
     head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
     if ((status = publish_record_range(j, j->outer_head, head, 0, split_delay(j) ? 1u : 2u)) != 0)
@@ -4060,6 +4101,8 @@ int agxw_g17_job_flush_doorbell(struct agxw_g17_job *j)
     int status;
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_flush_doorbell(j);
     j->defer_doorbell = 0u;
     if (!j->doorbell_pending)
         return 0;
@@ -4637,6 +4680,14 @@ static int compute_failed(struct agxw_g17_job *j, int status)
 {
     j->compute_reg_valid = 0;
     fault(j);
+    for (uint32_t i = 0; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *e =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        if (e->generation != 0u &&
+            (e->phase == AGXW_G17_JOB_PHASE_TA || e->phase == AGXW_G17_JOB_PHASE_DRAW))
+            end_generation(j, &j->generations[generation_slot(e->generation)], status);
+    }
     inflight_clear(j);
     return status;
 }
@@ -4743,7 +4794,7 @@ static int compute_dispatch_ex(struct agxw_g17_job *j, uint32_t generation, int 
     int status;
     enter(j, AGXW_G17_JOB_STAGE_COMPUTE_DISPATCH);
     compute_registration(j, &reg);
-    if (!pipelined)
+    if (inflight_count_phase(j, AGXW_G17_JOB_PHASE_COMPUTE) == 0u)
     {
         j->boot->signalled[AGXW_G17_COMPUTE_QUEUE_ID / 64u] &=
             ~(UINT64_C(1) << (AGXW_G17_COMPUTE_QUEUE_ID % 64u));
@@ -4907,10 +4958,13 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
     }
     else
     {
+        const uint32_t wait_frag_gen =
+            pipelined ? inflight_latest_gen(j, AGXW_G17_JOB_PHASE_DRAW) : 0u;
         enter(j, AGXW_G17_JOB_STAGE_COMPUTE_DISPATCH);
         compute_objects(j, &objects);
-        if ((e = agxw_g17_compute_stage_slot(&objects, &owner, &t, generation, slot, pipelined,
-                                             &reg, j->compute_desc_staging)) != 0)
+        if ((e = agxw_g17_compute_stage_slot_wait(&objects, &owner, &t, generation, slot, pipelined,
+                                                  wait_frag_gen, &reg,
+                                                  j->compute_desc_staging)) != 0)
             return compute_failed(
                 j, fail(j, e == AGXW_G17_COMPUTE_EBUSY ? AGXW_G17_JOB_ERR_BUSY : AGXW_G17_JOB_ERR_ENCODE,
                         ((uint64_t)generation << 32) | 0xc5700000u | (uint32_t)e));
@@ -5176,11 +5230,10 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         end_generation_at(j, g, 0, (generation == 1u || checked) ? now(j) : done_t);
         *tag = retired_tag;
         inflight_pop(j);
-        if (j->inflight_count == 0u)
-        {
-            enter(j, AGXW_G17_JOB_STAGE_DONE);
+        if (inflight_count_phase(j, AGXW_G17_JOB_PHASE_DRAW) == 0u)
             j->succeeded = 1;
-        }
+        if (j->inflight_count == 0u)
+            enter(j, AGXW_G17_JOB_STAGE_DONE);
     }
     return AGXW_G17_JOB_SERVICE_RETIRED;
 }

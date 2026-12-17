@@ -31,6 +31,20 @@
 #define OSLOG_SIZE_MASK (UINT64_C(0xfffff) << OSLOG_SIZE_SHIFT)
 #define OSLOG_IOVA_MASK ((UINT64_C(1) << 36) - 1u)
 
+/* CoreAnalytics (EP 7) wire format from Linux drivers/soc/apple/rtkit.c. */
+#define CA_TYPE_SHIFT 54u
+#define CA_TYPE_MASK (UINT64_C(0x3) << CA_TYPE_SHIFT)
+#define CA_UNIT_1M (UINT64_C(1) << 53)
+#define CA_UNIT_4K (UINT64_C(1) << 52)
+#define CA_COUNT_SHIFT 44u
+#define CA_COUNT_MASK (UINT64_C(0xff) << CA_COUNT_SHIFT)
+#define CA_IOVA_MASK ((UINT64_C(1) << 44) - 1u)
+#define CA_EVENT_ID_MASK (UINT64_C(0xffff) << 32)
+#define CA_BUFFER_REQUEST 0u
+#define CA_BUFFER_REPLY 1u
+#define CA_EVENT 2u
+#define CA_EVENT_ACK 3u
+
 static uint64_t with_type(uint8_t type)
 {
     return ntasi_rtkit_with_mgmt_type(0, type);
@@ -312,6 +326,52 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
         return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_RTKIT_RUNTIME_OK;
+    case NTASI_RTKIT_EP_COREANALYTICS:
+        if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_COREANALYTICS) != 0) {
+            uint64_t ca_type = (message.payload & CA_TYPE_MASK) >> CA_TYPE_SHIFT;
+
+            if (ca_type == CA_BUFFER_REQUEST) {
+                uint64_t count = (message.payload & CA_COUNT_MASK) >> CA_COUNT_SHIFT;
+                uint64_t unit = (message.payload & CA_UNIT_4K) ? UINT64_C(0x1000)
+                              : ((message.payload & CA_UNIT_1M) ? UINT64_C(0x100000) : 0);
+                uint64_t req_iova = message.payload & CA_IOVA_MASK;
+
+                if (req_iova != 0) {
+                    runtime->inherited_buffers |=
+                        UINT32_C(1) << NTASI_RTKIT_EP_COREANALYTICS;
+                    return NTASI_RTKIT_RUNTIME_OK;
+                }
+                if (unit == 0 || count == 0 || runtime->ops.allocate_shared == NULL)
+                    return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                if (count > (uint64_t)(SIZE_MAX / (size_t)unit))
+                    return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                {
+                    struct ntasi_rtkit_shared_buffer ca_buf = {0};
+                    size_t bytes = (size_t)(count * unit);
+                    int alloc_status = runtime->ops.allocate_shared(
+                        runtime->opaque, NTASI_RTKIT_EP_COREANALYTICS, bytes, &ca_buf);
+                    uint64_t reply;
+
+                    if (alloc_status != 0 || ca_buf.cpu_address == NULL ||
+                        ca_buf.size < bytes || ca_buf.device_address == 0 ||
+                        ca_buf.device_address > CA_IOVA_MASK)
+                        return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+                    reply = ((uint64_t)CA_BUFFER_REPLY << CA_TYPE_SHIFT) |
+                            (unit == UINT64_C(0x1000) ? CA_UNIT_4K : CA_UNIT_1M) |
+                            (count << CA_COUNT_SHIFT) |
+                            (ca_buf.device_address & CA_IOVA_MASK);
+                    return send_message(runtime, NTASI_RTKIT_EP_COREANALYTICS, reply);
+                }
+            }
+            if (ca_type == CA_EVENT) {
+                uint64_t reply = ((uint64_t)CA_EVENT_ACK << CA_TYPE_SHIFT) |
+                                 (message.payload & CA_EVENT_ID_MASK);
+                return send_message(runtime, NTASI_RTKIT_EP_COREANALYTICS, reply);
+            }
+            if (runtime->compat_flags & NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM)
+                return NTASI_RTKIT_RUNTIME_OK;
+        }
+        return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     case NTASI_RTKIT_EP_OSLOG:
         if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
             OSLOG_BUFFER_REQUEST)
@@ -888,6 +948,13 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             if (status != 0)
                 return status;
         }
+        if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_COREANALYTICS) != 0 &&
+            (runtime->system_endpoints &
+             (UINT32_C(1) << NTASI_RTKIT_EP_COREANALYTICS)) != 0) {
+            status = start_endpoint(runtime, NTASI_RTKIT_EP_COREANALYTICS);
+            if (status != 0)
+                return status;
+        }
         for (index = 0; index < sizeof(optional); ++index) {
             uint8_t endpoint = optional[index];
 
@@ -933,7 +1000,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
      * FAILED, and this one cannot fail; a boot that timed out at WAIT_HELLO
      * must not have its budget evidence overwritten by a later success.
      */
-    {
+    if ((runtime->compat_flags & NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT) == 0) {
         uint32_t attempt;
 
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_AP_POWER;
@@ -963,6 +1030,14 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         }
         if (runtime->ap_power == NTASI_RTKIT_POWER_ON)
             runtime->ap_power_acked = true;
+    } else {
+        /*
+         * Callers opting into SKIP_AP_POWER_WAIT (e.g. PMP firmware that does
+         * not echo MGMT_AP_POWER_STATE(ON) synchronously) still consider the
+         * AP side powered once the state word has been queued, so subsequent
+         * start_endpoint()/send_application() calls see runtime_is_running().
+         */
+        runtime->ap_power = NTASI_RTKIT_POWER_ON;
     }
 
     runtime->warm_restart = false;
