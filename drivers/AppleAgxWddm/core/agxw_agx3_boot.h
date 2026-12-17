@@ -614,6 +614,11 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t default_max_power_mw;      /* RegionC default max power cap (mW) */
+    uint32_t default_pstate_cap_a;      /* RegionC default P-state cap A (x100) */
+    uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
+    uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
+    uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -1190,6 +1195,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
 #define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

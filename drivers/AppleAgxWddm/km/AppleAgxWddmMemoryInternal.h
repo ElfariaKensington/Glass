@@ -447,6 +447,11 @@ struct _AGXW_PRIMARY_WRITE_SET {
     BOOLEAN HasNonPrimaryShadowWrites;
     uint64_t AcquiredUatGeneration;
     uint64_t AcquiredShadowGeneration;
+    uint32_t DirectWriteRangeCount;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectWriteRanges[20];
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;

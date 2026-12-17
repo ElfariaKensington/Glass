@@ -284,6 +284,19 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
                 return STATUS_DEVICE_NOT_READY;
             }
             KeMemoryBarrier();
+            if (Adapter->G17Params.gpu_generation == 15u &&
+                Adapter->PhysicalDeviceObject != NULL &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                ULONG sf = 1u;
+                if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                           L"AgxwG15SoftFaults", &sf) &&
+                    sf == 0u) {
+                    struct agxw_g17_params_global copy = Adapter->G17Params;
+                    copy.features &= ~AGXW_G17_FEATURE_SOFT_FAULTS;
+                    return AgxwEscapeWriteReply(
+                        header, payload, &copy, sizeof(copy));
+                }
+            }
             return AgxwEscapeWriteReply(
                 header, payload, &Adapter->G17Params,
                 sizeof(Adapter->G17Params));

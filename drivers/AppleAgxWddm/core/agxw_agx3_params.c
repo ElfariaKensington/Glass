@@ -318,11 +318,11 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        /* Do NOT advertise AGXW_G17_FEATURE_SOFT_FAULTS on G15C: Linux g15/mod.rs:682
-         * & g15/params.rs:8 confirm G15 GLOBALS +0x1235=3 only drops unmapped shader
-         * writes, not unmapped reads (advertising SOFT_FAULTS makes Mesa speculate
-         * unguarded loads from NULL+offset -> UL1C level-0 unmapped read faults). */
-        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+        /* G15C 26B123 runs Linux's g16 backend (g16/mod.rs:1159 soft_faults()=true,
+         * g16/fw/initdata.rs:535 GLOBALS +0x1235=3 and +0x1239=1), supporting
+         * hardware SOFT_FAULTS (can still be masked via DriverKey AgxwG15SoftFaults=0). */
+        out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                        AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
                         AGXW_G17_FEATURE_FEW_PRIMITIVES |
                         AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_RENDER_RAY_QUERY |
@@ -371,8 +371,9 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
         out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
         out->memory_limit = 0u;
         out->client_memory_limit = 0u;
-        /* Match G15C v40 feature parity (do NOT advertise SOFT_FAULTS). */
-        out->features = AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+        /* Match G15C 26B123 feature parity (Linux g16/mod.rs:1159 + initdata +0xe2d=3/+0xe31=1). */
+        out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                        AGXW_G17_FEATURE_EXACT_PRIOR_BARRIERS |
                         AGXW_G17_FEATURE_FEW_PRIMITIVES |
                         AGXW_G17_FEATURE_FRAGMENT_BARRIERS |
                         AGXW_G17_FEATURE_RENDER_RAY_QUERY |

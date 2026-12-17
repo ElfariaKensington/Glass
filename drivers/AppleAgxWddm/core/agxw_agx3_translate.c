@@ -536,6 +536,11 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
             expected_control |= UINT64_C(2) << 25;
         if ((command->depth_clear & 0x7fffffffu) > 0x7f800000u)
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+        /* Metal sets ZLS_CONTROL bit 0 (0x1, unknown_0 in Mesa) on single-sample
+         * depth-only passes (e.g. shadow maps) without stencil. */
+        if ((command->zls_control & UINT64_C(1)) != 0u && command->samples == 1u &&
+            command->stencil.base == 0u && (command->zls_control & UINT64_C(0x88000)) != 0u)
+            expected_control |= UINT64_C(1);
     }
     if (command->zls_control != expected_control)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
