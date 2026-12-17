@@ -35,6 +35,7 @@ static const GUID kAppleMtpControlInterfaceGuid = {
 
 #define APPLE_MTP_KBL_STEP_SIZE         16U
 #define APPLE_MTP_KBL_REPEAT_DELAY_100NS (400ULL * 10000ULL)
+#define APPLE_MTP_KBL_ACTIVITY_PERIOD_100NS (1000ULL * 10000ULL)
 
 #ifndef APPLE_MTP_HID_ENABLE_DIAGNOSTICS
 #define APPLE_MTP_HID_ENABLE_DIAGNOSTICS 1
@@ -1740,6 +1741,17 @@ AppleMtpHandleInputReport(
         else
             Context->ReportsDropped++;
     }
+    {
+        /* Any key or trackpad report is user activity for the keyboard
+         * backlight's idle-off timer; tell it at most once a second. */
+        ULONGLONG now = KeQueryInterruptTime();
+
+        if (now - Context->KblLastActivity100ns >= APPLE_MTP_KBL_ACTIVITY_PERIOD_100NS) {
+            Context->KblLastActivity100ns = now;
+            (void)InterlockedExchange(&Context->KblActivityPending, 1);
+            queueKbl = TRUE;
+        }
+    }
     if (queueKbl && Context->KblWorkItem != NULL)
         WdfWorkItemEnqueue(Context->KblWorkItem);
     if (submitTapRelease && NT_SUCCESS(status)) {
@@ -2379,6 +2391,7 @@ AppleMtpEvtKblWorkItem(
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
+    LONG activity = InterlockedExchange(&context->KblActivityPending, 0);
     APPLE_KBL_BRIGHTNESS kbl;
     WDF_MEMORY_DESCRIPTOR descriptor;
     WDF_REQUEST_SEND_OPTIONS options;
@@ -2387,13 +2400,28 @@ AppleMtpEvtKblWorkItem(
     NTSTATUS status;
     ULONG attempt;
 
-    if (delta == 0 || InterlockedCompareExchange(&context->Active, 1, 1) == 0)
+    if ((delta == 0 && activity == 0) ||
+        InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
 
     WDF_REQUEST_SEND_OPTIONS_INIT(
         &options, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(1));
+
+    if (activity != 0) {
+        /* Best effort: an older backlight driver refuses the code. */
+        if (NT_SUCCESS(AppleMtpEnsureKblTarget(context))) {
+            status = WdfIoTargetSendIoctlSynchronously(
+                context->KblTarget, NULL, IOCTL_APPLE_KBL_ACTIVITY,
+                NULL, NULL, &options, NULL);
+            if (status == STATUS_INVALID_HANDLE ||
+                status == STATUS_DEVICE_REMOVED)
+                AppleMtpCloseKblTarget(context);
+        }
+        if (delta == 0)
+            return;
+    }
 
     status = STATUS_DEVICE_NOT_READY;
     for (attempt = 0U; attempt < 2U; attempt++) {

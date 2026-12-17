@@ -142,6 +142,10 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFWORKITEM KblWorkItem;
     WDFIOTARGET KblTarget;
     volatile LONG KblPendingDelta;
+    /* Key/trackpad activity for the backlight's idle-off timer: set by the
+     * input path at most once a second, sent by the KBL work item. */
+    volatile LONG KblActivityPending;
+    ULONGLONG KblLastActivity100ns;
     LONG KblRepeatDir;
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
