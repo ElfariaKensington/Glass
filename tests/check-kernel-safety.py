@@ -47,6 +47,7 @@ GUARDED_DRIVERS = (
     "drivers/AppleDisplay",
     "drivers/AppleDcp",
     "drivers/AppleMesaBio",
+    "drivers/AppleSepAttest",
 )
 
 # Drivers additionally required to make the runtime NX opt-in call. Only
@@ -54,6 +55,7 @@ GUARDED_DRIVERS = (
 REQUIRE_POOL_NX_RUNTIME = {
     "drivers/AppleDisplay": "AppleDisplay.c",
     "drivers/AppleMesaBio": "AppleMesaBio.c",
+    "drivers/AppleSepAttest": "AppleSepAttest.c",
 }
 
 
