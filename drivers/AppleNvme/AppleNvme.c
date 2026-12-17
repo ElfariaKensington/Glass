@@ -3904,11 +3904,13 @@ MapResources(
     } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6030_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                   NTASI_ANS_T8122_ASC_BASE ||
+               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6031_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T8103_ASC_BASE) {
         Adapter->NvmeHw = &ntasi_ans_hw_t603x;
-        ANS_LOG("_CRS: T8103/T6030/T6031/T6034 ANS base detected; selected "
+        ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
                 "no-+0x24008 UNKNOWN_CTRL register contract\n");
     }
     if (!Adapter->CrashDumpMode) {
