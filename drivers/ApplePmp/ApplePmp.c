@@ -615,6 +615,7 @@ ApplePmpEvtDeviceAdd(
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_IO_QUEUE_CONFIG queueCfg;
+    WDF_OBJECT_ATTRIBUTES queueAttr;
     WDF_TIMER_CONFIG timerCfg;
     WDF_OBJECT_ATTRIBUTES timerAttr;
     WDF_WORKITEM_CONFIG workCfg;
@@ -640,6 +641,7 @@ ApplePmpEvtDeviceAdd(
     ctx = ApplePmpGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->Stopping = 1; /* Reject requests until D0Entry owns the lock. */
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
     if (!NT_SUCCESS(status))
@@ -670,7 +672,11 @@ ApplePmpEvtDeviceAdd(
      * on a paused queue if ApplePmp enters D0Exit first during shutdown. */
     queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = ApplePmpEvtIoDeviceControl;
-    return WdfIoQueueCreate(device, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    /* The IOCTL paths take an indefinite wait lock. Keep the periodic timer
+     * at its existing execution level by setting this only on the queue. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&queueAttr);
+    queueAttr.ExecutionLevel = WdfExecutionLevelPassive;
+    return WdfIoQueueCreate(device, &queueCfg, &queueAttr, WDF_NO_HANDLE);
 }
 
 NTSTATUS
@@ -838,8 +844,8 @@ ApplePmpEvtD0Entry(
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    InterlockedExchange(&ctx->Stopping, 0);
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    InterlockedExchange(&ctx->Stopping, 0);
 
     /* Always parse PTD report metadata first (read-only until PMP is ready). */
     apple_pmp_report_init(&ctx->Report, &ptdOps, ctx->Profile, ctx->Handoff, ctx->HandoffCopy);
