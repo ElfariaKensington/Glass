@@ -9215,7 +9215,9 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
                           InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0 ||
                           (st->IdleServiceMs != 0u &&
                            InterlockedCompareExchange(&st->Lost, 0, 0) == 0 &&
-                           st->Boot->running && !st->Boot->faulted));
+                           InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
+                           InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0 &&
+                           st->Boot != NULL && st->Boot->running && !st->Boot->faulted));
 }
 
 _Use_decl_annotations_
@@ -9238,13 +9240,14 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         return FALSE;
     if (InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0)
         return TRUE;
+    if (InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0)
+        return FALSE;
     if (InterlockedCompareExchange(&st->JournalUrgent, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->PersistPending, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->RefusalRecordPending, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->RefusalCountPending, 0, 0) != 0)
         return TRUE;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
-        InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 ||
         st->Boot == NULL || !st->Boot->running || st->Boot->faulted)
         return FALSE;
     now = KeQueryInterruptTime();
@@ -9263,7 +9266,8 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         if (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL)
             return TRUE;
     }
-    if (st->IdleServiceMs != 0u)
+    if (st->IdleServiceMs != 0u &&
+        InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0)
     {
         ULONGLONG refTime = lastPoll > lastWork ? lastPoll : lastWork;
         if (now >= refTime && now - refTime >= (ULONGLONG)st->IdleServiceMs * 10000ULL)
@@ -9309,6 +9313,10 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
         AgxwG17rCancelThermalTimer(st);
         AgxwG17rNotifyPmpBusy(st, FALSE);
     }
+    else
+    {
+        (VOID)AgxwCompletionArmPoll(Adapter);
+    }
 }
 
 _Use_decl_annotations_
@@ -9338,16 +9346,20 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
                 InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
         if (idle)
         {
+            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+            {
+                if (st->Boot->current_effort != 0u)
+                    (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+                (VOID)agxw_g17_boot_poll(st->Boot);
+            }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
-            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
-                st->Boot->current_effort != 0u)
-                (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         if (idle)
         {
             AgxwG17rNotifyPmpBusy(st, FALSE);
+            AgxwCompletionPausePollForSuspend(Adapter);
             return STATUS_SUCCESS;
         }
         {
@@ -9370,6 +9382,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
+        if (idle)
+            AgxwCompletionPausePollForSuspend(Adapter);
         return idle ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
     }
 }
@@ -10406,7 +10420,9 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
 
         if (St->Boot->running && !St->Boot->faulted &&
             (AgxwG17IrqRingHasPending(St->Adapter) ||
+             agxw_g17_boot_reports_need_wake(St->Boot) ||
              (St->IdleServiceMs != 0u &&
+              InterlockedCompareExchange(&St->DisplayOff, 0, 0) == 0 &&
               now >= lastIdle &&
               now - lastIdle >= (ULONGLONG)St->IdleServiceMs * 10000u)))
         {
@@ -10827,12 +10843,16 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
      * job entered a no-IRQ phase, shorten the timer to 250 us. When fences
      * drain to zero, let the armed 250 ms watchdog stay quiet without churning
      * ExCancelTimer/ExSetTimer per frame. */
-    if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
-        (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
-    if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
-        (VOID)AgxwCompletionArmFastPoll(Adapter);
-    else if (AgxwG17RenderNeedsFastPoll(Adapter))
-        (VOID)AgxwCompletionArmPoll(Adapter);
+    if (!AgxwG17RenderIsPowerSuspended(Adapter) &&
+        InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+    {
+        if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
+            (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
+        if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
+            (VOID)AgxwCompletionArmFastPoll(Adapter);
+        else if (AgxwG17RenderNeedsFastPoll(Adapter))
+            (VOID)AgxwCompletionArmPoll(Adapter);
+    }
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
      * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit. */
     AgxwG17RenderFlushJournalDeferred(Adapter);

@@ -3297,8 +3297,10 @@ static VOID J813sServiceThread(PVOID Context)
             InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) != 0;
         BOOLEAN Pending =
             InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0;
-        BOOLEAN CursorDirty = !Pending && J813sCursorHasPendingUpdate(Run);
-        BOOLEAN PanelOff = (Run->Owner.panel_on == 0) ? TRUE : FALSE;
+        BOOLEAN PanelOff =
+            (Run->Owner.panel_on == 0 || Run->Suspended) ? TRUE : FALSE;
+        BOOLEAN CursorDirty =
+            !PanelOff && !Pending && J813sCursorHasPendingUpdate(Run);
         BOOLEAN CursorDeferred = FALSE;
         BOOLEAN SkipSleep = FALSE;
         BOOLEAN WaitIndefinite = FALSE;
@@ -3486,7 +3488,8 @@ static VOID J813sServiceThread(PVOID Context)
                 LastPrimNow != 0u && CursorCheckNow >= LastPrimNow &&
                 (CursorCheckNow - LastPrimNow) < CurGraceUs;
 
-            if (Run->Cursor.Ready && Run->Owner.panel_on && Run->External.active &&
+            if (Run->Cursor.Ready && Run->Owner.panel_on && !Run->Suspended &&
+                Run->External.active &&
                 !Run->External.pending && !Run->External.cursor_pending &&
                 !Run->External.event_ready && !Run->External.closed &&
                 !Run->External.closing && !InPiggybackGrace &&
