@@ -20,6 +20,42 @@
 #define TYPEC_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleTypeC: " _fmt, ##__VA_ARGS__)
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kTypecGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+AppleTypeCDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = (PAPPLE_TYPEC_DEVICE_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kTypecGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+    if (off != 0) {
+        if (ctx->PollTimer != NULL)
+            WdfTimerStop(ctx->PollTimer, FALSE);
+    } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(250));
+    }
+    return STATUS_SUCCESS;
+}
+
 /* Synchronously quiesce AppleUsb4 (\Device\AppleUsb4) before powering off ATCPHY.
  * Matches Linux tipd/core.c:819-822: ACIO must be shut down before ATCPHY power-off
  * or mode teardown to prevent fabric hangs on T8142. Must be called without Ctx->Lock. */
@@ -1649,7 +1685,9 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
 VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
-    if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+    if (!ctx->Stopping &&
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+        ctx->PollWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -2110,6 +2148,17 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
     }
 
+    if (ctx->DisplayStateHandle == NULL) {
+        NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kTypecGuidConsoleDisplayState,
+            AppleTypeCDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle);
+        if (!NT_SUCCESS(pwrSt))
+            ctx->DisplayStateHandle = NULL;
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2126,6 +2175,10 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     ctx->Stopping = TRUE;
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -2181,13 +2234,30 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     }
 }
 
+/* Detect cold SoC power loss via ATCPHY hardware state (covers hybrid sleep as
+ * well as S4 hibernate when PowerActionHibernate was not signaled). */
+static BOOLEAN DetectHardwareColdResetLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present || port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || port->Core == NULL) {
+            continue;
+        }
+        if ((RegRead32(port->Core, ATCPHY_MISC) & ATCPHY_MISC_RESET_N) == 0u ||
+            (RegRead32(port->Core, ATCPHY_POWER_STAT) & ATCPHY_POWER_SLEEP_SMALL) == 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->Stopping = FALSE;
-    if (PreviousState == WdfPowerDeviceD3 && ctx->HibernateExit) {
-        TYPEC_LOG(DPFLTR_INFO_LEVEL, "resume from S4: resetting port state to first-start values\n");
+    if (PreviousState == WdfPowerDeviceD3 &&
+        (ctx->HibernateExit || DetectHardwareColdResetLocked(ctx))) {
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "resume from S4/cold-D3: resetting port state to first-start values\n");
         WdfWaitLockAcquire(ctx->DpLock, NULL);
         ResetPortsAfterColdBootLocked(ctx);
         WdfWaitLockRelease(ctx->DpLock);
@@ -2216,7 +2286,7 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
 
     WdfWaitLockRelease(ctx->Lock);
 
-    if (ctx->PollTimer != NULL) {
+    if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
     }
     return STATUS_SUCCESS;

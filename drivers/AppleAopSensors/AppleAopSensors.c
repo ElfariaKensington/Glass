@@ -37,6 +37,10 @@
 #include "AppleAopSensorsHid.h"
 #include "../AppleAopAudio/AppleAopIoctl.h"
 
+/* {5b7e0a92-1c48-4f3d-9a6f-2b8d5c0e7f21} -- AppleAopAudio broker interface (legacy fallback) */
+DEFINE_GUID(GUID_DEVINTERFACE_APPLE_AOP_AUDIO, 0x5b7e0a92, 0x1c48, 0x4f3d, 0x9a, 0x6f,
+            0x2b, 0x8d, 0x5c, 0x0e, 0x7f, 0x21);
+
 #define AOP_POOL_TAG               'spOA'
 #define AOP_PAGE_SIZE              0x4000u
 #define AOP_MAX_DMA_ALLOCS         128u
@@ -1424,21 +1428,34 @@ static NTSTATUS AopBrokerOpenByName(PAOP_DEVICE_CONTEXT Dev, PCUNICODE_STRING De
 static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
 {
     DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
+    PZZWSTR ifaceList = NULL;
     NTSTATUS status;
 
     if (Dev->BrokerOpen)
         return STATUS_SUCCESS;
 
-    /* AppleAopAudio answers the same requests on its device interface, but
-     * that queue stops with the audio device's power. A request left there
-     * would hold this driver's D0 exit, which waits for the poll thread, until
-     * the system wakes; a handle there would hold up the device's removal. */
+    /* Prefer the non-power-managed control device (\Device\AppleAopBroker) so
+     * D0Exit/removal never blocks on AppleAopAudio's power-managed queue. */
     status = AopBrokerOpenByName(Dev, &devName);
-    if (!NT_SUCCESS(status)) {
-        Dev->Live.LastError = (uint32_t)status;
-        return status;
+    if (NT_SUCCESS(status))
+        return STATUS_SUCCESS;
+
+    /* Fallback for legacy AOP audio drivers (e.g. J516c) that only publish
+     * GUID_DEVINTERFACE_APPLE_AOP_AUDIO without the separate control device. */
+    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_AOP_AUDIO, NULL, 0u, &ifaceList);
+    if (NT_SUCCESS(status) && ifaceList != NULL && ifaceList[0] != L'\0') {
+        UNICODE_STRING ifaceName;
+        RtlInitUnicodeString(&ifaceName, ifaceList);
+        status = AopBrokerOpenByName(Dev, &ifaceName);
+        ExFreePool(ifaceList);
+        if (NT_SUCCESS(status))
+            return STATUS_SUCCESS;
+    } else if (ifaceList != NULL) {
+        ExFreePool(ifaceList);
     }
-    return STATUS_SUCCESS;
+
+    Dev->Live.LastError = (uint32_t)status;
+    return status;
 }
 
 static BOOLEAN AopBrokerGetInfo(PAOP_DEVICE_CONTEXT Dev, PNTASI_AOP_SENSOR_BROKER_INFO OutInfo)

@@ -275,6 +275,8 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFWAITLOCK     Lock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
+    PVOID           DisplayStateHandle;
+    volatile LONG   DisplayOff;
     BOOLEAN         Stopping;
 
     /* Shared MMIO windows from ACPI (\_SB.USB4) */

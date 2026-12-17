@@ -6286,16 +6286,19 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                     InterlockedExchange(&context->BarGateClosed, 1);
                     BT_LOG(DPFLTR_WARNING_LEVEL,
                            "stage=d0-reentry controller RTI not live after D3 "
-                           "(rti=0x%lx); keeping BAR gate closed\n",
+                           "(rti=0x%lx); requesting device restart for cold boot\n",
                            rtiStatus);
-                    return STATUS_DEVICE_NOT_READY;
+                    WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+                    return STATUS_SUCCESS;
                 }
             } else {
+                InterlockedExchange(&context->BarGateClosed, 1);
                 BT_LOG(DPFLTR_WARNING_LEVEL,
                        "stage=d0-reentry function/decode unavailable after D3 "
-                       "(0x%x); keeping BAR gate closed\n",
+                       "(0x%x); requesting device restart for cold boot\n",
                        presentStatus);
-                return presentStatus;
+                WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+                return STATUS_SUCCESS;
             }
         }
         /*

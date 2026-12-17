@@ -572,8 +572,8 @@ typedef struct _ANE_DEVICE_STATE {
     /* Latched hardware IRQ status bits ACKed by DIRQL ISR */
     volatile LONG LatchedIrqPending;
 
-    /* FALSE while the engine may be without power: the ISR must not read it. */
-    volatile BOOLEAN IrqLive;
+    /* 0 while the engine may be without power: the ISR must not read it. */
+    volatile LONG IrqLive;
 
     /* D3: stopped and powered off, nothing may start it before D0. */
     BOOLEAN Suspended;
@@ -1557,7 +1557,7 @@ AnePowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
         }
     }
 
-    Dev->IrqLive = TRUE;
+    InterlockedExchange(&Dev->IrqLive, 1);
     Dev->Stage = ANE_STAGE_POWERED;
     return STATUS_SUCCESS;
 }
@@ -1570,7 +1570,7 @@ AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
         return STATUS_SUCCESS;
 
     /* The firmware is stopped. Let an ISR that is already running leave the engine. */
-    Dev->IrqLive = FALSE;
+    InterlockedExchange(&Dev->IrqLive, 0);
     KeMemoryBarrier();
     AneSleepUs(100u);
 
@@ -2895,15 +2895,21 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
     }
 
     uint32_t mapBytes = AneProf(Dev)->AdtMapBytes;
+    uint64_t adtPa;
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PVOID va = MmMapIoSpace(pa, mapBytes, MmCached);
+#if defined(_M_ARM64)
+    adtPa = AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+#else
+    adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
+#endif
+    pa.QuadPart = (LONGLONG)adtPa;
+    PVOID va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
     if (!va) {
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
-                                 APPLE_ADT_AURA_EL2_PA, &Dev->Adt);
+                                 adtPa, &Dev->Adt);
     MmUnmapIoSpace(va, mapBytes);
     if (ok && Dev->Adt.AneFound) {
         if (!Dev->ProfilePinned) {
@@ -3710,7 +3716,7 @@ BOOLEAN
 AneHwIsrAck(_In_opt_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev || !dev->Engine || !dev->IrqLive)
+    if (!dev || !dev->Engine || InterlockedCompareExchange(&dev->IrqLive, 0, 0) == 0)
         return FALSE;
     const ANE_SOC_PROFILE *prof = AneProf(dev);
     uint32_t pending = AneRd32(dev->Engine, prof->IrqStatusOff);

@@ -3689,6 +3689,7 @@ QuiesceForHibernate(
      * copy can warm-adopt the coprocessor and write hiberfil.sys. */
     Adapter->HardwareReady = FALSE;
     Adapter->HibernateQuiesced = TRUE;
+    Adapter->HibernateQuiesceCount++;
     Adapter->Stopping = FALSE;
     KeMemoryBarrier();
     ANS_LOG("hibernate quiesce: NVMe front-end stopped; RTKit/ASC/SART kept live\n");
@@ -3730,6 +3731,7 @@ RestartAfterPowerDown(
             &Adapter->AdminMemory, &Adapter->IoMemory);
         if (status == NTASI_ANS_CONTROLLER_OK) {
             Adapter->HardwareReady = TRUE;
+            Adapter->HibernateRestartInPlaceCount++;
             if (!Adapter->CrashDumpMode && Adapter->AsyncSlotCount > 0) {
                 KeMemoryBarrier();
                 InterlockedExchange(&Adapter->AsyncIoActive, 1);
@@ -3740,6 +3742,7 @@ RestartAfterPowerDown(
                 status);
     }
 
+    Adapter->HibernateFullStartCount++;
     return StartHardware(Adapter);
 }
 
@@ -6100,8 +6103,8 @@ AppleNvmeHwAdapterControl(
     case ScsiRestartAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
-        return StartHardware(adapter) ? ScsiAdapterControlSuccess :
-                                        ScsiAdapterControlUnsuccessful;
+        return RestartAfterPowerDown(adapter) ? ScsiAdapterControlSuccess :
+                                                ScsiAdapterControlUnsuccessful;
     default:
         return ScsiAdapterControlUnsuccessful;
     }
