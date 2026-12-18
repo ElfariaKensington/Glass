@@ -53,12 +53,15 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     uint64_t RxHigh;
     uint64_t RxTimeUs;
     uint32_t PumpSpins;
-    /* T8142 DCP S2R power-off / warm-restart MMIO & state (DcpS2rEnable=1). */
+    /* Multi-SoC DCP S2R power-off / warm-restart MMIO & state (DcpS2rEnable=1). */
     BOOLEAN S2rEnabled;
     LONG S2rSavedIrqArmed;
-    PUCHAR S2rPs;        /* 0x380700000 len 0x14000 */
-    PUCHAR S2rPwrgate;   /* 0x380724000 len 0x2000 */
-    PUCHAR S2rPsWrDis;   /* 0x380717000 len 0x1000 (+0xfdc bit 6) */
+    const struct asi_dcp_s2r_layout *S2rLayout;
+    PUCHAR S2rPs;        /* T8142: 0x380700000+0x14000; T6031: 0x292280000+0xc000 */
+    SIZE_T S2rPsLen;
+    PUCHAR S2rPwrgate;   /* T8142: 0x380724000+0x2000; T6031: 0x292290000+0x4000 */
+    SIZE_T S2rPwrgateLen;
+    PUCHAR S2rPsWrDis;   /* T8142 only: 0x380717000+0x1000 (+0xfdc bit 6) */
     uint32_t S2rCpuPsOff;
     uint32_t S2rCpuPsOn;
 } J813S_CONTEXT, *PDIRECT_SESSION_CONTEXT;
@@ -1132,6 +1135,11 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_T8142_PSWRDIS_OFF      0xfdcu
 #define J813S_T8142_PSWRDIS_BIT      (1u << 6)
 
+#define J813S_T6031_PMGR_PS_PA       UINT64_C(0x292280000)
+#define J813S_T6031_PMGR_PS_LEN      0xc000u
+#define J813S_T6031_PMGR_PWRGATE_PA  UINT64_C(0x292290000)
+#define J813S_T6031_PMGR_PWRGATE_LEN 0x4000u
+
 #define J813S_ASC_CPU_CONTROL        0x44u
 #define J813S_ASC_CPU_STATUS         0x48u
 #define J813S_ASC_CPU_STATUS_IDLE    (1u << 0)
@@ -1147,27 +1155,41 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_DART_EXCEPTION0        0x4000u
 #define J813S_DART_V2_ERROR_MASK     0x4060u
 
+static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
+{
+    static const PCWSTR kPaths[2] = {
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters",
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleDisplay\\Parameters",
+    };
+    for (ULONG i = 0; i < 2u; i++) {
+        UNICODE_STRING Path;
+        OBJECT_ATTRIBUTES Attr;
+        NTSTATUS Status;
+
+        RtlInitUnicodeString(&Path, kPaths[i]);
+        InitializeObjectAttributes(&Attr, &Path,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        Status = ZwOpenKey(OutKey, Access, &Attr);
+        if (NT_SUCCESS(Status))
+            return Status;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 static BOOLEAN J813sReadS2rEnableFlag(VOID)
 {
-    UNICODE_STRING Path;
     UNICODE_STRING Name;
-    OBJECT_ATTRIBUTES Attr;
     HANDLE Key = NULL;
     UCHAR Buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buf;
     ULONG Bytes = 0;
     NTSTATUS Status;
 
-    RtlInitUnicodeString(
-        &Path,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters");
-    RtlInitUnicodeString(&Name, L"DcpS2rEnable");
-    InitializeObjectAttributes(&Attr, &Path,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attr);
+    Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
     if (!NT_SUCCESS(Status))
         return FALSE;
+    RtlInitUnicodeString(&Name, L"DcpS2rEnable");
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
                              sizeof(Buf), &Bytes);
     ZwClose(Key);
@@ -1183,8 +1205,6 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
 static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
                                    const J813S_CONTEXT *C)
 {
-    UNICODE_STRING Path;
-    OBJECT_ATTRIBUTES Attr;
     HANDLE Key = NULL;
     static const PCWSTR Names[10] = {
         L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
@@ -1222,13 +1242,7 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
     Vals[8] = LastCbTag;
     Vals[9] = LastDeclTag;
 
-    RtlInitUnicodeString(
-        &Path,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters");
-    InitializeObjectAttributes(&Attr, &Path,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_SET_VALUE, &Attr)))
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
     for (ULONG i = 0; i < 10u; i++) {
         UNICODE_STRING Name;
@@ -1291,10 +1305,12 @@ static int J813sDartStreamsControl(PUCHAR Base, uint32_t Streams, BOOLEAN On,
 static int J813sS2rDispDartStreams(void *Opaque, uint32_t On)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
     if (!C->S2rEnabled || C->Disp0Dart.Base == NULL)
         return 0;
     return J813sDartStreamsControl(C->Disp0Dart.Base,
-                                   asi_dcp_s2r_layout_t8142.disp_streams,
+                                   L->disp_streams,
                                    On != 0u, FALSE);
 }
 
@@ -1313,13 +1329,14 @@ static VOID J813sPsLower(PUCHAR PsBase, uint32_t Offset)
 static int J813sS2rPowerDown(void *Opaque)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_s2r_layout *L = &asi_dcp_s2r_layout_t8142;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
     volatile ULONG *PsWrDis;
     ULONG Val;
     int Ret;
 
     if (!C->S2rEnabled || C->Asc == NULL || C->S2rPs == NULL ||
-        C->S2rPwrgate == NULL || C->S2rPsWrDis == NULL)
+        C->S2rPwrgate == NULL || (L->has_ps_wr_dis != 0u && C->S2rPsWrDis == NULL))
         return -1;
 
     /* Mute mailbox ISR before stopping CPU and cutting domain power.
@@ -1376,7 +1393,7 @@ static int J813sS2rPowerDown(void *Opaque)
             KeMemoryBarrier();
         }
 
-        /* Disable + flush dart-dcp streams (23, 24).  The DART lives in
+        /* Disable + flush dart-dcp streams. The DART lives in
          * DISP_SYS; touching it while that domain is off is the same fault. */
         if (SysOn) {
             Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams,
@@ -1386,15 +1403,20 @@ static int J813sS2rPowerDown(void *Opaque)
         }
     }
 
-    /* Clear shared ps-wr-dis bit 6 ONLY (allows DISP_CPU PS writes). */
-    PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
-    Val = READ_REGISTER_ULONG(PsWrDis);
-    WRITE_REGISTER_ULONG(PsWrDis, Val & ~J813S_T8142_PSWRDIS_BIT);
-    KeMemoryBarrier();
-    if ((READ_REGISTER_ULONG(PsWrDis) & J813S_T8142_PSWRDIS_BIT) != 0u)
-        return -15;
+    /* Clear shared ps-wr-dis bit 6 on T8142 (allows DISP_CPU PS writes). */
+    if (L->has_ps_wr_dis != 0u) {
+        PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
+        Val = READ_REGISTER_ULONG(PsWrDis);
+        WRITE_REGISTER_ULONG(PsWrDis, Val & ~J813S_T8142_PSWRDIS_BIT);
+        KeMemoryBarrier();
+        if ((READ_REGISTER_ULONG(PsWrDis) & J813S_T8142_PSWRDIS_BIT) != 0u)
+            return -15;
+    }
 
-    /* PMGR domains off (T8142 / Linux PR 1941 dcp_s2r_domains_off_regs). */
+    /* PMGR domains off (T8142: CPU -> FE -> SYS; T6031 fe_first: FE -> CPU -> SYS). */
+    if (L->fe_first != 0u)
+        J813sPsLower(C->S2rPs, L->disp_fe);
+
     Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
     if ((Val & (1u << 28)) != 0u)
         WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu),
@@ -1402,7 +1424,8 @@ static int J813sS2rPowerDown(void *Opaque)
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_ff), 3u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPwrgate + L->ret_mem), 0u);
     J813sPsLower(C->S2rPs, L->disp_cpu);
-    J813sPsLower(C->S2rPs, L->disp_fe);
+    if (L->fe_first == 0u)
+        J813sPsLower(C->S2rPs, L->disp_fe);
     J813sPsLower(C->S2rPs, L->disp_sys);
 
     /* Poll DISP_CPU actual state [7:4] == 0 (up to 50 ms). */
@@ -1421,16 +1444,19 @@ static int J813sS2rPowerDown(void *Opaque)
 static int J813sS2rPowerUp(void *Opaque)
 {
     PDIRECT_SESSION_CONTEXT C = Opaque;
-    const struct asi_dcp_s2r_layout *L = &asi_dcp_s2r_layout_t8142;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
     volatile ULONG *PsWrDis;
     ULONG Val;
     int Ret;
 
     if (!C->S2rEnabled || C->S2rPs == NULL || C->S2rPwrgate == NULL ||
-        C->S2rPsWrDis == NULL)
+        (L->has_ps_wr_dis != 0u && C->S2rPsWrDis == NULL))
         return -1;
 
-    /* PMGR domains on (T8142 / Linux PR 1941 dcp_s2r_domains_on). */
+    /* PMGR domains on:
+     * T8142 (fe_first == 0): DISP_SYS -> DISP_FE -> DISP_CPU + ret ungating.
+     * T6031 (fe_first == 1): DISP_SYS -> DISP_CPU + ret ungating -> DISP_FE. */
     Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
           ~(0x30fu | (1u << 28));
     WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys), Val | 0xfu);
@@ -1438,9 +1464,11 @@ static int J813sS2rPowerUp(void *Opaque)
                          Val | 0xfu | (1u << 28));
     KeMemoryBarrier();
 
-    Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) & ~0x30fu;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe), Val | 0xfu);
-    KeMemoryBarrier();
+    if (L->fe_first == 0u) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) & ~0x30fu;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe), Val | 0xfu);
+        KeMemoryBarrier();
+    }
 
     Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
           ~(0x30fu | (1u << 28));
@@ -1467,11 +1495,30 @@ static int J813sS2rPowerUp(void *Opaque)
         return Ret;
     }
 
-    /* Restore shared ps-wr-dis bit 6, then re-enable dart-dcp streams (23, 24). */
-    PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
-    Val = READ_REGISTER_ULONG(PsWrDis);
-    WRITE_REGISTER_ULONG(PsWrDis, Val | J813S_T8142_PSWRDIS_BIT);
-    KeMemoryBarrier();
+    if (L->fe_first != 0u) {
+        Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) & ~0x30fu;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe), Val | 0xfu);
+        KeMemoryBarrier();
+        Ret = -22;
+        for (ULONG i = 0; i < 500u; i++) {
+            Val = READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe));
+            if ((Val & 0xf0u) == 0xf0u) {
+                Ret = 0;
+                break;
+            }
+            KeStallExecutionProcessor(100u);
+        }
+        if (Ret != 0)
+            return Ret;
+    }
+
+    /* Restore shared ps-wr-dis bit 6 on T8142, then re-enable dart-dcp streams. */
+    if (L->has_ps_wr_dis != 0u) {
+        PsWrDis = (volatile ULONG *)(C->S2rPsWrDis + J813S_T8142_PSWRDIS_OFF);
+        Val = READ_REGISTER_ULONG(PsWrDis);
+        WRITE_REGISTER_ULONG(PsWrDis, Val | J813S_T8142_PSWRDIS_BIT);
+        KeMemoryBarrier();
+    }
 
     Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams, TRUE, FALSE);
     if (Ret != 0)
@@ -1573,10 +1620,10 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
         MmUnmapIoSpace(C->DcpDart.Base, C->DcpDart.Length);
     if (C->Disp0Dart.Base != NULL)
         MmUnmapIoSpace(C->Disp0Dart.Base, C->Disp0Dart.Length);
-    if (C->S2rPs != NULL)
-        MmUnmapIoSpace(C->S2rPs, J813S_T8142_PMGR_PS_LEN);
-    if (C->S2rPwrgate != NULL)
-        MmUnmapIoSpace(C->S2rPwrgate, J813S_T8142_PMGR_PWRGATE_LEN);
+    if (C->S2rPs != NULL && C->S2rPsLen != 0u)
+        MmUnmapIoSpace(C->S2rPs, C->S2rPsLen);
+    if (C->S2rPwrgate != NULL && C->S2rPwrgateLen != 0u)
+        MmUnmapIoSpace(C->S2rPwrgate, C->S2rPwrgateLen);
     if (C->S2rPsWrDis != NULL)
         MmUnmapIoSpace(C->S2rPsWrDis, 0x1000u);
     if (C->Ram != NULL)
@@ -2732,15 +2779,28 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
-        if (Board == &asi_dcp_board_j813 && J813sReadS2rEnableFlag()) {
-            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA,
-                                J813S_T8142_PMGR_PS_LEN, TRUE);
+        if ((Board == &asi_dcp_board_j813 || Board == &asi_dcp_board_j815) &&
+            J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t8142;
+            C->S2rPsLen = J813S_T8142_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T8142_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T8142_PMGR_PS_PA, C->S2rPsLen, TRUE);
             C->S2rPwrgate = J813sMap(J813S_T8142_PMGR_PWRGATE_PA,
-                                     J813S_T8142_PMGR_PWRGATE_LEN, TRUE);
+                                     C->S2rPwrgateLen, TRUE);
             C->S2rPsWrDis = J813sMap(J813S_T8142_PSWRDIS_PAGE_PA,
                                      0x1000u, TRUE);
             if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
                 C->S2rPsWrDis != NULL)
+                C->S2rEnabled = TRUE;
+        } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t6031;
+            C->S2rPsLen = J813S_T6031_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T6031_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T6031_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T6031_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
                 C->S2rEnabled = TRUE;
         }
         C->Asc = J813sMap(
@@ -3237,8 +3297,10 @@ static VOID J813sServiceThread(PVOID Context)
             InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) != 0;
         BOOLEAN Pending =
             InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0;
-        BOOLEAN CursorDirty = !Pending && J813sCursorHasPendingUpdate(Run);
-        BOOLEAN PanelOff = (Run->Owner.panel_on == 0) ? TRUE : FALSE;
+        BOOLEAN PanelOff =
+            (Run->Owner.panel_on == 0 || Run->Suspended) ? TRUE : FALSE;
+        BOOLEAN CursorDirty =
+            !PanelOff && !Pending && J813sCursorHasPendingUpdate(Run);
         BOOLEAN CursorDeferred = FALSE;
         BOOLEAN SkipSleep = FALSE;
         BOOLEAN WaitIndefinite = FALSE;
@@ -3426,7 +3488,8 @@ static VOID J813sServiceThread(PVOID Context)
                 LastPrimNow != 0u && CursorCheckNow >= LastPrimNow &&
                 (CursorCheckNow - LastPrimNow) < CurGraceUs;
 
-            if (Run->Cursor.Ready && Run->Owner.panel_on && Run->External.active &&
+            if (Run->Cursor.Ready && Run->Owner.panel_on && !Run->Suspended &&
+                Run->External.active &&
                 !Run->External.pending && !Run->External.cursor_pending &&
                 !Run->External.event_ready && !Run->External.closed &&
                 !Run->External.closing && !InPiggybackGrace &&
@@ -4220,8 +4283,6 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
 
 static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
 {
-    UNICODE_STRING Path;
-    OBJECT_ATTRIBUTES Attr;
     HANDLE Key = NULL;
     static const PCWSTR Names[5] = {
         L"DcpResumes", L"DcpResumesCold", L"DcpResumeLastState",
@@ -4236,13 +4297,7 @@ static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
     Vals[2] = (ULONG)Run->ResumeLastState;
     Vals[3] = (ULONG)Run->ResumeLastStatus;
     Vals[4] = Run->Session != NULL ? (ULONG)Run->Session->step : 0u;
-    RtlInitUnicodeString(
-        &Path,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters");
-    InitializeObjectAttributes(&Attr, &Path,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_SET_VALUE, &Attr)))
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
     for (ULONG i = 0; i < 5u; i++) {
         UNICODE_STRING Name;
@@ -4268,7 +4323,8 @@ VOID AppleDisplayDirectOwnerSuspend(VOID)
  * then may the DART and ASC pages be read (an SError otherwise). */
 static BOOLEAN J813sDisplayDomainsOn(PDIRECT_SESSION_CONTEXT C)
 {
-    const struct asi_dcp_s2r_layout *L = &asi_dcp_s2r_layout_t8142;
+    const struct asi_dcp_s2r_layout *L =
+        C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
 
     return (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
             0xf0u) != 0u &&

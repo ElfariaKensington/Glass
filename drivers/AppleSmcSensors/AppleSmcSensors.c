@@ -124,6 +124,11 @@ typedef struct _SMCS_CONTEXT {
     volatile LONG AcpiLidOpen;
     volatile LONG AcpiSystemPowerMw;
     volatile LONG AcpiThermalPressure;
+
+    /* Pause 1 s SMC sensor polling while console display is off (Modern Standby DRIPS). */
+    PVOID         DisplayStateHandle;
+    KEVENT        DisplayWakeEvent;
+    volatile LONG DisplayOff;
 } SMCS_CONTEXT, *PSMCS_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SMCS_CONTEXT, SmcsGetContext)
@@ -1076,15 +1081,57 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
     }
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcsGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+SmcsDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PSMCS_CONTEXT ctx = (PSMCS_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSmcsGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+    if (off == 0 && prev != 0)
+        KeSetEvent(&ctx->DisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static VOID
 SmcsPollThreadProc(PVOID StartContext)
 {
     PSMCS_CONTEXT ctx = (PSMCS_CONTEXT)StartContext;
     LARGE_INTEGER interval;
+    PVOID waitObjs[2];
 
     interval.QuadPart = -10000000LL; /* 1000 ms relative */
+    waitObjs[0] = &ctx->StopEvent;
+    waitObjs[1] = &ctx->DisplayWakeEvent;
 
     for (;;) {
+        if (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
+            NTSTATUS st = KeWaitForMultipleObjects(
+                2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            if (st == STATUS_WAIT_0)
+                break;
+            continue;
+        }
         SmcsPollOnce(ctx);
         if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &interval) == STATUS_SUCCESS)
             break;
@@ -1190,10 +1237,12 @@ SmcsEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     /* Do an initial poll before VHF starts so SensorsHid gets real values immediately */
     SmcsPollOnce(ctx);
 
-    status = SmcsCreateVhf(ctx);
-    if (!NT_SUCCESS(status)) {
-        SMCS_LOG(DPFLTR_WARNING_LEVEL, "VHF failed (%08lX); continuing with OpRegion/IOCTL\n",
-                 (ULONG)status);
+    if (ctx->Vhf == NULL) {
+        status = SmcsCreateVhf(ctx);
+        if (!NT_SUCCESS(status)) {
+            SMCS_LOG(DPFLTR_WARNING_LEVEL, "VHF failed (%08lX); continuing with OpRegion/IOCTL\n",
+                     (ULONG)status);
+        }
     }
 
     status = SmcsStartPolling(ctx);
@@ -1219,6 +1268,10 @@ SmcsEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PSMCS_CONTEXT ctx = SmcsGetContext(Device);
 
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     SmcsStopPolling(ctx);
     SmcsDeregisterOpRegion(ctx);
     if (ctx->Vhf != NULL) {
@@ -1258,6 +1311,15 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(device),
+            &kSmcsGuidConsoleDisplayState,
+            SmcsDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle))) {
+        ctx->DisplayStateHandle = NULL;
+    }
 
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StateLock);
     if (!NT_SUCCESS(status))

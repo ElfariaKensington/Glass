@@ -1828,18 +1828,62 @@ AppleSmcGpioThermalPollOnce(
     WdfWaitLockRelease(AppleSmcGpioHwLock);
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcGpioGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+AppleSmcGpioDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSmcGpioGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (off == 0 && prev != 0 && context->ThermalThreadStarted)
+        (VOID)KeSetEvent(&context->ThermalDisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static VOID
 AppleSmcGpioThermalThreadRoutine(
     PVOID StartContext
     )
 {
     PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
+    PVOID waitObjs[2];
+
+    waitObjs[0] = &context->ThermalStopEvent;
+    waitObjs[1] = &context->ThermalDisplayWakeEvent;
 
     for (;;) {
         BOOLEAN hot = FALSE;
         BOOLEAN emergencyShutdown = FALSE;
         LARGE_INTEGER timeout;
         NTSTATUS waitStatus;
+
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) {
+            waitStatus = KeWaitForMultipleObjects(
+                2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            if (waitStatus == STATUS_WAIT_0)
+                break;
+            continue;
+        }
 
         AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown);
         if (emergencyShutdown) {
@@ -1867,9 +1911,24 @@ AppleSmcGpioStartThermalWatchdog(
     if (Context == NULL || Context->ThermalThreadStarted)
         return;
     KeInitializeEvent(&Context->ThermalStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Context->ThermalDisplayWakeEvent, SynchronizationEvent, FALSE);
+    if (Context->DisplayStateHandle == NULL && Context->Device != NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Context->Device),
+                &kSmcGpioGuidConsoleDisplayState,
+                AppleSmcGpioDisplayStateCallback,
+                Context,
+                &Context->DisplayStateHandle))) {
+            Context->DisplayStateHandle = NULL;
+        }
+    }
     status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
                                   AppleSmcGpioThermalThreadRoutine, Context);
     if (!NT_SUCCESS(status)) {
+        if (Context->DisplayStateHandle != NULL) {
+            PoUnregisterPowerSettingCallback(Context->DisplayStateHandle);
+            Context->DisplayStateHandle = NULL;
+        }
         SMCGPIO_LOG(DPFLTR_ERROR_LEVEL, "thermal watchdog thread create failed (%08lX)\n",
                     (ULONG)status);
         return;
@@ -1886,7 +1945,13 @@ AppleSmcGpioStopThermalWatchdog(
     PAPPLE_SMCGPIO_CONTEXT Context
     )
 {
-    if (Context == NULL || !Context->ThermalThreadStarted)
+    if (Context == NULL)
+        return;
+    if (Context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(Context->DisplayStateHandle);
+        Context->DisplayStateHandle = NULL;
+    }
+    if (!Context->ThermalThreadStarted)
         return;
     (VOID)KeSetEvent(&Context->ThermalStopEvent, IO_NO_INCREMENT, FALSE);
     if (Context->ThermalThread != NULL) {

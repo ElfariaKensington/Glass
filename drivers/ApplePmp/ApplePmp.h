@@ -51,12 +51,15 @@ typedef struct _APPLE_PMP_DEVICE_CONTEXT {
     struct apple_pmp_bootargs_result    BootargsRes;
 
     /* Runtime state */
+    PVOID         DisplayStateHandle;
     volatile LONG Stopping;
+    volatile LONG DisplayOff;
     BOOLEAN Started;
     BOOLEAN Running;
     BOOLEAN Ready;
     BOOLEAN Crashed;
     BOOLEAN RetiredAtProbe;
+    BOOLEAN Suspended;
     INT32   RtkitBootStatus;
     INT32   LastError;
     ULONG   TelemetryTickCount;

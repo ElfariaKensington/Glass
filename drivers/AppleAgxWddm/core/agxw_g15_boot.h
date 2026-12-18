@@ -379,6 +379,7 @@ struct agxw_g15_boot_state {
 };
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b);
 int agxw_g15_boot_poll(struct agxw_g17_boot *b);
 int agxw_g15_boot_poll_events(struct agxw_g17_boot *b);
 int agxw_g15_boot_reports_pending(struct agxw_g17_boot *b);

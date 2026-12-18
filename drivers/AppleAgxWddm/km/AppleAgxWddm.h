@@ -5653,6 +5653,7 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderSetDisplayOff(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN DisplayOff);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5773,6 +5774,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
+VOID AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,

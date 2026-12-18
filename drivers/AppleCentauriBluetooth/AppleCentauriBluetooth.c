@@ -24,7 +24,7 @@ typedef struct _BT_DEVICE {
     CEN_BT_HCI Hci;
     UCHAR Address[6];
     UCHAR ResetCompletion[6];
-    BOOLEAN Ready, ChildAdded, Negotiated, Initialized;
+    BOOLEAN Ready, ChildAdded, Negotiated, Initialized, WarmSuspended;
     BOOLEAN Resetting; /* a later Reset: completions of earlier stack commands are stale */
     BOOLEAN RecoveryRequested;
     UINT64 LastActivity;
@@ -568,6 +568,21 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
+    if (b->WarmSuspended && Previous == WdfPowerDeviceD3) {
+        BOOLEAN alive;
+        b->WarmSuspended = FALSE;
+        WdfWaitLockAcquire(b->Bus.Lock, NULL);
+        alive = b->Ready && !b->Bus.Faulted && CenHealthy(&b->Bus);
+        WdfWaitLockRelease(b->Bus.Lock);
+        if (alive) {
+            if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
+            InterlockedExchange(&b->Stopping, 0);
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
+            return STATUS_SUCCESS;
+        }
+        CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (b->ChildAdded) {
         /* D0 after D3 (sleep, hibernation): this firmware load cannot start
          * the function again and the bus has clamped the N1, so touch nothing
@@ -589,9 +604,16 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     BT_DEVICE *b = BtGet(Device); ULONG i; NTSTATUS status;
-    UNREFERENCED_PARAMETER(Target);
     BtStopPumps(b);
     if (b->IoQueue) WdfIoQueueStopSynchronously(b->IoQueue);
+    if (Target == WdfPowerDeviceD3 &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        b->Ready && !b->Bus.Faulted) {
+        /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
+        b->WarmSuspended = TRUE;
+        return STATUS_SUCCESS;
+    }
+    b->WarmSuspended = FALSE;
     WdfWaitLockAcquire(b->Bus.Lock, NULL); b->Ready = FALSE; b->Negotiated = FALSE;
     status = CenStop(&b->Bus); WdfWaitLockRelease(b->Bus.Lock);
     for (i = 0; i < 2; ++i) { if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]); CenFifoClear(&b->Rx[i]); }

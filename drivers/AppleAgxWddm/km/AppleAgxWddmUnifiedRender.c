@@ -613,6 +613,7 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG CdmLinkSyncs;
     volatile LONG G15Recoveries;
     volatile LONG PowerSuspended;
+    volatile LONG DisplayOff;
     /* G15C per-context fault containment (DeviceLock writers): faults
      * reported to dxgkrnl without an adapter reset, and the newest GMMU VA. */
     volatile LONG G15ContextFaults;
@@ -2498,7 +2499,8 @@ static VOID AgxwG17rQueueSmcThermal(AGXW_G17R_STATE *St)
     if (St == NULL || St->SmcPollWorkItem == NULL)
         return;
     if (InterlockedCompareExchange(&St->SmcPollStopping, 0, 0) != 0 ||
-        InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0)
+        InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0 ||
+        InterlockedCompareExchange(&St->DisplayOff, 0, 0) != 0)
         return;
     now = KeQueryInterruptTime();
     last = (ULONGLONG)InterlockedCompareExchange64(&St->LastSmcPoll, 0, 0);
@@ -7341,7 +7343,11 @@ static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
     AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_COLD_RESTART, status, cause,
                    ((ULONGLONG)(KeQueryInterruptTime() - (ULONGLONG)now) / 10u));
     if (NT_SUCCESS(status) && !outstanding)
+    {
+        /* Re-run PMP AGX handshake after S4 cold power loss once ApplePmp resumes. */
+        (VOID)InterlockedExchange(&St->PmpAgxHandshook, 0);
         return STATUS_SUCCESS;
+    }
     /* Work that was still out when the power went can never report its end. */
     AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_STATE);
     AgxwG17rDropOutstanding(St);
@@ -9209,7 +9215,9 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
                           InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0 ||
                           (st->IdleServiceMs != 0u &&
                            InterlockedCompareExchange(&st->Lost, 0, 0) == 0 &&
-                           st->Boot->running && !st->Boot->faulted));
+                           InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
+                           InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0 &&
+                           st->Boot != NULL && st->Boot->running && !st->Boot->faulted));
 }
 
 _Use_decl_annotations_
@@ -9232,13 +9240,14 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         return FALSE;
     if (InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0)
         return TRUE;
+    if (InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0)
+        return FALSE;
     if (InterlockedCompareExchange(&st->JournalUrgent, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->PersistPending, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->RefusalRecordPending, 0, 0) != 0 ||
         InterlockedCompareExchange(&st->RefusalCountPending, 0, 0) != 0)
         return TRUE;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
-        InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 ||
         st->Boot == NULL || !st->Boot->running || st->Boot->faulted)
         return FALSE;
     now = KeQueryInterruptTime();
@@ -9257,7 +9266,8 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter)
         if (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL)
             return TRUE;
     }
-    if (st->IdleServiceMs != 0u)
+    if (st->IdleServiceMs != 0u &&
+        InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0)
     {
         ULONGLONG refTime = lastPoll > lastWork ? lastPoll : lastWork;
         if (now >= refTime && now - refTime >= (ULONGLONG)st->IdleServiceMs * 10000ULL)
@@ -9275,6 +9285,40 @@ BOOLEAN AgxwG17RenderIsPowerSuspended(PAGXW_ADAPTER Adapter)
            InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0;
 }
 
+static VOID AgxwG17rCancelThermalTimer(AGXW_G17R_STATE *St)
+{
+    KIRQL oldIrql;
+    PEX_TIMER coolTimer;
+
+    if (St == NULL)
+        return;
+    KeAcquireSpinLock(&St->ThermalCoolLock, &oldIrql);
+    coolTimer = St->ThermalCoolTimer;
+    if (coolTimer != NULL)
+        (VOID)ExCancelTimer(coolTimer, NULL);
+    KeReleaseSpinLock(&St->ThermalCoolLock, oldIrql);
+    (VOID)KeSetEvent(&St->ThermalCoolEvent, IO_NO_INCREMENT, FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL)
+        return;
+    (VOID)InterlockedExchange(&st->DisplayOff, DisplayOff ? 1 : 0);
+    if (DisplayOff)
+    {
+        AgxwG17rCancelThermalTimer(st);
+        AgxwG17rNotifyPmpBusy(st, FALSE);
+    }
+    else
+    {
+        (VOID)AgxwCompletionArmPoll(Adapter);
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
 {
@@ -9285,6 +9329,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         return STATUS_SUCCESS;
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
         return STATUS_SUCCESS;
+
+    AgxwG17rCancelThermalTimer(st);
 
     /* Drain any in-flight or queued GPU commands cleanly before marking the
      * adapter power-suspended so firmware is idle with effort floor 0. */
@@ -9300,16 +9346,20 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
                 InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
         if (idle)
         {
+            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+            {
+                if (st->Boot->current_effort != 0u)
+                    (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+                (VOID)agxw_g17_boot_poll(st->Boot);
+            }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
-            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
-                st->Boot->current_effort != 0u)
-                (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         if (idle)
         {
             AgxwG17rNotifyPmpBusy(st, FALSE);
+            AgxwCompletionPausePollForSuspend(Adapter);
             return STATUS_SUCCESS;
         }
         {
@@ -9332,6 +9382,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
+        if (idle)
+            AgxwCompletionPausePollForSuspend(Adapter);
         return idle ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
     }
 }
@@ -10368,7 +10420,9 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
 
         if (St->Boot->running && !St->Boot->faulted &&
             (AgxwG17IrqRingHasPending(St->Adapter) ||
+             agxw_g17_boot_reports_need_wake(St->Boot) ||
              (St->IdleServiceMs != 0u &&
+              InterlockedCompareExchange(&St->DisplayOff, 0, 0) == 0 &&
               now >= lastIdle &&
               now - lastIdle >= (ULONGLONG)St->IdleServiceMs * 10000u)))
         {
@@ -10754,7 +10808,9 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
                  * signal the teardown wakeup between lookup and ExSetTimer. */
                 KeAcquireSpinLock(&st->ThermalCoolLock, &oldIrql);
                 coolTimer = st->ThermalCoolTimer;
-                armed = (coolTimer != NULL);
+                armed = (coolTimer != NULL &&
+                         InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
+                         InterlockedCompareExchange(&st->DisplayOff, 0, 0) == 0);
                 if (armed)
                 {
                     (VOID)KeResetEvent(&st->ThermalCoolEvent);
@@ -10787,12 +10843,16 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
      * job entered a no-IRQ phase, shorten the timer to 250 us. When fences
      * drain to zero, let the armed 250 ms watchdog stay quiet without churning
      * ExCancelTimer/ExSetTimer per frame. */
-    if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
-        (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
-    if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
-        (VOID)AgxwCompletionArmFastPoll(Adapter);
-    else if (AgxwG17RenderNeedsFastPoll(Adapter))
-        (VOID)AgxwCompletionArmPoll(Adapter);
+    if (!AgxwG17RenderIsPowerSuspended(Adapter) &&
+        InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+    {
+        if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
+            (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
+        if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
+            (VOID)AgxwCompletionArmFastPoll(Adapter);
+        else if (AgxwG17RenderNeedsFastPoll(Adapter))
+            (VOID)AgxwCompletionArmPoll(Adapter);
+    }
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
      * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit. */
     AgxwG17RenderFlushJournalDeferred(Adapter);

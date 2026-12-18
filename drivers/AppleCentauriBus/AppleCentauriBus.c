@@ -18,7 +18,8 @@ typedef struct _BUS_CONTEXT {
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
     volatile LONG RecoveryRequested; /* one owner restart per start */
-    BOOLEAN Suspended; /* D3 after a READY start: the N1 is clamped, D0 must reload */
+    BOOLEAN Suspended; /* D3 hibernate: the N1 is clamped, D0 must reload */
+    BOOLEAN WarmSuspended; /* D3 warm S0ix: N1 kept alive; D0 verifies hardware liveness */
     WDFWORKITEM ResumeWork;
 } BUS_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUS_CONTEXT,BusContext)
@@ -569,6 +570,13 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
  * which re-runs prepare (relink included, S7) and enumerates both radios
  * again. The restart is queued from a work item (S6) and does not count
  * against the crash-recovery budget (S5). */
+static BOOLEAN BusHardwarePowerLost(BUS_CONTEXT *b) {
+    uint32_t vidDid=0u,cmd=0u,stage=0u;
+    if(ReadPcie(b,CEN_ECAM,0,0,4,&vidDid)!=0 || (vidDid&0xffffu)!=0x106bu)return TRUE;
+    if(ReadPcie(b,CEN_ECAM,0,4,2,&cmd)!=0 || (cmd&0x6u)!=0x6u)return TRUE;
+    if(ReadCore(b,CEN_BAR,0,0x8000,&stage)!=0 || stage==0u || stage==0xffffffffu)return TRUE;
+    return FALSE;
+}
 static VOID BusResumeRestart(WDFWORKITEM Item) {
     BUS_CONTEXT *b=BusContext(WdfWorkItemGetParentObject(Item));
     BusMark(b,0x13,STATUS_SUCCESS);
@@ -576,8 +584,20 @@ static VOID BusResumeRestart(WDFWORKITEM Item) {
 }
 NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     BUS_CONTEXT *b=BusContext(Device);
+    BOOLEAN needReload=FALSE;
     if(b->Suspended) {
-        b->Suspended=FALSE;
+        b->Suspended=FALSE;b->WarmSuspended=FALSE;needReload=TRUE;
+    } else if(b->WarmSuspended) {
+        b->WarmSuspended=FALSE;
+        WdfWaitLockAcquire(b->Lock,NULL);
+        needReload=BusHardwarePowerLost(b);
+        WdfWaitLockRelease(b->Lock);
+        if(!needReload) {
+            BusMark(b,0x15,(NTSTATUS)Previous);
+            return STATUS_SUCCESS;
+        }
+    }
+    if(needReload) {
         /* No new leases and no consumer recovery calls on this load. */
         WdfWaitLockAcquire(b->Lock,NULL);b->Provider.Closing=TRUE;WdfWaitLockRelease(b->Lock);
         if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
@@ -594,11 +614,16 @@ NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     if(Target==WdfPowerDeviceD3Final) {
         b->Closing=TRUE;
     } else if(b->ResourcesHeld && !b->Closing && b->Provider.OwnerHeld && b->Provider.Core.phase==CEN_READY) {
-        WdfWaitLockAcquire(b->Lock,NULL);
-        status=Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
-        WdfWaitLockRelease(b->Lock);
-        /* S9: a failed clamp still reloads on D0; release retries the drain. */
-        b->Suspended=TRUE;BusMark(b,0x12,status);
+        if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate) {
+            WdfWaitLockAcquire(b->Lock,NULL);
+            status=Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+            WdfWaitLockRelease(b->Lock);
+            /* S9: a failed clamp still reloads on D0; release retries the drain. */
+            b->Suspended=TRUE;b->WarmSuspended=FALSE;BusMark(b,0x12,status);
+        } else {
+            /* Warm S0ix / Modern Standby: keep N1 alive; BusD0Entry probes liveness. */
+            b->WarmSuspended=TRUE;BusMark(b,0x16,STATUS_SUCCESS);
+        }
     }
     return STATUS_SUCCESS;
 }

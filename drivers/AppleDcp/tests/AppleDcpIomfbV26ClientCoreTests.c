@@ -747,6 +747,23 @@ static void test_s2r_sequence(void)
     CHECK(asi_dcp_s2r_layout_t8142.dcp_streams == ((1u << 23) | (1u << 24)));
     CHECK(asi_dcp_s2r_layout_t8142.disp_streams == ((1u << 0) | (1u << 16)));
     CHECK(asi_dcp_s2r_layout_t8142.pmc_dcp == 0u && asi_dcp_s2r_layout_t8142.no_secure_port == 1u);
+    CHECK(asi_dcp_s2r_layout_t8142.fe_first == 0u);
+    CHECK(asi_dcp_s2r_layout_t8142.has_ps_wr_dis == 1u);
+
+    /* Verify T6031 (J516c) S2R power layout matches Linux dcp_s2r_t6031 & t6031-dcp.dtsi:
+     * FM-DISP-1: disp_cpu=0x2a0, disp_fe=0x298, disp_sys=0x200, ret_ff=0xa1c, ret_mem=0xa40
+     * FM-DISP-2: fe_first=1 (DISP_FE is leaf child of DISP_CPU), has_ps_wr_dis=0
+     * dcp_streams=BIT(5), disp_streams=BIT(0)|BIT(4). */
+    CHECK(asi_dcp_s2r_layout_t6031.disp_cpu == 0x2a0u);
+    CHECK(asi_dcp_s2r_layout_t6031.disp_fe == 0x298u);
+    CHECK(asi_dcp_s2r_layout_t6031.disp_sys == 0x200u);
+    CHECK(asi_dcp_s2r_layout_t6031.ret_ff == 0xa1cu);
+    CHECK(asi_dcp_s2r_layout_t6031.ret_mem == 0xa40u);
+    CHECK(asi_dcp_s2r_layout_t6031.dcp_streams == (1u << 5));
+    CHECK(asi_dcp_s2r_layout_t6031.disp_streams == ((1u << 0) | (1u << 4)));
+    CHECK(asi_dcp_s2r_layout_t6031.pmc_dcp == 0u && asi_dcp_s2r_layout_t6031.no_secure_port == 1u);
+    CHECK(asi_dcp_s2r_layout_t6031.fe_first == 1u);
+    CHECK(asi_dcp_s2r_layout_t6031.has_ps_wr_dis == 0u);
 }
 
 int main(void)

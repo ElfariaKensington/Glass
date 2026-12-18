@@ -2988,6 +2988,7 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter)
     p->job = NULL;
     p->table_count = 0;
     AgxwG17HeldRelease(p);
+    p->boot.g15 = NULL;
     if (AgxwG17SessionLowerRoot(p))
     {
         AgxwG17SessionOps(p, &bound);

@@ -892,6 +892,28 @@ void apple_pmp_report_tick_30ms(struct apple_pmp_report *rep)
     }
 }
 
+void apple_pmp_report_quiesce_floors(struct apple_pmp_report *rep)
+{
+    if (rep == NULL || rep->crashed || !rep->has_ptd)
+        return;
+
+    rep->gpu_busy = false;
+    rep->demand_streak = 0u;
+    rep->hold_ticks = 0u;
+    rep->floor_confirm_pending = false;
+    rep->floor_confirm_ticks = 0u;
+
+    if (rep->agx_has_dvfs && rep->agx_dvfs_raised) {
+        ptd_write64(rep, rep->agx_dvfs_entry, APPLE_PMP_FLOOR_VALID);
+        rep->agx_dvfs_word = APPLE_PMP_FLOOR_VALID;
+        rep->agx_dvfs_raised = false;
+    }
+    if (rep->floor_admitted && rep->floor_raised) {
+        write_floor_word(rep, APPLE_PMP_FLOOR_VALID);
+        rep->floor_raised = false;
+    }
+}
+
 void apple_pmp_report_shutdown(struct apple_pmp_report *rep,
                                struct apple_pmp_protocol *proto)
 {

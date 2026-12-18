@@ -288,9 +288,12 @@ struct asi_dcp_s2r_layout {
     uint32_t disp_streams;
     uint8_t pmc_dcp;
     uint8_t no_secure_port;
+    uint8_t fe_first;       /* 1 on T6031 (DISP_FE is child of DISP_CPU) */
+    uint8_t has_ps_wr_dis;  /* 1 on T8142 (shared ps-wr-dis bit 6), 0 on T6031 */
 };
 
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031;
 
 /*
  * Firmware-driven DCP S2R power transition (Linux PR 1941 dcp_s2r_run).

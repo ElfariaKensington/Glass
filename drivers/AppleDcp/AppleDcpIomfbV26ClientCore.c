@@ -1445,6 +1445,22 @@ const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142 = {
     .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 16),
     .pmc_dcp = 0u,
     .no_secure_port = 1u,
+    .fe_first = 0u,
+    .has_ps_wr_dis = 1u,
+};
+
+const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
+    .disp_cpu = 0x2a0u,
+    .disp_fe = 0x298u,
+    .disp_sys = 0x200u,
+    .ret_ff = 0xa1cu,
+    .ret_mem = 0xa40u,
+    .dcp_streams = (UINT32_C(1) << 5),
+    .disp_streams = (UINT32_C(1) << 0) | (UINT32_C(1) << 4),
+    .pmc_dcp = 0u,
+    .no_secure_port = 1u,
+    .fe_first = 1u,
+    .has_ps_wr_dis = 0u,
 };
 
 int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,
