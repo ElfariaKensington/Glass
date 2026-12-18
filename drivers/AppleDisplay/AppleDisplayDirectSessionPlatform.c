@@ -57,9 +57,9 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     BOOLEAN S2rEnabled;
     LONG S2rSavedIrqArmed;
     const struct asi_dcp_s2r_layout *S2rLayout;
-    PUCHAR S2rPs;        /* T8142: 0x380700000+0x14000; T6031: 0x292280000+0xc000 */
+    PUCHAR S2rPs;        /* T8142: 0x380700000+0x14000; T6030: 0x350700000+0x14000; T6031: 0x292280000+0xc000 */
     SIZE_T S2rPsLen;
-    PUCHAR S2rPwrgate;   /* T8142: 0x380724000+0x2000; T6031: 0x292290000+0x4000 */
+    PUCHAR S2rPwrgate;   /* T8142: 0x380724000+0x2000; T6030: 0x350724000+0x1000; T6031: 0x292290000+0x4000 */
     SIZE_T S2rPwrgateLen;
     PUCHAR S2rPsWrDis;   /* T8142 only: 0x380717000+0x1000 (+0xfdc bit 6) */
     uint32_t S2rCpuPsOff;
@@ -1135,6 +1135,11 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_T8142_PSWRDIS_OFF      0xfdcu
 #define J813S_T8142_PSWRDIS_BIT      (1u << 6)
 
+#define J813S_T6030_PMGR_PS_PA       UINT64_C(0x350700000)
+#define J813S_T6030_PMGR_PS_LEN      0x14000u
+#define J813S_T6030_PMGR_PWRGATE_PA  UINT64_C(0x350724000)
+#define J813S_T6030_PMGR_PWRGATE_LEN 0x1000u
+
 #define J813S_T6031_PMGR_PS_PA       UINT64_C(0x292280000)
 #define J813S_T6031_PMGR_PS_LEN      0xc000u
 #define J813S_T6031_PMGR_PWRGATE_PA  UINT64_C(0x292290000)
@@ -1188,7 +1193,7 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
     ULONG Bytes = 0;
     NTSTATUS Status;
 
-    /* Default ON for supported boards with verified S2R layouts (T8142/T6031);
+    /* Default ON for supported boards with verified S2R layouts (T8142/T6030/T6031);
      * explicit DcpS2rEnable = 0 in Parameters acts as a kill-switch. */
     Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
     if (!NT_SUCCESS(Status))
@@ -2828,6 +2833,16 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
                                      0x1000u, TRUE);
             if (C->S2rPs != NULL && C->S2rPwrgate != NULL &&
                 C->S2rPsWrDis != NULL)
+                C->S2rEnabled = TRUE;
+        } else if (Board == &asi_dcp_board_j514s && J813sReadS2rEnableFlag()) {
+            C->S2rLayout = &asi_dcp_s2r_layout_t6030;
+            C->S2rPsLen = J813S_T6030_PMGR_PS_LEN;
+            C->S2rPwrgateLen = J813S_T6030_PMGR_PWRGATE_LEN;
+            C->S2rPs = J813sMap(J813S_T6030_PMGR_PS_PA, C->S2rPsLen, TRUE);
+            C->S2rPwrgate = J813sMap(J813S_T6030_PMGR_PWRGATE_PA,
+                                     C->S2rPwrgateLen, TRUE);
+            C->S2rPsWrDis = NULL;
+            if (C->S2rPs != NULL && C->S2rPwrgate != NULL)
                 C->S2rEnabled = TRUE;
         } else if (Board == &asi_dcp_board_j516c && J813sReadS2rEnableFlag()) {
             C->S2rLayout = &asi_dcp_s2r_layout_t6031;
