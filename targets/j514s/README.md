@@ -6,7 +6,7 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 ## Status
 
 ✅ works on hardware · 🟡 partial · ❌ not yet (the same legend as the
-[top-level README](../../README.md#hardware-compatibility)).
+[top-level README](../../README.md#hardware-support)).
 
 | Subsystem | State |
 |---|---|
