@@ -1556,14 +1556,15 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x09cu, top100);
             s->pstate_cap = top100;
             put32u(g, 0x7f0u, 1u);
-            /* Raise 3D (DM1, 0x99c) and TA (DM0, 0x9a0) progress_check_interval on G15S
-             * (14-core GPU) from 40 ms / 10 ms (80 ms / 20 ms 2-tick kill) to 1500 ms /
-             * 1000 ms (3.0 s / 2.0 s 2-tick kill) so heavy CAD / SolidWorks assemblies
-             * are not prematurely killed by TimeoutMsg (0x70/0x71) while genuine hangs
-             * still trigger Phase 1 in-place recovery well inside 17.6 s 0x9d0/0x9dc
-             * and 30 s NEXT_RENDER_TIMEOUT_US. */
-            put32u(g, 0x99cu, is_g15s ? 1500u : 40u);
-            put32u(g, 0x9a0u, is_g15s ? 1000u : 10u);
+            /* Raise 3D (DM1, 0x99c) and TA (DM0, 0x9a0) progress_check_interval on both
+             * G15C and G15S from 40 ms / 10 ms (80 ms / 20 ms 2-tick kill) to 1500 ms /
+             * 1000 ms (3.0 s / 2.0 s 2-tick kill) so heavy ray-traced / CAD frames
+             * (e.g. GTA VI 640x368 RT/volumetric passes ~81-87 ms and 768x768 shadow TA
+             * passes ~22 ms) are not prematurely killed by TimeoutMsg (0x70/0x71) while
+             * genuine hangs still trigger Phase 1 in-place recovery well inside 17.6 s
+             * 0x9d0/0x9dc and 30 s NEXT_RENDER_TIMEOUT_US. */
+            put32u(g, 0x99cu, 1500u);
+            put32u(g, 0x9a0u, 1000u);
             /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
              * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
              * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
@@ -1802,8 +1803,8 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x090u, top100);
             put32u(g, 0x09cu, top100);
             s->pstate_cap = top100;
-            put32u(g, 0x99cu, 40u);
-            put32u(g, 0x9a0u, 10u);
+            put32u(g, 0x99cu, 1500u);
+            put32u(g, 0x9a0u, 1000u);
             put32u(g, 0x9a4u, 1500u);
             put32u(g, 0x9bcu, 40u);
             put32u(g, 0x9c0u, 2u);

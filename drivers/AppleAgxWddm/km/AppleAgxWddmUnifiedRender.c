@@ -7555,11 +7555,16 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
             agxw_g14_v27_2_job_set_barriers_ctx(Vm->Job, Fence, ContextId, Header->vdm_barrier,
                                                 Header->cdm_barrier);
     }
-    else if (St->Boot != NULL && St->Boot->config.is_g15c && !crossSlotBarrier && Header != NULL)
+    else if (St->Boot != NULL && St->Boot->config.is_g15c)
     {
-        agxw_g15_job_set_barriers_ctx(Vm->Job, Fence,
-                                      ((uint64_t)ContextGen << 32) | (uint64_t)ContextId,
-                                      Header->vdm_barrier, Header->cdm_barrier);
+        if (Header != NULL)
+        {
+            agxw_g15_job_set_barriers_ctx(Vm->Job, Fence,
+                                          ((uint64_t)ContextGen << 32) | (uint64_t)ContextId,
+                                          Header->vdm_barrier, Header->cdm_barrier);
+        }
+        if (crossSlotBarrier)
+            agxw_g15_job_set_cross_slot_barrier(Vm->Job);
     }
     else if (!compute && !crossSlotBarrier && Header != NULL)
     {
