@@ -410,9 +410,16 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
 
-    UNREFERENCED_PARAMETER(PreviousState);
     if (adapter->IsT8152) {
         AppleAopT8152D0Entry(adapter);
+    } else if (PreviousState == WdfPowerDeviceD3 && adapter != NULL &&
+               adapter->HardwareReady &&
+               adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
+        /* On S4/D3 cold resume, re-run AOP bring-up so mic & audio endpoints recover
+         * cleanly while keeping all speaker safety clamps intact. */
+        WdfWaitLockAcquire(adapter->TransportLock, NULL);
+        (VOID)AppleAopBringUp(adapter);
+        WdfWaitLockRelease(adapter->TransportLock);
     }
     return STATUS_SUCCESS;
 }

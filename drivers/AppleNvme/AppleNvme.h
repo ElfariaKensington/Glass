@@ -7,6 +7,7 @@
 
 #include "AppleNvmeBlockCore.h"
 #include "AppleNvmeControllerCore.h"
+#include "AppleNvmeHibernateCore.h"
 #include "AppleNvmePrpCore.h"
 #include "AppleNvmeScsiPolicyCore.h"
 #include "AppleNvmeTelemetry.h"
@@ -170,6 +171,21 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     BOOLEAN CrashDumpMode;
     UCHAR DumpMode;
+    /*
+     * Hibernation (S4), opt-in through the "hiber=1" DriverParameter token.
+     * HiberOptIn: the live copy may quiesce for S4 and hands DumpContext to its
+     * dump copies; a dump copy accepts DumpMode HIBER/RESUME.
+     * HibernateQuiesced: a Hibernate D3 stopped only the NVMe front end (RTKit,
+     * ASC and SART stay live for the hiber copy); the next D0 or
+     * ScsiRestartAdapter decides between an in-place restart and a full start.
+     */
+    BOOLEAN HiberOptIn;
+    BOOLEAN HibernateQuiesced;
+    UCHAR DumpFenceSource;
+    ULONG HibernateQuiesceCount;
+    ULONG HibernateRestartInPlaceCount;
+    ULONG HibernateFullStartCount;
+    struct ntasi_apple_nvme_dump_context DumpContext;
     /*
      * HwPassiveInitialize was entered, i.e. bring-up actually ran.
      *

@@ -559,16 +559,27 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     Unmap(b);WdfObjectDereference(Device);BusMark(b,0x24,STATUS_SUCCESS);return STATUS_SUCCESS;
 }
 NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
-    BUS_CONTEXT *b=BusContext(Device);UNREFERENCED_PARAMETER(Previous);
+    BUS_CONTEXT *b=BusContext(Device);
+    if(Previous==WdfPowerDeviceD3 && b->ResourcesHeld && !b->Closing) {
+        BusMark(b,0x11,(NTSTATUS)Previous);
+        /* Re-establish N1 PCIe link after cold S4/D3 power loss and reboot firmware if needed. */
+        if(b->Provider.Core.phase!=CEN_READY && b->Firmware!=NULL && b->FirmwareLength!=0) {
+            UINT64 x[4]={N1_RELINK_CALL,0,1,0}; Hvc(x);
+            (VOID)CenPlatformProviderBoot(&b->Provider,b->Firmware,b->FirmwareLength);
+        }
+    }
     return !b->Closing && b->Provider.Core.phase==CEN_READY?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     BUS_CONTEXT *b=BusContext(Device);
     BusMark(b,0x10,(NTSTATUS)Target);
-    /* A PnP stop or restart leaves D0 for D3 (not D3Final) before release;
-     * failing it left the device needing a reboot. Release does the teardown;
-     * the device is not re-entered without a new prepare. */
-    if(Target!=WdfPowerDeviceD3Final)b->Closing=TRUE;
+    /* Only mark Closing on final device removal (D3Final); sleep/hibernate D3
+     * must allow clean D0Entry resume without locking out Wi-Fi and Bluetooth. */
+    if(Target==WdfPowerDeviceD3Final) {
+        b->Closing=TRUE;
+    } else if(Target==WdfPowerDeviceD3 && b->Provider.OwnerHeld) {
+        (VOID)CenPlatformProviderStop(&b->Provider);
+    }
     return STATUS_SUCCESS;
 }
 NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {

@@ -568,15 +568,19 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
-    UNREFERENCED_PARAMETER(Previous);
-    if (b->ChildAdded) return STATUS_NOT_SUPPORTED; /* Reinit/resume is unqualified. */
+    BOOLEAN resuming = (b->ChildAdded && Previous == WdfPowerDeviceD3) ? TRUE : FALSE;
+    if (b->ChildAdded && !resuming) return STATUS_NOT_SUPPORTED;
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     status = CenStart(&b->Bus);
     if (NT_SUCCESS(status)) status = BtOpenRings(b);
     b->Ready = NT_SUCCESS(status);
     WdfWaitLockRelease(b->Bus.Lock);
     if (!NT_SUCCESS(status)) return status;
-    status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
+    if (!resuming) {
+        status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
+    } else if (b->IoQueue) {
+        WdfIoQueueStart(b->IoQueue);
+    }
     InterlockedExchange(&b->Stopping, 0);
     WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2)); return STATUS_SUCCESS;
 }

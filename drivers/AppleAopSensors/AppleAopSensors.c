@@ -2484,6 +2484,48 @@ static NTSTATUS AopEvtPrepareHardware(
     return status;
 }
 
+static NTSTATUS AopEvtD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+
+    UNREFERENCED_PARAMETER(TargetState);
+
+    InterlockedExchange(&dev->Stopping, 1);
+    KeSetEvent(&dev->StopEvent, IO_NO_INCREMENT, FALSE);
+    if (dev->PollThread) {
+        KeWaitForSingleObject(dev->PollThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(dev->PollThread);
+        dev->PollThread = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopEvtD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+    HANDLE hThread = NULL;
+    NTSTATUS status;
+
+    if (PreviousState == WdfPowerDeviceD3 && dev->PollThread == NULL &&
+        dev->AscBase != NULL) {
+        KeResetEvent(&dev->StopEvent);
+        InterlockedExchange(&dev->Stopping, 0);
+        status = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                      AopPollThreadRoutine, dev);
+        if (NT_SUCCESS(status)) {
+            status = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType,
+                                               KernelMode, (PVOID *)&dev->PollThread, NULL);
+            ZwClose(hThread);
+        }
+        return status;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AopEvtReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated)
@@ -2545,6 +2587,8 @@ static NTSTATUS AopEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = AopEvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = AopEvtReleaseHardware;
+    pnp.EvtDeviceD0Entry = AopEvtD0Entry;
+    pnp.EvtDeviceD0Exit = AopEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, AOP_DEVICE_CONTEXT);
