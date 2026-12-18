@@ -54,7 +54,8 @@ static VOID AgxwTraceCreateContext(
         BOOLEAN kernel_shape =
             Args != NULL &&
             (Args->Flags.SystemContext || Args->Flags.GdiContext ||
-             (Args->Flags.Value == 0u &&
+             ((Args->Flags.Value &
+               ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) == 0u &&
               Args->pPrivateDriverData == NULL &&
               Args->PrivateDriverDataSize == 0u));
 
@@ -436,19 +437,20 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
                                pCreateContext);
         return STATUS_SUCCESS;
     }
-    /* Dxgkrnl creates one NULL-private scheduling context on each ordinary
-     * render device before any UMD exists (observed on system-process-owned
-     * devices, and required on app-owned devices for the same lazily
-     * created kernel bookkeeping -- see the UpdateGpuVA companion note
-     * above). Applying a display topology creates the same lightweight
-     * context on its dedicated GdiDevice. WDDM 2 can combine GdiContext with
-     * VirtualAddressing; both bits describe the same kernel-owned lightweight
-     * context and neither supplies the private ABI required by a user queue.
-     * Admit the exact zero-flag ordinary shape or a GDI shape containing only
-     * those two documented bits; user contexts still require the versioned
-     * private ABI and VirtualAddressing-only flag below. */
+    /* Dxgkrnl creates NULL-private scheduling contexts on ordinary render
+     * devices without a UMD (observed on system-process-owned devices,
+     * app-owned bookkeeping, and indirect-display render companions).
+     * Applying a display topology creates the same lightweight context on
+     * its dedicated GdiDevice. WDDM 2 sets VirtualAddressing on these
+     * kernel-owned lightweight contexts just as it does on SystemContext
+     * and GdiContext, and none supplies the private ABI required by a user
+     * queue. Admit the exact ordinary zero/VirtualAddressing shape or a GDI
+     * shape containing only those two documented bits; user contexts still
+     * require the versioned private ABI and VirtualAddressing-only flag
+     * below. */
     if (!device->SystemDevice &&
-        (pCreateContext->Flags.Value == 0u ||
+        ((pCreateContext->Flags.Value &
+          ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) == 0u ||
          (device->GdiDevice && pCreateContext->Flags.GdiContext &&
           (pCreateContext->Flags.Value &
            ~AGXW_CONTEXT_GDI_ALLOWED_FLAGS) == 0u)) &&
