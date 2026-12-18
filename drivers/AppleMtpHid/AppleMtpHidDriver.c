@@ -3779,6 +3779,66 @@ AppleMtpEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kMtpGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleMtpDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_MTP_DEVICE_CONTEXT context = (PAPPLE_MTP_DEVICE_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kMtpGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (context->OperationTimer == NULL)
+        return STATUS_SUCCESS;
+
+    /* Pause the 100 ms periodic watchdog while display is off while keeping
+     * HID keyboard/trackpad interrupts active so input wakes cleanly. */
+    if (off != 0) {
+        (void)WdfTimerStop(context->OperationTimer, FALSE);
+    } else if (prev != 0 &&
+               InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        WdfTimerStart(
+            context->OperationTimer,
+            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AppleMtpRegisterDisplayStateCallback(
+    WDFDEVICE Device,
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->DisplayStateHandle != NULL)
+        return;
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kMtpGuidConsoleDisplayState,
+            AppleMtpDisplayStateCallback,
+            Context,
+            &Context->DisplayStateHandle))) {
+        Context->DisplayStateHandle = NULL;
+    }
+}
+
 NTSTATUS
 AppleMtpEvtPrepareHardware(
     WDFDEVICE Device,
@@ -3877,6 +3937,7 @@ AppleMtpEvtPrepareHardware(
         MTP_LOG(DPFLTR_INFO_LEVEL,
                 "prepared T8152 SCM-over-RTKit transport mboxOff=0x%lx tx=%lu rx=%lu\n",
                 mboxOff, context->ScmTxRingMmio.Length, context->ScmRxRingMmio.Length);
+        AppleMtpRegisterDisplayStateCallback(Device, context);
         return STATUS_SUCCESS;
     }
     if ((memoryIndex != 3U && memoryIndex != 4U) ||
@@ -3894,6 +3955,7 @@ AppleMtpEvtPrepareHardware(
     context->Data = mapped[2];
     if (memoryIndex == 4U)
         context->FirmwareStaging = mapped[3];
+    AppleMtpRegisterDisplayStateCallback(Device, context);
     return STATUS_SUCCESS;
 
 Exit:
@@ -3929,6 +3991,10 @@ AppleMtpEvtReleaseHardware(
     ULONG index;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     context->KblRepeatDir = 0;
@@ -4158,9 +4224,11 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
         AppleMtpDrainRx(context);
         InterlockedExchange(&context->Active, 1);
         AppleMtpDrainRx(context);
-        WdfTimerStart(
-            context->OperationTimer,
-            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+            WdfTimerStart(
+                context->OperationTimer,
+                WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        }
         WdfWorkItemEnqueue(context->EndpointWorkItem);
         return STATUS_SUCCESS;
     }
@@ -4186,9 +4254,11 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
-    WdfTimerStart(
-        context->OperationTimer,
-        WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+        WdfTimerStart(
+            context->OperationTimer,
+            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    }
     WdfWorkItemEnqueue(context->EndpointWorkItem);
     return STATUS_SUCCESS;
 }

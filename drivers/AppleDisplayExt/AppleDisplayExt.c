@@ -209,7 +209,10 @@ typedef struct _DISPEXT_CONTEXT {
     PKTHREAD WorkerThread;
     KEVENT   StopEvent;
     KEVENT   ReconnectEvent;
+    KEVENT   DisplayWakeEvent;
     volatile LONG Stopping;
+    volatile LONG DisplayOff;
+    PVOID    DisplayStateHandle;
     BOOLEAN  ParkedForSleep;      /* D0Exit to D3 stopped the worker; D0Entry restarts it */
     BOOLEAN  ParkedForHibernate;  /* D0Exit observed PowerActionHibernate */
 
@@ -2729,6 +2732,35 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kDispExtGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS DispExtDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LONG Off;
+    LONG Prev;
+
+    if (Ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kDispExtGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    Off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    Prev = InterlockedExchange(&Ctx->DisplayOff, Off);
+    if (Off == 0 && Prev != 0 && InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {
+        KeSetEvent(&Ctx->DisplayWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
@@ -2743,13 +2775,25 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 
     while (!InterlockedCompareExchange(&Ctx->Stopping, 0, 0)) {
         LARGE_INTEGER Timeout;
+        PLARGE_INTEGER TimeoutPtr;
         NTSTATUS WaitSt;
-        PVOID Events[2] = { &Ctx->StopEvent, &Ctx->ReconnectEvent };
+        PVOID Events[3] = { &Ctx->StopEvent, &Ctx->ReconnectEvent, &Ctx->DisplayWakeEvent };
+        BOOLEAN DispOff = (InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0);
 
-        Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
-        WaitSt = KeWaitForMultipleObjects(2, Events, WaitAny, Executive, KernelMode, FALSE, &Timeout, NULL);
+        if (DispOff) {
+            /* Zero timer wakeups during Modern Standby; wake on DisplayOn, Reconnect, or Stop. */
+            TimeoutPtr = NULL;
+        } else {
+            Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
+            TimeoutPtr = &Timeout;
+        }
+        WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, TimeoutPtr, NULL);
         if (WaitSt == STATUS_WAIT_0) {
             break;
+        }
+        if (WaitSt == STATUS_WAIT_2) {
+            HotplugTick = 5u; /* immediate hotplug re-check on DisplayOn */
+            continue;
         }
 
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
@@ -3501,6 +3545,17 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
         }
     }
 
+    if (Ctx->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kDispExtGuidConsoleDisplayState,
+                DispExtDisplayStateCallback,
+                Ctx,
+                &Ctx->DisplayStateHandle))) {
+            Ctx->DisplayStateHandle = NULL;
+        }
+    }
+
     return DispExtStartWorker(Ctx);
 }
 
@@ -3511,6 +3566,10 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (Ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(Ctx->DisplayStateHandle);
+        Ctx->DisplayStateHandle = NULL;
+    }
     DispExtStopWorker(Ctx);
     DispExtUnmapHardware(Ctx);
     Ctx->ParkedForSleep = FALSE;
@@ -3562,6 +3621,7 @@ static NTSTATUS DispExtEvtDeviceAdd(
     KeInitializeMutex(&Ctx->Lock, 0u);
     KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);
 
     Ctx->PortIndex = 0u;
     Ctx->LinkRateEnum = ASI_DCPDPTX_LINK_RATE_HBR2;

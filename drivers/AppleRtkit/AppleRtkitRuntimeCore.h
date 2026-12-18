@@ -143,6 +143,10 @@ enum ntasi_rtkit_boot_mode {
  * coprocessors such as PMP may immediately send EP 0x20 RPCs before or
  * interleaved with the AP ACK, which the caller's service loop handles. */
 #define NTASI_RTKIT_COMPAT_SKIP_AP_POWER_WAIT 0x20u
+/* Echo OSLog counter messages (EP 8, type 2) back to the coprocessor as macOS
+ * and Linux (apple_rtkit_set_oslog_echo) do: DCP after an S2R warm restart
+ * holds its log counter and refuses AP_PWR_STATE(IDLE) until echoed. */
+#define NTASI_RTKIT_COMPAT_OSLOG_ECHO 0x40u
 #define NTASI_RTKIT_COMPAT_LINUX_DCP_T8142                                  \
     (NTASI_RTKIT_COMPAT_LINUX_BUFFERS | NTASI_RTKIT_COMPAT_OSLOG_SILENT |   \
      NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM | NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)
@@ -421,10 +425,42 @@ int ntasi_rtkit_runtime_sleep(struct ntasi_rtkit_runtime *runtime);
  * which interleave with the AP/IOP power acknowledgements. */
 int ntasi_rtkit_runtime_sleep_drain_application(
     struct ntasi_rtkit_runtime *runtime);
+/* Callback invoked for application-endpoint messages that interleave with
+ * bounded AP/IOP power transitions so firmware RPCs are answered rather than
+ * silently dropped. */
+typedef void (*ntasi_rtkit_app_message_fn)(
+    void *opaque, const struct ntasi_asc_message *message);
+
 /* S2R idle (AP_PWR_STATE=0x201 then IOP_PWR_STATE=0x201, Linux apple_rtkit_idle_with). */
 int ntasi_rtkit_runtime_idle(struct ntasi_rtkit_runtime *runtime);
+/* Wall-clock bounded S2R idle; returns ERR_TIMEOUT once now_us(opaque) >= deadline_us. */
+int ntasi_rtkit_runtime_idle_bounded(struct ntasi_rtkit_runtime *runtime,
+                                     uint64_t (*now_us)(void *opaque),
+                                     void *now_opaque,
+                                     uint64_t deadline_us);
+/* Wall-clock bounded S2R idle with an optional handler for interleaved
+ * application-endpoint messages (e.g. DCP callbacks). */
+int ntasi_rtkit_runtime_idle_with_handler(struct ntasi_rtkit_runtime *runtime,
+                                          uint64_t (*now_us)(void *opaque),
+                                          void *now_opaque,
+                                          uint64_t deadline_us,
+                                          ntasi_rtkit_app_message_fn on_app,
+                                          void *app_opaque);
+/* Undo a refused AP idle by restoring AP_PWR_STATE=ON while the IOP is still
+ * running (Linux dcp_s2r_idle_undo -> apple_rtkit_ap_power(rtk, true)). */
+int ntasi_rtkit_runtime_ap_power_on_bounded(struct ntasi_rtkit_runtime *runtime,
+                                            uint64_t (*now_us)(void *opaque),
+                                            void *now_opaque,
+                                            uint64_t deadline_us,
+                                            ntasi_rtkit_app_message_fn on_app,
+                                            void *app_opaque);
 /* S2R warm restart: keeps existing shared buffers, runs COLD boot with warm EPMAP reply. */
 int ntasi_rtkit_runtime_warm_restart(struct ntasi_rtkit_runtime *runtime);
+/* Wall-clock bounded S2R warm restart; returns ERR_TIMEOUT once now_us(opaque) >= deadline_us. */
+int ntasi_rtkit_runtime_warm_restart_bounded(struct ntasi_rtkit_runtime *runtime,
+                                             uint64_t (*now_us)(void *opaque),
+                                             void *now_opaque,
+                                             uint64_t deadline_us);
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime);
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime);
 

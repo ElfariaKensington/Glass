@@ -595,6 +595,36 @@ ClampAllDomainsMinOpp(VOID)
     }
 }
 
+static VOID
+RestoreAllDomainsOpp(VOID)
+{
+    ULONG i;
+
+    if (gProfile == NULL)
+        return;
+    for (i = 0; i < gProfile->DomainCount; i++) {
+        APPLE_PEP_DOMAIN *dom = &gDomains[i];
+        ULONG cap;
+        ULONG desired;
+        ULONG target;
+        KIRQL oldIrql;
+
+        if (dom->Base == NULL ||
+            InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
+            continue;
+        KeAcquireSpinLock(&dom->Lock, &oldIrql);
+        cap = DomainCapState(i);
+        desired = dom->LastDesiredState;
+        if (desired < dom->MinState || desired > dom->MaxState)
+            desired = dom->MaxState;
+        target = (desired < cap) ? desired : cap;
+        if (target < dom->MinState)
+            target = dom->MinState;
+        (VOID)ApplyDomainPStateLocked(i, target);
+        KeReleaseSpinLock(&dom->Lock, oldIrql);
+    }
+}
+
 /*
  * Serializes DisplayOff and LowPowerEpoch transitions so PREPARE/RESUME and
  * ENTER/EXIT HVCs are strictly ordered and never duplicated or premature.
@@ -608,10 +638,12 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     BOOLEAN dispOff;
     BOOLEAN lpe;
     APPLE_CPUFREQ_SLEEP_ACTION act;
+    BOOLEAN wasClamped;
     BOOLEAN clampNow;
     BOOLEAN wakeThread;
 
     KeAcquireSpinLock(&gSleepLock, &oldIrql);
+    wasClamped = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
     dispOff = UpdateDisplay ? NewDisplayOff : gSleep.DisplayOff;
     lpe = UpdateLpe ? NewLowPowerEpoch : gSleep.LowPowerEpoch;
     act = AppleCpuFreqSleepUpdateEpoch(&gSleep, dispOff ? true : false,
@@ -647,8 +679,11 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
 
     if (clampNow) {
         ClampAllDomainsMinOpp();
-    } else if (wakeThread) {
-        (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+    } else {
+        if (wasClamped)
+            RestoreAllDomainsOpp();
+        if (wakeThread)
+            (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
     }
     return act != APPLE_CPUFREQ_SLEEP_ACT_NONE;
 }
@@ -731,6 +766,13 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     if (Data == NULL || gProfile == NULL)
         return FALSE;
 
+    if (Notification == PEP_NOTIFY_PPM_LPI_SUPPORTED) {
+        /* Override DSDT processor-only _LPI so PoFx uses the PEP's own
+         * processor (C1/C2) and platform (Platform WFI / SoC Deep Sleep)
+         * idle states and executes PEP_NOTIFY_PPM_IDLE_EXECUTE for DRIPS. */
+        ((PPEP_PPM_LPI_SUPPORTED)Data)->OverrideLpiStates = TRUE;
+        return TRUE;
+    }
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATES) {
         ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount =
             AppleCpuFreqSleepPlatformStateCount(&gSleep);
@@ -759,7 +801,9 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             p->State.DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle;
             p->State.DependencyArray[used].ExpectedState = expState;
             p->State.DependencyArray[used].AllowDeeperStates = TRUE;
-            p->State.DependencyArray[used].LooseDependency = FALSE;
+            /* ARM64 WFI / Aura Deep-WFI can wake spuriously (WakesSpuriously=1),
+             * so Windows PoFx requires LooseDependency=TRUE on platform states. */
+            p->State.DependencyArray[used].LooseDependency = TRUE;
             used++;
         }
         if (used == 0u)
@@ -813,9 +857,36 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         p->NameSize = needed;
         return TRUE;
     }
-    if (Notification == PEP_NOTIFY_PPM_QUERY_COORDINATED_STATES) {
-        ((PPEP_PPM_QUERY_COORDINATED_STATES)Data)->Count = 0;
+    if (Notification == PEP_NOTIFY_PPM_QUERY_COORDINATED_STATE_NAME) {
+        static const WCHAR kPlat0Name[] = L"Platform WFI";
+        static const WCHAR kPlat1Name[] = L"SoC Deep Sleep";
+        PPEP_PPM_QUERY_STATE_NAME p = (PPEP_PPM_QUERY_STATE_NAME)Data;
+        const WCHAR *src;
+        USHORT needed;
+        if (p->StateIndex == 0u) {
+            src = kPlat0Name;
+            needed = (USHORT)(sizeof(kPlat0Name) / sizeof(WCHAR));
+        } else if (gAuraHasSocSleep && p->StateIndex == 1u) {
+            src = kPlat1Name;
+            needed = (USHORT)(sizeof(kPlat1Name) / sizeof(WCHAR));
+        } else {
+            return FALSE;
+        }
+        if (p->Name == NULL || p->NameSize < needed) {
+            p->NameSize = needed;
+            return TRUE;
+        }
+        RtlCopyMemory(p->Name, src, needed * sizeof(WCHAR));
+        p->NameSize = needed;
         return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_COORDINATED_STATES) {
+        /*
+         * Decline Coordinated Idle States V2 (0x1D) without clobbering [in] Count
+         * so PoFx cleanly falls back to legacy PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE
+         * (0x13) and registers Platform Idle State 0 (WFI) + State 1 (SoC Deep Sleep).
+         */
+        return FALSE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO) {
         PPEP_PPM_QUERY_DOMAIN_INFO p = (PPEP_PPM_QUERY_DOMAIN_INFO)Data;
@@ -860,6 +931,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         states[0].CacheCoherent = 1u;
         states[0].ThreadContextRetained = 1u;
         states[0].CStateType = 0u;
+        states[0].WakesSpuriously = 1u;
         states[0].Latency = 0u;
         states[0].BreakEvenDuration = 0u;
         if (gDeepWfiSupported) {
@@ -868,6 +940,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             states[1].CacheCoherent = 1u;
             states[1].ThreadContextRetained = 1u;
             states[1].CStateType = 0u;
+            states[1].WakesSpuriously = 1u;
             states[1].Latency = 150u;           /* 15 us */
             states[1].BreakEvenDuration = 300u; /* 30 us */
         }
@@ -913,7 +986,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
-        return FALSE;
+        p->Status = STATUS_UNSUCCESSFUL;
+        return TRUE;
     }
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
@@ -1550,6 +1624,15 @@ StandbyTrace(BOOLEAN Force)
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
     q = (ULONGLONG)InterlockedCompareExchange64(&gDeepSleepTicks, 0, 0);
     RtlInitUnicodeString(&name, L"DeepSleepTicks");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    q = (ULONGLONG)InterlockedCompareExchange64(&gIdleExecutes, 0, 0);
+    RtlInitUnicodeString(&name, L"IdleExecutes");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    q = (ULONGLONG)InterlockedCompareExchange64(&gDeepIdleExecutes, 0, 0);
+    RtlInitUnicodeString(&name, L"DeepIdleExecutes");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+    q = (ULONGLONG)InterlockedCompareExchange64(&gPlatformIdleEntries, 0, 0);
+    RtlInitUnicodeString(&name, L"PlatformIdleEntries");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
     if (gAuraHasSocSleep) {
         q = AuraSleepCtl(HV_AURASLP_QUERY);

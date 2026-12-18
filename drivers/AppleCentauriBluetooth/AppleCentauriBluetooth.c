@@ -30,9 +30,12 @@ typedef struct _BT_DEVICE {
     UINT64 LastActivity;
     volatile LONG Stopping;
     volatile LONG ReadService; /* callers wanting BthMini reads completed */
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
 } BT_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BT_DEVICE, BtGet)
 #define BT_ACTIVE_MS 100u /* fast polling continues this long after traffic */
+#define BT_DISPLAY_OFF_POLL_MS 50u
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD BtAdd;
@@ -384,7 +387,8 @@ static BOOLEAN BtPump(BT_DEVICE *b) {
         return FALSE;
     }
     BtServiceAllReads(b);
-    if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0))
+    if (active && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
+        InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
         WdfTimerStart(b->FastTimer, WDF_REL_TIMEOUT_IN_MS(1));
     return TRUE;
 }
@@ -397,8 +401,44 @@ VOID BtFastTimer(WDFTIMER Timer) {
 }
 VOID BtTimer(WDFTIMER Timer) {
     BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
-    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0))
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(2));
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0)) {
+        ULONG pollMs = (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
+                           ? BT_DISPLAY_OFF_POLL_MS
+                           : 2u;
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(pollMs));
+    }
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kBtGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS BtDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    BT_DEVICE *b = (BT_DEVICE *)Context;
+    LONG off, prev;
+    if (b == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kBtGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&b->DisplayOff, off);
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0) != 0)
+        return STATUS_SUCCESS;
+    if (off != 0) {
+        WdfTimerStop(b->FastTimer, FALSE);
+        if (b->Ready && !b->Bus.Faulted)
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BT_DISPLAY_OFF_POLL_MS));
+    } else if (prev != 0 && b->Ready && !b->Bus.Faulted) {
+        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
+    }
+    return STATUS_SUCCESS;
 }
 /* Stopping is set first, so a callback still running restarts nothing once it
  * has seen it; the second pass catches one that had just passed the check. */
@@ -564,7 +604,18 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
     UNREFERENCED_PARAMETER(Raw);
     status = CenReadAddress(Device, &addressName, b->Address);
     if (!NT_SUCCESS(status)) return status; /* Stable identity required for bonds. */
-    return CenPrepare(&b->Bus, Device, Translated, CEN_BETA);
+    status = CenPrepare(&b->Bus, Device, Translated, CEN_BETA);
+    if (NT_SUCCESS(status) && b->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kBtGuidConsoleDisplayState,
+                BtDisplayStateCallback,
+                b,
+                &b->DisplayStateHandle))) {
+            b->DisplayStateHandle = NULL;
+        }
+    }
+    return status;
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
@@ -577,7 +628,8 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
             InterlockedExchange(&b->Stopping, 0);
-            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+                InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
             return STATUS_SUCCESS;
         }
         CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
@@ -600,7 +652,9 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     if (!NT_SUCCESS(status)) return status;
     status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
     InterlockedExchange(&b->Stopping, 0);
-    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2)); return STATUS_SUCCESS;
+    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+        InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
+    return STATUS_SUCCESS;
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     BT_DEVICE *b = BtGet(Device); ULONG i; NTSTATUS status;
@@ -624,6 +678,10 @@ NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     BT_DEVICE *b = BtGet(Device);
     ULONG i;
     UNREFERENCED_PARAMETER(Resources);
+    if (b->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(b->DisplayStateHandle);
+        b->DisplayStateHandle = NULL;
+    }
     BtStopPumps(b);
     if (b->IoQueue) WdfIoQueuePurgeSynchronously(b->IoQueue);
     for (i = 0; i < 2; ++i)

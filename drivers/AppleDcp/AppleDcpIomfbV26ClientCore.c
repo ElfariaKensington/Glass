@@ -871,10 +871,33 @@ static int client_callback_v27(struct asi_dcp_h17g_client *c,
     case 3: /* rt_bandwidth */
         if (!need(c, number, in_len, 4) || (get32(in) & 1u))
             break;
-        memset(r->buf, 0, 0x14);
-        put64(r->buf, c->bw_scratch);
-        put64(r->buf + 8, c->bw_doorbell);
-        reply_commit(r, r->buf, 0x14);
+        if (out_len >= 0x2cu) {
+            /* UPPipeDCP_H13P (T6030/T6031 v27.2) expects a 0x2c-byte D003 reply
+             * where +0x14 is the u32 scratch offset inside D411[4] mapped by
+             * DCP ARM64 and +0x1c is the u32 slot size (8 bytes). Leaving
+             * either zero on PTD-dashboard chips causes A534(0) to write 0 to
+             * D411[4]+0 (PTD entry 0x000 NULL), triggering a PMP PTD abort.
+             * On separate-doorbell dashboards (4-byte PMGR scratch), keep both
+             * zero so firmware never issues an 8-byte store to a 4-byte reg. */
+            memset(r->buf, 0, 0x2cu);
+            put64(r->buf + 0x00u, c->bw_scratch);
+            put64(r->buf + 0x08u, c->bw_doorbell);
+            if (c->bw_doorbell == 0u && c->reg_count > 4u &&
+                c->regs[4].length >= 8u && c->bw_scratch >= c->regs[4].base) {
+                uint64_t delta = c->bw_scratch - c->regs[4].base;
+                if (delta <= c->regs[4].length - 8u && delta <= UINT32_MAX &&
+                    (delta & 7u) == 0u) {
+                    put32(r->buf + 0x14u, (uint32_t)delta);
+                    put32(r->buf + 0x1cu, 8u); /* scratch_size = sizeof(uint64_t) */
+                }
+            }
+            reply_commit(r, r->buf, 0x2cu);
+        } else {
+            memset(r->buf, 0, 0x14u);
+            put64(r->buf, c->bw_scratch);
+            put64(r->buf + 8, c->bw_doorbell);
+            reply_commit(r, r->buf, 0x14u);
+        }
         break;
     case 6: /* set_frame_sync_props */
         memset(r->buf, 0, 0x50);
@@ -1447,6 +1470,7 @@ const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142 = {
     .no_secure_port = 1u,
     .fe_first = 0u,
     .has_ps_wr_dis = 1u,
+    .panel_off_only = 0u,
 };
 
 const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
@@ -1461,6 +1485,7 @@ const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031 = {
     .no_secure_port = 1u,
     .fe_first = 1u,
     .has_ps_wr_dis = 0u,
+    .panel_off_only = 1u,
 };
 
 int asi_dcp_h17g_client_s2r_power(struct asi_dcp_h17g_client *client,

@@ -1708,12 +1708,71 @@ AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kBcmWifiGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleBcmWifiDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        (PAPPLE_BCM_WIFI_DEVICE_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kBcmWifiGuidConsoleDisplayState,
+                        sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+
+    if (off != 0) {
+        if (prev == 0 && !context->SyntheticDevice && !context->PollStopping &&
+            context->Hardware.HostReady && context->Hardware.FirmwareRunning) {
+            uint32_t pmFast = 2u; /* PM_FAST with 20 ms pm2_sleep_ret */
+            (VOID)AppleBcmWifiHwSetIovarU32(context, "pm2_sleep_ret", 20u);
+            (VOID)AppleBcmWifiHwIoctl(context, APPLE_BCM_WIFI_C_SET_PM,
+                                      &pmFast, sizeof(pmFast), NULL, 0, NULL);
+        }
+        if (context->PollTimer != NULL)
+            (VOID)WdfTimerStop(context->PollTimer, FALSE);
+    } else if (prev != 0 && !context->PollStopping &&
+               context->Hardware.FirmwareRunning) {
+        if (context->PollTimer != NULL) {
+            ULONG interval = context->PollTimerBackedOff
+                                 ? context->PollIdleIntervalMs
+                                 : context->PollIntervalMs;
+            if (interval != 0)
+                (VOID)WdfTimerStart(context->PollTimer,
+                                    WDF_REL_TIMEOUT_IN_MS(interval));
+        }
+        if (!context->SyntheticDevice && context->Hardware.HostReady) {
+            uint32_t pmOff = 0u; /* Restore low-latency PM_OFF when awake */
+            (VOID)AppleBcmWifiHwIoctl(context, APPLE_BCM_WIFI_C_SET_PM,
+                                      &pmOff, sizeof(pmOff), NULL, 0, NULL);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID
 AppleBcmWifiStartPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     if (Context->PollTimer == NULL)
         return;
     Context->PollStopping = FALSE;
+    if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0)
+        return;
     (VOID)WdfTimerStart(Context->PollTimer,
                         WDF_REL_TIMEOUT_IN_MS(Context->PollIntervalMs));
     WIFI_LOG(DPFLTR_INFO_LEVEL,
@@ -1742,7 +1801,8 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
     ULONG processed;
     LONG claimed;
 
-    if (context->PollStopping)
+    if (context->PollStopping ||
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
         return;
     (VOID)InterlockedIncrement(&context->PollTicks);
     processed = AppleBcmWifiHwPollService(context);
@@ -1796,7 +1856,8 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
     }
     interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
                                            : context->PollIntervalMs;
-    if (!context->PollStopping)
+    if (!context->PollStopping &&
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0)
         (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(interval));
 }
 
@@ -2030,6 +2091,18 @@ AppleBcmWifiEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     else
         status = AppleBcmWifiEvtPrepareHardwarePhysical(context, ResourcesRaw,
                                                         ResourcesTranslated);
+
+    if (NT_SUCCESS(status) && !context->SyntheticDevice &&
+        context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kBcmWifiGuidConsoleDisplayState,
+                AppleBcmWifiDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
+    }
 
     context->StartTelemetry.terminal_status = (int32_t)status;
     /*
@@ -3177,6 +3250,11 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
     AppleBcmWifiSetTeardownStage(context,
                                  APPLE_BCM_WIFI_TEARDOWN_RELEASE_ENTERED);
 
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
+
     if (!context->SyntheticDevice) {
         BOOLEAN gateClosed = AppleBcmWifiHwBarGateIsClosed(context);
 
@@ -3656,6 +3734,7 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
 
     /* The post-association Connected call must be a real state transition. */
     context->Adapter = adapter;
+
     if (!context->SyntheticDevice) {
         AppleBcmWifiSetOperationalMedia(
             context, MediaConnectStateDisconnected,

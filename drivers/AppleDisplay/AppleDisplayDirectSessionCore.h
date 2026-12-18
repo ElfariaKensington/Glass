@@ -235,6 +235,9 @@ struct asi_direct_session_config {
     uint64_t dfb_region_size;
     /* Optional enum asi_dcp_proto_override (0 = use board->proto). */
     uint32_t proto_override;
+    /* 1: S2R stops after Step 2 A534(0)/D572(0) panel-off, keeping DCP firmware
+     * and DISP PMGR domains alive (T6031 Linux hw.s2r=false / pmp_report_disp). */
+    uint8_t s2r_panel_off_only;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -357,6 +360,7 @@ struct asi_direct_session {
         ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
         ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
         ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+        ASI_DIRECT_S2R_REFUSED_OFF,       /* Panel off, idle refused: firmware left running */
     } s2r_state;
     uint8_t s2r_d572_seen;
     uint32_t s2r_d572_on;

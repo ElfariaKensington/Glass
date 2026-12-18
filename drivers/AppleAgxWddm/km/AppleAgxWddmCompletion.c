@@ -1324,7 +1324,8 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
         !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     if (AgxwUsesAgx3Backend(Adapter)) {
-        if (AgxwG17RenderIsPowerSuspended(Adapter) &&
+        if ((AgxwG17RenderIsPowerSuspended(Adapter) ||
+             AgxwG17RenderIsDisplayOff(Adapter)) &&
             !AgxwG17RenderFencesOutstanding(Adapter))
             return FALSE;
         if (AgxwG17IrqActive(Adapter)) {
@@ -2389,7 +2390,8 @@ static VOID AgxwCompletionHardwarePollTimer(
     (void)InterlockedIncrement(&adapter->HardwareCompletionPollFireCount);
     if (adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started ||
         (AgxwUsesAgx3Backend(adapter) &&
-         AgxwG17RenderIsPowerSuspended(adapter) &&
+         (AgxwG17RenderIsPowerSuspended(adapter) ||
+          AgxwG17RenderIsDisplayOff(adapter)) &&
          !AgxwG17RenderFencesOutstanding(adapter)) ||
         InterlockedCompareExchange(
             &adapter->MailboxQuiescing, 0, 0) != 0 ||

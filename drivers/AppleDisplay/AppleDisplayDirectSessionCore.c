@@ -69,6 +69,13 @@ static uint64_t now_us(struct asi_direct_session *s)
     return s->ops.now_us(s->opaque);
 }
 
+static uint64_t session_rtkit_now_us(void *opaque)
+{
+    struct asi_direct_session *s = opaque;
+
+    return (s != NULL && s->ops.now_us != NULL) ? s->ops.now_us(s->opaque) : 0u;
+}
+
 static void enter(struct asi_direct_session *s, uint32_t step)
 {
     s->step = step;
@@ -1275,6 +1282,11 @@ static int start_firmware(struct asi_direct_session *s)
     rt = rtkit_of(s);
     rt->boot_mode = NTASI_RTKIT_BOOT_MODE_WAKE;
     rt->compat_flags = NTASI_RTKIT_COMPAT_LINUX_DCP_T8142;
+    /* Linux dcp.c: after an S2R warm restart DCP holds its OSLog counter and
+     * refuses its next AP_PWR_STATE(IDLE) until OSLog counters are echoed. */
+    if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL &&
+        !s->config.s2r_panel_off_only)
+        rt->compat_flags |= NTASI_RTKIT_COMPAT_OSLOG_ECHO;
     status = asi_dcp_rtkit_transport_boot(&s->rtkit);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         fail(s, s->crashed ? ASI_DIRECT_SESSION_ERR_CRASHED
@@ -2813,9 +2825,51 @@ static void s2r_drain_us(struct asi_direct_session *s, uint64_t duration_us)
     }
 }
 
+/* Service pending firmware callbacks until the mailbox has stayed quiet for
+ * quiet_us (bounded by max_us), mirroring Linux dcp.c's iomfb_channels_idle
+ * settle before A550 and before RTKit idle. */
+static void s2r_drain_quiet_us(struct asi_direct_session *s,
+                               uint64_t quiet_us,
+                               uint64_t max_us)
+{
+    uint64_t start = now_us(s);
+    uint64_t max_deadline = start + max_us;
+    uint64_t quiet_since = start;
+
+    for (;;) {
+        uint32_t handled = 0;
+        uint64_t t;
+        if (asi_direct_session_service(s, 32u, &handled) !=
+            ASI_DIRECT_SESSION_OK)
+            break;
+        t = now_us(s);
+        if (handled != 0) {
+            quiet_since = t;
+            if (t >= max_deadline)
+                break;
+            continue;
+        }
+        if (t - quiet_since >= quiet_us || t >= max_deadline)
+            break;
+        if (s->ops.pump != NULL) {
+            if (s->ops.pump(s->opaque) != 0)
+                break;
+        }
+    }
+}
+
+static void s2r_route_app_cb(void *opaque,
+                             const struct ntasi_asc_message *message)
+{
+    struct asi_direct_session *s = opaque;
+    if (s != NULL && message != NULL)
+        route_application(s, message);
+}
+
 int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
 {
     int status;
+    bool display_off = false;
 
     if (s == NULL || s->ops.s2r_power_down == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
@@ -2825,6 +2879,15 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
         return ASI_DIRECT_SESSION_OK;
     if (s->s2r_state == ASI_DIRECT_S2R_FAULTED)
         return ASI_DIRECT_SESSION_ERR_STATE;
+
+    if (s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
+        if (s->config.s2r_panel_off_only)
+            return ASI_DIRECT_SESSION_OK;
+        /* Display is already off from a previous refused idle; do not issue a
+         * second set_power_state(0) whose D572 may never arrive (Linux dcp.c). */
+        display_off = true;
+        goto display_is_off;
+    }
 
     s->s2r_d572_seen = 0;
     s->s2r_d572_on = 0xffffffffu;
@@ -2851,9 +2914,24 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return status;
     }
+    display_off = true;
 
-    /* Step 3: 5 ms settle, then A550 release (0xaaaa0000) */
-    s2r_drain_us(s, 5000ull);
+    if (s->config.s2r_panel_off_only) {
+        /* Panel + TCON are powered down and dart-disp0 streams disabled via
+         * A534(0)/D572(0). Keep DCP firmware and DISP PMGR domains alive on
+         * SoCs where Linux dcp.c sets hw.s2r=false and pmp_report_disp is
+         * always-on (T6031), preserving live PMP DVFS and full GPU BW. */
+        s2r_drain_quiet_us(s, 5000ull, 100000ull);
+        s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+        s->s2r_suspends++;
+        s->s2r_last_step = 6;
+        s->s2r_last_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
+    }
+
+display_is_off:
+    /* Step 3: drain post-D572 callbacks until quiet, then A550 release (0xaaaa0000) */
+    s2r_drain_quiet_us(s, 5000ull, 100000ull);
     s->s2r_last_step = 3;
     
     s->dcpep.call_deadline_us = now_us(s) + 1000000ull;
@@ -2861,17 +2939,41 @@ int asi_direct_session_s2r_suspend(struct asi_direct_session *s)
     s->dcpep.call_deadline_us = 0;
     if (status != ASI_DCP_H17G_CLIENT_OK || s->crashed) {
         s->s2r_last_status = status;
+        if (display_off && !s->crashed) {
+            s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+            return ASI_DIRECT_SESSION_OK;
+        }
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return ASI_DIRECT_SESSION_ERR_CLIENT;
     }
 
-    /* Step 4: 5 ms settle, then RTKit AP+IOP IDLE (0x201) */
-    s2r_drain_us(s, 5000ull);
+    /* Step 4: drain post-A550 callbacks (including D575/OSLog echoes) until quiet,
+     * then RTKit AP+IOP IDLE (0x201) with live callback servicing and 1x retry
+     * after 30 ms (matching Linux dcp.c:dcp_s2r_quiesce). */
+    s2r_drain_quiet_us(s, 5000ull, 100000ull);
     s->s2r_last_step = 4;
-    
-    status = ntasi_rtkit_runtime_idle(&s->rtkit.rtkit);
-    if (status != NTASI_RTKIT_RUNTIME_OK) {
+
+    status = ntasi_rtkit_runtime_idle_with_handler(
+        &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 1500000ull,
+        s2r_route_app_cb, s);
+    if (status != NTASI_RTKIT_RUNTIME_OK && !s->crashed) {
+        s2r_drain_us(s, 30000ull);
+        status = ntasi_rtkit_runtime_idle_with_handler(
+            &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 1500000ull,
+            s2r_route_app_cb, s);
+    }
+    if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         s->s2r_last_status = status;
+        if (!s->crashed) {
+            /* Linux dcp_s2r_idle_undo: restore AP_PWR_STATE=ON and leave DCP
+             * running with the panel off; never hard-stop a live DCP. */
+            (void)ntasi_rtkit_runtime_ap_power_on_bounded(
+                &s->rtkit.rtkit, session_rtkit_now_us, s,
+                now_us(s) + 500000ull, s2r_route_app_cb, s);
+            s->serviceable = 1;
+            s->s2r_state = ASI_DIRECT_S2R_REFUSED_OFF;
+            return ASI_DIRECT_SESSION_OK;
+        }
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
         return ASI_DIRECT_SESSION_ERR_RTKIT;
     }
@@ -2903,11 +3005,20 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
 {
     int status;
     int oob_failed = 0;
+    bool was_refused_off = false;
 
     if (s == NULL || s->ops.s2r_power_up == NULL)
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (s->s2r_state == ASI_DIRECT_S2R_RUNNING)
         return ASI_DIRECT_SESSION_OK;
+    if (s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
+        /* Firmware stayed running after a refused idle: skip domain power-up
+         * and warm restart, and light the display directly via Step 13-14. */
+        was_refused_off = true;
+        s->serviceable = 1;
+        s2r_drain_us(s, 5000ull);
+        goto power_display_on;
+    }
     if (s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
         s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED) {
         /* Clean power-down before recovery so IRQ/CPU/DART/PMGR are quiescent */
@@ -2932,9 +3043,11 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     }
     s->s2r_state = ASI_DIRECT_S2R_IDLE_OR_STOPPED;
 
-    /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON) */
+    /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON)
+     * under a 3.0 s wall-clock deadline matching Steps 13-14. */
     s->s2r_last_step = 12;
-    status = ntasi_rtkit_runtime_warm_restart(&s->rtkit.rtkit);
+    status = ntasi_rtkit_runtime_warm_restart_bounded(
+        &s->rtkit.rtkit, session_rtkit_now_us, s, now_us(s) + 3000000ull);
     if (status != NTASI_RTKIT_RUNTIME_OK || s->crashed) {
         s->s2r_last_status = status;
         s->s2r_state = ASI_DIRECT_S2R_FAULTED;
@@ -2945,6 +3058,7 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     /* Settle 5 ms after warm RTKit boot to drain any post-boot messages. */
     s2r_drain_us(s, 5000ull);
 
+power_display_on:
     /* Step 13: set_power_state(1) (A464..A534(1) OOB, with in-band fallback) */
     s->s2r_d572_seen = 0;
     s->s2r_d572_on = 0xffffffffu;
@@ -2990,7 +3104,8 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
     }
 
     s->s2r_state = ASI_DIRECT_S2R_RUNNING;
-    s->s2r_resumes++;
+    if (!was_refused_off || s->config.s2r_panel_off_only)
+        s->s2r_resumes++;
     s->s2r_last_step = 15;
     s->s2r_last_status = ASI_DIRECT_SESSION_OK;
     return ASI_DIRECT_SESSION_OK;
@@ -3015,9 +3130,11 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         return o->last_status;
     }
     /* Item 73: after a late-accepted A408 the panel may not be what the
-     * owner thinks, so the request is carried out, not skipped. */
+     * owner thinks, so the request is carried out, not skipped. Likewise, if
+     * a prior S2R suspend faulted while panel_on stayed 1, never skip wake. */
     if ((on != 0) == (o->panel_on != 0) &&
-        o->late_seen == s->late_submits_accepted) {
+        o->late_seen == s->late_submits_accepted &&
+        (!on || s->s2r_state == ASI_DIRECT_S2R_RUNNING)) {
         o->redundant_requests++;
         return ASI_DIRECT_SESSION_OK;
     }
@@ -3068,8 +3185,9 @@ int asi_direct_owner_panel_power(struct asi_direct_owner *o,
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
         s->window = &o->on_window;
-        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF || 
+        if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+            s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
             status = asi_direct_session_s2r_resume(s);
             if (status != ASI_DIRECT_SESSION_OK) {

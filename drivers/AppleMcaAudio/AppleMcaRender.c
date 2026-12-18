@@ -120,6 +120,10 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     if (ren->Running) {
         return STATUS_SUCCESS;
     }
+    /* Ensure both the 4 ms capture/refill timer and 50 ms safety watchdog are
+     * active before playback starts (they may have been paused while silent during DisplayOff). */
+    AppleMcaWakeCaptureTimer(Adapter);
+    AppleMcaSafetyKickTimer(Adapter);
     if (!Adapter->DartInstalled) {
         Adapter->Telemetry.RenderStatus = STATUS_DEVICE_NOT_READY;
         return STATUS_DEVICE_NOT_READY;

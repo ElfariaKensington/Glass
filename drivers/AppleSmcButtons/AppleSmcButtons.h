@@ -50,6 +50,7 @@
  * 60 ms poll catches every deliberate press while keeping the SMC command rate
  * negligible. */
 #define APPLE_SMC_BUTTONS_POLL_INTERVAL_MS 60u
+#define APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS 250u
 
 /*
  * Press policy (see AppleSmcButtonsHw.c).  The lock chord fires on RELEASE, not
@@ -115,7 +116,10 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     /* Poll thread. */
     PKTHREAD PollThread;
     KEVENT PollStop;
+    KEVENT PollWake;
     BOOLEAN PollRunning;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
 
     /*
      * PowerButtonMode (driver parameter, default 0): 0 = a press is a Windows

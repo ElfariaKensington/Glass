@@ -150,6 +150,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
     WDFTIMER OperationTimer;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
     APPLE_MTP_TRANSPORT_KIND TransportKind;
     APPLE_MTP_MMIO Irq;
     APPLE_MTP_MMIO Config;
