@@ -522,6 +522,21 @@ static VOID PersistTelemetry(PAPPLE_PMP_DEVICE_CONTEXT Ctx)
     WriteRegDword(key, L"DispDefDomain", Ctx->Report.disp_def_domain);
     WriteRegDword(key, L"DispDefMax", Ctx->Report.disp_def_max);
     WriteRegQword(key, L"DispDvfsWord", Ctx->Report.disp_dvfs_word);
+    WriteRegDword(key, L"DispExtCount", Ctx->Report.dispext_count);
+    if (Ctx->Report.dispext_count > 0u) {
+        WriteRegDword(key, L"DispExtBit0", Ctx->Report.dispext[0].bit);
+        WriteRegDword(key, L"DispExtDvfsEntry0", Ctx->Report.dispext[0].dvfs_entry);
+        WriteRegDword(key, L"DispExtDefDomain0", Ctx->Report.dispext[0].def_domain);
+        WriteRegDword(key, L"DispExtDefMax0", Ctx->Report.dispext[0].def_max);
+        WriteRegQword(key, L"DispExtDvfsWord0", Ctx->Report.dispext[0].dvfs_word);
+    }
+    if (Ctx->Report.dispext_count > 1u) {
+        WriteRegDword(key, L"DispExtBit1", Ctx->Report.dispext[1].bit);
+        WriteRegDword(key, L"DispExtDvfsEntry1", Ctx->Report.dispext[1].dvfs_entry);
+        WriteRegDword(key, L"DispExtDefDomain1", Ctx->Report.dispext[1].def_domain);
+        WriteRegDword(key, L"DispExtDefMax1", Ctx->Report.dispext[1].def_max);
+        WriteRegQword(key, L"DispExtDvfsWord1", Ctx->Report.dispext[1].dvfs_word);
+    }
     WriteRegDword(key, L"AnsBit", Ctx->Report.ans_found ? Ctx->Report.ans_bit : 0xFFFFFFFFu);
     WriteRegDword(key, L"BootDevsPreseeded", Ctx->Report.boot_devs_preseeded ? 1u : 0u);
     WriteRegDword(key, L"BootDevsClaimed", Ctx->Report.boot_devs_claimed ? 1u : 0u);

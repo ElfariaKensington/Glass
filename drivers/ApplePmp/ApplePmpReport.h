@@ -11,6 +11,7 @@
 
 #define APPLE_PMP_FLOOR_VALID (UINT64_C(1) << 61)
 #define APPLE_PMP_MAX_CPU_CLIENTS 4u
+#define APPLE_PMP_MAX_DISPEXT 4u
 #define APPLE_PMP_MAX_DVFS_DOMAINS 32u
 
 struct apple_pmp_ptd_ops {
@@ -25,6 +26,15 @@ struct apple_pmp_cpu_client {
     char     name[9];
     uint32_t soc_dev_index;  /* 0-based index in soc-device (PS-REQ/ACK bit) */
     uint32_t dvfs_entry;     /* Absolute PTD entry index in SOC-DEV-DVFS */
+};
+
+struct apple_pmp_dispext_dev {
+    uint32_t bit;
+    bool     has_dvfs;
+    uint32_t dvfs_entry;
+    uint32_t def_domain;
+    uint8_t  def_max;
+    uint64_t dvfs_word;
 };
 
 struct apple_pmp_report {
@@ -97,6 +107,8 @@ struct apple_pmp_report {
     uint32_t disp_def_domain; /* Default DVFS domain ID from soc-device[0x18] */
     uint8_t  disp_def_max;    /* states - 1 for disp_def_domain (e.g. 2 on T6031) */
     uint64_t disp_dvfs_word;
+    struct apple_pmp_dispext_dev dispext[APPLE_PMP_MAX_DISPEXT];
+    uint32_t dispext_count;
     bool     ans_found;
     uint32_t ans_bit;
     bool     boot_devs_preseeded;
