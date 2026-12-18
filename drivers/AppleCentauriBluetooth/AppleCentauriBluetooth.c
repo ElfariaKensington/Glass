@@ -568,19 +568,22 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
-    BOOLEAN resuming = (b->ChildAdded && Previous == WdfPowerDeviceD3) ? TRUE : FALSE;
-    if (b->ChildAdded && !resuming) return STATUS_NOT_SUPPORTED;
+    if (b->ChildAdded) {
+        /* D0 after D3 (sleep, hibernation): this firmware load cannot start
+         * the function again and the bus has clamped the N1, so touch nothing
+         * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
+         * firmware and enumerates this radio again; ask for it in case only
+         * this radio was powered down (a no-op once the bus has queued it). */
+        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     status = CenStart(&b->Bus);
     if (NT_SUCCESS(status)) status = BtOpenRings(b);
     b->Ready = NT_SUCCESS(status);
     WdfWaitLockRelease(b->Bus.Lock);
     if (!NT_SUCCESS(status)) return status;
-    if (!resuming) {
-        status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
-    } else if (b->IoQueue) {
-        WdfIoQueueStart(b->IoQueue);
-    }
+    status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
     InterlockedExchange(&b->Stopping, 0);
     WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2)); return STATUS_SUCCESS;
 }

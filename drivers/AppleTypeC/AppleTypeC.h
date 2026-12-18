@@ -112,6 +112,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
+    BOOLEAN         HibernateExit; /* last D0Exit was for S4: hardware is cold on the next D0Entry */
 
     /* Shared MMIO windows from ACPI (\_SB.TYPC) */
     volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
