@@ -2984,38 +2984,48 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     if (SyncExplicit && Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
         Adapter->AllocationShadowLookupBuckets != NULL &&
         Adapter->AllocationShadowLookupCapacity != 0u) {
-        ULONG bucket;
+        ULONG pass;
 
-        for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
-             bucket++) {
-            PAGXW_SHADOW_LOOKUP_ENTRY entry;
+        /* Group by source alias cache type (MmCached first, then WC/other) so
+         * the gather queue coalesces into 512-page (8 MiB) batches instead of
+         * flushing on every WB<->WC transition across physical-address hash
+         * buckets. */
+        for (pass = 0u; pass < 2u; pass++) {
+            BOOLEAN want_cached = (pass == 0u);
+            ULONG bucket;
 
-            for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
-                 entry != NULL; entry = entry->Next) {
-                PAGXW_ALLOCATION_FALLBACK_RECORD r =
-                    (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
-                PAGXW_ALLOCATION a = entry->Allocation;
-                NTSTATUS status;
+            for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
+                 bucket++) {
+                PAGXW_SHADOW_LOOKUP_ENTRY entry;
 
-                if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
-                    InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
-                    r->State != 2u || r->Page.bound == 0u ||
-                    r->Page.cpu_authoritative != 0u ||
-                    !AgxwCpuAuthShadowEligible(a))
-                    continue;
-                if (VmId != 0u && a->Plan.shareable == 0u) {
-                    if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
-                        a->OwnerVmId != VmId)
+                for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+                     entry != NULL; entry = entry->Next) {
+                    PAGXW_ALLOCATION_FALLBACK_RECORD r =
+                        (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+                    PAGXW_ALLOCATION a = entry->Allocation;
+                    NTSTATUS status;
+
+                    if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
+                        InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
+                        r->State != 2u || r->Page.bound == 0u ||
+                        r->Page.cpu_authoritative != 0u ||
+                        !AgxwCpuAuthShadowEligible(a) ||
+                        (r->Alias.CacheType == MmCached) != want_cached)
                         continue;
-                    if (submit_kmd_process != NULL &&
-                        a->OwnerKmdProcess != NULL &&
-                        a->OwnerKmdProcess != submit_kmd_process)
-                        continue;
+                    if (VmId != 0u && a->Plan.shareable == 0u) {
+                        if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
+                            a->OwnerVmId != VmId)
+                            continue;
+                        if (submit_kmd_process != NULL &&
+                            a->OwnerKmdProcess != NULL &&
+                            a->OwnerKmdProcess != submit_kmd_process)
+                            continue;
+                    }
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, a, r->PageIndex, 1u);
+                    if (!NT_SUCCESS(status))
+                        return status;
                 }
-                status = AgxwSyncAllocationShadowRunForGpuLocked(
-                    Adapter, a, r->PageIndex, 1u);
-                if (!NT_SUCCESS(status))
-                    return status;
             }
         }
     }

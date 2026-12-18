@@ -6257,8 +6257,8 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
             if (oSlot != 0u && oSlot != v && oSlot < AGXW_G17R_SLOTS &&
                 St->Vm[oSlot].AliasInflightCount != 0u)
                 St->Vm[oSlot].AliasInflightCount--;
-            AgxwPrimaryWritesCancelLocked(St->Adapter,
-                                          &St->Vm[v].InflightSlots[k].PrimaryWrites);
+            AgxwPrimaryWritesReleaseAfterDrainedRecoveryLocked(
+                St->Adapter, &St->Vm[v].InflightSlots[k].PrimaryWrites);
         }
         RtlZeroMemory(St->Vm[v].InflightSlots, sizeof(St->Vm[v].InflightSlots));
         St->Vm[v].InflightHead = 0u;

@@ -4518,6 +4518,8 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
+VOID AgxwPrimaryWritesReleaseAfterDrainedRecoveryLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 /* TRUE once AgxwPrimaryWritesPublishedLocked ran on Set (FALSE for NULL). */

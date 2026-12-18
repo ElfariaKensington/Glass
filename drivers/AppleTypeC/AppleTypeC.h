@@ -50,6 +50,12 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ModeRetryCooldown;
     uint32_t        LastFailedDesiredMode;
 
+    /* Proxy-port USB2 UFP role enforcement (Aura owns DWC3 device gadget) */
+    uint32_t        ProxyPlugSettleTicks;
+    uint32_t        ProxyUfpSwapAttempts;
+    uint32_t        ProxyUfpSwapCooldown;
+    uint8_t         ProxyUsb2State;
+
     /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
     BOOLEAN         DpXbarRouted;
@@ -127,6 +133,7 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
+    BOOLEAN         AuraUsbProxyCtlSupported;
     APPLE_TYPEC_SOC_PROFILE        RuntimeProfile;
     const APPLE_TYPEC_SOC_PROFILE *Profile;
     uint32_t        ChipId;

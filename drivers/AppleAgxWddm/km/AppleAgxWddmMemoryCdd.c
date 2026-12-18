@@ -3056,6 +3056,30 @@ VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     if (wake_display) AgxwDisplayStandardWriteSetFinished(Adapter);
 }
 
+VOID AgxwPrimaryWritesReleaseAfterDrainedRecoveryLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set)
+{
+    AGXW_PRIMARY_WRITE_SET *set;
+    if (Adapter == NULL || Set == NULL || *Set == NULL) return;
+    set = *Set;
+    /* Only called after hardware recovery has proven all firmware queues and
+     * GPU DMA are drained and idle, so Published sets can safely drop their
+     * SubmissionReferenceCount, NonPrimaryWriteRefs, PrimaryWriteReferenceCount
+     * and StandardGpuActive without leaking UMA shadow slabs for the boot.
+     * Never copies potentially corrupt GPU bytes out to CPU source pages. */
+    if (set->Published) {
+        if (!set->Acquired || set->HasStandardPrimaryPages) {
+            for (uint32_t i = 0; i < set->Count; i++) {
+                PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
+                if (AgxwStandardPrimary(a))
+                    a->StandardGpuActive = FALSE;
+            }
+        }
+        set->Published = FALSE;
+    }
+    AgxwPrimaryWritesCancelLocked(Adapter, Set);
+}
+
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set)
 {

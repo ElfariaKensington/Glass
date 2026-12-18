@@ -20,6 +20,43 @@
 #define TYPEC_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleTypeC: " _fmt, ##__VA_ARGS__)
 
+/* Aura hypervisor capability query + proxy USB2 hotplug HVC ABI (hv.h) */
+#define AURA_FB_SHADOW_CTL_MAGIC            0x4155524146424354ULL /* "AURAFBCT" */
+#define AURA_FB_SHADOW_CTL_QUERY_CAPS       3ULL
+#define AURA_CAP_VALID                      (1ULL << 63)
+#define AURA_CAP_USB_PROXY_CTL              (1ULL << 3)
+
+#define AURA_USB_PROXY_CTL_MAGIC            0x4155524155534250ULL /* "AURAUSBP" */
+#define AURA_USB_PROXY_CTL_REATTACH         1ULL
+#define AURA_USB_PROXY_CTL_REATTACH_UNSEEN  2ULL
+#define AURA_USB_PROXY_CTL_DETACH           3ULL
+#define AURA_USB_PROXY_CTL_PAUSE            4ULL
+
+static BOOLEAN QueryAuraUsbProxyCtlCap(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    register ULONG64 x0 __asm__("x0") = AURA_FB_SHADOW_CTL_MAGIC;
+    register ULONG64 x1 __asm__("x1") = AURA_FB_SHADOW_CTL_QUERY_CAPS;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    return ((x0 & (AURA_CAP_VALID | AURA_CAP_USB_PROXY_CTL)) ==
+            (AURA_CAP_VALID | AURA_CAP_USB_PROXY_CTL)) ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+static void NotifyAuraUsbProxyCtl(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, ULONG64 Action) {
+    if (!Ctx->AuraUsbProxyCtlSupported) {
+        return;
+    }
+#if defined(_M_ARM64) || defined(__aarch64__)
+    register ULONG64 x0 __asm__("x0") = AURA_USB_PROXY_CTL_MAGIC;
+    register ULONG64 x1 __asm__("x1") = Action;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+#else
+    UNREFERENCED_PARAMETER(Action);
+#endif
+}
+
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
 static const GUID kTypecGuidConsoleDisplayState = {
     0x6fe69556, 0x704a, 0x47a0,
@@ -1565,6 +1602,110 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
     BOOLEAN flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
 
+    /*
+     * On a proxy-shared port, Aura runs a USB2 DWC3 device gadget (CDC serial)
+     * rather than a guest xHCI host. When two awake DRP hosts connect after an
+     * untethered boot, Ace3 may negotiate DFP (host) data role, leaving the
+     * attached host in UFP so it never enumerates Aura's CDC device. Request a
+     * USB-PD data-role swap to UFP ("SWUF") -- and if rejected while sourcing
+     * power, a power-role swap to sink ("SWSk") -- only when an actual USB2
+     * connection is active (never on charge-only or USB4/TBT links), bounding
+     * retries so non-DRP peripherals never loop.
+     */
+    if (Port->ProxyUsb4Only) {
+        if (!plugPresent) {
+            Port->ProxyPlugSettleTicks = 0u;
+            Port->ProxyUfpSwapAttempts = 0u;
+            Port->ProxyUfpSwapCooldown = 0u;
+        } else {
+            BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
+            BOOLEAN isSrc     = ((status & ACE3_STATUS_PORT_ROLE_SRC) != 0u);
+            BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            if (!isDfp || !usb2Conn) {
+                Port->ProxyUfpSwapAttempts = 0u;
+                Port->ProxyUfpSwapCooldown = 0u;
+            } else if (!usb4OrTbt) {
+                if (Port->ProxyPlugSettleTicks < 2u) {
+                    Port->ProxyPlugSettleTicks++;
+                } else if (Port->ProxyUfpSwapCooldown > 0u) {
+                    Port->ProxyUfpSwapCooldown--;
+                } else if (Port->ProxyUfpSwapAttempts < 4u) {
+                    uint8_t swOut[16] = { 0 };
+                    NTSTATUS swSt = Ace3Exec4cc(Ctx, Port, "SWUF", NULL, 0, swOut, sizeof(swOut));
+                    Port->ProxyUfpSwapAttempts++;
+                    Port->ProxyUfpSwapCooldown = 4u; /* ~1 s between bounded retries */
+                    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                              "port%u (proxy-usb4): DFP negotiated (STATUS=0x%08x DS=0x%08x); issued SWUF attempt=%u st=0x%08x rc=0x%02x\n",
+                              Port->PortIndex, status, dataStatus, Port->ProxyUfpSwapAttempts, swSt, swOut[0] & 0x0Fu);
+                    /* Refresh STATUS/DATA_STATUS so snapshot reflects any immediate swap. */
+                    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
+                    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+                    plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
+                    flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+                    isDfp       = (status & ACE3_STATUS_DATA_ROLE_DFP) != 0;
+                    isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
+
+                    if (plugPresent && isDfp && isSrc &&
+                        (!NT_SUCCESS(swSt) || (swOut[0] & 0x0Fu) != 0u)) {
+                        uint8_t prOut[16] = { 0 };
+                        NTSTATUS prSt = Ace3Exec4cc(Ctx, Port, "SWSk", NULL, 0, prOut, sizeof(prOut));
+                        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                                  "port%u (proxy-usb4): SWUF did not flip SRC/DFP; issued SWSk st=0x%08x rc=0x%02x\n",
+                                  Port->PortIndex, prSt, prOut[0] & 0x0Fu);
+                        if (NT_SUCCESS(prSt) && (prOut[0] & 0x0Fu) == 0u) {
+                            Port->ProxyUfpSwapCooldown = 1u; /* follow up with SWUF on next tick */
+                        }
+                        (void)Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
+                        (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+                        plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
+                        flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+                    }
+                }
+            }
+        }
+
+        /*
+         * Synchronize Aura's USB2 DWC3 proxy and eUSB2 PHY with Port 0 attach,
+         * unplug, charge-only, UFP data-role swap, and USB4/TBT transitions.
+         */
+        uint8_t proxyState = 0u; /* 0=UNPLUGGED, 1=USB2_UFP, 2=USB4, 3=PLUGGED_OTHER */
+        if (plugPresent) {
+            BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
+            BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            if (usb4OrTbt) {
+                proxyState = 2u;
+            } else if (!isDfp && usb2Conn) {
+                proxyState = 1u;
+            } else {
+                proxyState = 3u;
+            }
+        }
+        if (ForceApply || proxyState != Port->ProxyUsb2State) {
+            uint8_t prevState = Port->ProxyUsb2State;
+            Port->ProxyUsb2State = proxyState;
+            if (proxyState == 1u) {
+                ULONG64 act = ForceApply ? AURA_USB_PROXY_CTL_REATTACH_UNSEEN
+                                         : AURA_USB_PROXY_CTL_REATTACH;
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): USB2 UFP ready (%u->%u force=%u); notifying Aura act=%llu\n",
+                          Port->PortIndex, prevState, proxyState, ForceApply ? 1u : 0u, act);
+                NotifyAuraUsbProxyCtl(Ctx, act);
+            } else if (proxyState == 2u) {
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): USB4/TBT active (%u->%u); pausing Aura USB2 proxy\n",
+                          Port->PortIndex, prevState, proxyState);
+                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_PAUSE);
+            } else {
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): non-USB2-UFP state (%u->%u force=%u); detaching Aura USB2 proxy\n",
+                          Port->PortIndex, prevState, proxyState, ForceApply ? 1u : 0u);
+                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_DETACH);
+            }
+        }
+    }
+
     uint32_t desiredMode = APPLE_TYPEC_MODE_OFF;
     if (Port->OverrideMode != APPLE_TYPEC_MODE_AUTO) {
         desiredMode = Port->OverrideMode;
@@ -2224,6 +2365,10 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         port->ReconfigCount         = 0u;
         port->ModeRetryCooldown     = 0u;
         port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+        port->ProxyPlugSettleTicks  = 0u;
+        port->ProxyUfpSwapAttempts  = 0u;
+        port->ProxyUfpSwapCooldown  = 0u;
+        port->ProxyUsb2State        = 0u;
         port->DpAuxOn               = FALSE;
         port->DpXbarRouted          = FALSE;
         port->DpXbarLinkUp          = FALSE;
@@ -2263,6 +2408,9 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
         WdfWaitLockRelease(ctx->DpLock);
     }
     ctx->HibernateExit = FALSE;
+    ctx->AuraUsbProxyCtlSupported = QueryAuraUsbProxyCtlCap();
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "D0Entry: AuraUsbProxyCtlSupported=%u\n",
+              ctx->AuraUsbProxyCtlSupported ? 1u : 0u);
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
