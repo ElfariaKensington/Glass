@@ -351,6 +351,22 @@ bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t strid
            stride == ASI_DISP_J414S_STRIDE;
 }
 
+uint32_t asi_disp_panel_notch_rows(uint32_t panel_w, uint32_t panel_h)
+{
+    uint32_t below_16_10;
+    uint32_t diff;
+
+    if (panel_w < 2560u || (panel_w & 15u) != 0u)
+        return 0u;
+    below_16_10 = (panel_w / 16u) * 10u;
+    if (panel_h <= below_16_10)
+        return 0u;
+    diff = panel_h - below_16_10;
+    if (diff < 32u || diff > 96u || (diff & 1u) != 0u)
+        return 0u;
+    return diff;
+}
+
 static void scaled_mode_try_append(struct asi_disp_mode_size *out,
                                    uint32_t *count, uint32_t max_out,
                                    uint32_t panel_w, uint32_t panel_h,
@@ -399,6 +415,7 @@ uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
     static const struct asi_disp_mode_size std_modes[] = {
         { 2560u, 1600u },
         { 2560u, 1440u },
+        { 2048u, 1280u },
         { 1920u, 1200u },
         { 1920u, 1080u },
         { 1680u, 1050u },
@@ -408,6 +425,7 @@ uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
         { 1280u, 720u  },
     };
     uint32_t count = 0u;
+    uint32_t notch_rows;
     uint32_t i;
 
     if (out == NULL || max_out == 0u || panel_w == 0u || panel_h == 0u)
@@ -418,6 +436,14 @@ uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
     count++;
     if (panel_w < 640u || panel_h < 480u)
         return count;
+    /* On notched panels, expose the exact 16:10 below-notch native resolution
+     * right after full native so Windows Display Settings can toggle the notch
+     * area off/on without scaling blur (e.g. 3024x1890 on 3024x1964). */
+    notch_rows = asi_disp_panel_notch_rows(panel_w, panel_h);
+    if (notch_rows != 0u) {
+        scaled_mode_try_append(out, &count, max_out, panel_w, panel_h,
+                               panel_w, panel_h - notch_rows);
+    }
     /* Emit native-aspect scaled modes first, then standard 16:10 / 16:9 modes,
      * keeping all entries 16-pixel width-aligned (64B DCP stride alignment). */
     for (i = 0u; i < sizeof(aspect_widths) / sizeof(aspect_widths[0]); i++) {
@@ -461,6 +487,9 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
     uint32_t dh = 0u;
     uint32_t dx = 0u;
     uint32_t dy = 0u;
+    uint32_t notch_rows;
+    uint32_t active_h;
+    bool notchless_mode;
 
     if (dst == NULL)
         return ASI_DISP_ERR_ARGUMENT;
@@ -480,6 +509,18 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
         return ASI_DISP_OK;
     }
 
+    notch_rows = asi_disp_panel_notch_rows(panel_w, panel_h);
+    active_h = panel_h - notch_rows;
+    /* On notched panels, 16:10 and wider modes (3024x1890, 2560x1600,
+     * 2048x1280, 1920x1200, 1920x1080, 1680x1050, 1440x900, 1280x800, ...)
+     * target the below-notch 16:10 active area so the camera band stays pure
+     * black even if Windows commits STRETCHED. Modes taller than 16:10
+     * (native-aspect modes like 2560x1662, 1920x1248) keep full-panel
+     * scaling including the notch area. */
+    notchless_mode = (notch_rows != 0u &&
+                      (uint64_t)src_w * (uint64_t)active_h >=
+                          (uint64_t)panel_w * (uint64_t)src_h);
+
     switch (scaling) {
     case ASI_DISP_SCALING_IDENTITY:
         return ASI_DISP_ERR_RANGE;
@@ -487,17 +528,38 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
         dw = src_w;
         dh = src_h;
         dx = (panel_w - dw) / 2u;
-        dy = (panel_h - dh) / 2u;
+        if (notch_rows != 0u && dh <= active_h)
+            dy = notch_rows + (active_h - dh) / 2u;
+        else
+            dy = (panel_h - dh) / 2u;
         break;
     case ASI_DISP_SCALING_STRETCHED:
-        dw = panel_w;
-        dh = panel_h;
-        dx = 0u;
-        dy = 0u;
+        if (notchless_mode) {
+            dx = 0u;
+            dy = notch_rows;
+            dw = panel_w;
+            dh = active_h;
+        } else {
+            dx = 0u;
+            dy = 0u;
+            dw = panel_w;
+            dh = panel_h;
+        }
         break;
     case ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX:
-        if ((uint64_t)src_w * (uint64_t)panel_h >=
-            (uint64_t)panel_w * (uint64_t)src_h) {
+        if (notchless_mode) {
+            dw = panel_w;
+            dh = (uint32_t)(((uint64_t)panel_w * (uint64_t)src_h +
+                             (uint64_t)src_w / 2u) /
+                            (uint64_t)src_w);
+            if (dh == 0u)
+                dh = 1u;
+            if (dh > active_h)
+                dh = active_h;
+            dx = 0u;
+            dy = notch_rows + (active_h - dh) / 2u;
+        } else if ((uint64_t)src_w * (uint64_t)panel_h >=
+                   (uint64_t)panel_w * (uint64_t)src_h) {
             dw = panel_w;
             dh = (uint32_t)(((uint64_t)panel_w * (uint64_t)src_h +
                              (uint64_t)src_w / 2u) /
@@ -506,6 +568,8 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
                 dh = 1u;
             if (dh > panel_h)
                 dh = panel_h;
+            dx = (panel_w - dw) / 2u;
+            dy = (panel_h - dh) / 2u;
         } else {
             dh = panel_h;
             dw = (uint32_t)(((uint64_t)panel_h * (uint64_t)src_w +
@@ -515,9 +579,9 @@ int asi_disp_compute_scaled_dst_rect(uint32_t src_w, uint32_t src_h,
                 dw = 1u;
             if (dw > panel_w)
                 dw = panel_w;
+            dx = (panel_w - dw) / 2u;
+            dy = (panel_h - dh) / 2u;
         }
-        dx = (panel_w - dw) / 2u;
-        dy = (panel_h - dh) / 2u;
         break;
     default:
         return ASI_DISP_ERR_RANGE;

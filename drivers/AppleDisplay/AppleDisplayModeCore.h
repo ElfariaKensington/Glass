@@ -275,10 +275,17 @@ struct asi_disp_rect {
     uint32_t height;
 };
 
+/* Return the height in physical rows of the top camera-housing (notch) band on
+ * notched 16:10+notch panels (e.g. 74 rows on 3024x1964 / 3456x2234, 64 rows
+ * on 2560x1664 / 2880x1864), or 0 for non-notched panels. */
+uint32_t asi_disp_panel_notch_rows(uint32_t panel_w, uint32_t panel_h);
+
 /* Populate supported source modes for a native panel_w x panel_h display.
- * Index 0 is always the native panel mode; subsequent entries are lower
- * resolutions with 16-pixel-aligned widths (so BGRA32 packed stride is 64B
- * aligned for DCP) within DCP's 4x hardware upscale limit. */
+ * Index 0 is always the native panel mode; on notched panels index 1 is the
+ * exact 16:10 notchless native mode (panel_w x (panel_h - notch_rows));
+ * subsequent entries are lower resolutions with 16-pixel-aligned widths (so
+ * BGRA32 packed stride is 64B aligned for DCP) within DCP's 4x hardware
+ * upscale limit. */
 uint32_t asi_disp_scaled_modes_for_panel(uint32_t panel_w, uint32_t panel_h,
                                          struct asi_disp_mode_size *out,
                                          uint32_t max_out);
