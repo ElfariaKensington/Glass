@@ -2454,10 +2454,12 @@ static NTSTATUS AgxwUpdatePageTable(
                      AgxwUatEntryFrame(old_hw) != AgxwUatEntryFrame(new_hw));
                 if (frame_changed) {
                     if (new_valid_entry)
-                        AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
+                        AgxwShadowUatLeafRefIncLocked(
+                            Adapter, table_shadow->OwnerProcess, new_hw);
                     if (old_valid)
                         AgxwShadowUatLeafRefDecDeferredLocked(
-                            Adapter, old_hw, &deferred_shadows);
+                            Adapter, table_shadow->OwnerProcess, old_hw,
+                            &deferred_shadows);
                 }
             }
             /* Part 6 (C71): VidMm's page and the twin agree here again. */
@@ -2810,7 +2812,8 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
                 changed_valid++;
                 if (track_leaf_shadows)
                     AgxwShadowUatLeafRefDecDeferredLocked(
-                        Adapter, old_hw, &drop_deferred_shadows);
+                        Adapter, table_shadow->OwnerProcess, old_hw,
+                        &drop_deferred_shadows);
             }
         }
         if (count != 0u && AgxwNeedsUatTableClean(Adapter))
@@ -4074,10 +4077,12 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                          AgxwUatEntryFrame(old_hw) != AgxwUatEntryFrame(new_hw));
                     if (frame_changed) {
                         if (new_valid_entry)
-                            AgxwShadowUatLeafRefIncLocked(Adapter, new_hw);
+                            AgxwShadowUatLeafRefIncLocked(
+                                Adapter, destination->OwnerProcess, new_hw);
                         if (old_valid)
                             AgxwShadowUatLeafRefDecDeferredLocked(
-                                Adapter, old_hw, &copy_deferred_shadows);
+                                Adapter, destination->OwnerProcess, old_hw,
+                                &copy_deferred_shadows);
                     }
                 }
                 AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);

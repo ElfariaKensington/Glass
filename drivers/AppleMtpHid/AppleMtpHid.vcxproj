@@ -36,6 +36,7 @@
     <ClCompile Include="AppleMtpBootstrap.c" />
     <ClCompile Include="AppleMtpHid.c" />
     <ClCompile Include="AppleTrackpadHaptics.c" />
+    <ClCompile Include="..\AppleSpiHid\AppleTrackpadMouse.c" />
     <ClCompile Include="..\AppleSpiHid\AppleTrackpadPrecision.c" />
     <ClCompile Include="AppleMtpHidDriver.c" />
     <ClInclude Include="AppleDockChannel.h" />

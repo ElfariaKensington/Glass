@@ -689,6 +689,39 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
     return ASI_DIRECT_SESSION_OK;
 }
 
+/* F16 C13: the firmware that owned the in-flight A408 is gone. Swap ids
+ * restart with the new firmware, so the floor follows the client. */
+int asi_direct_external_cold_restarted(struct asi_direct_external *b)
+{
+    struct asi_direct_external_surface *f;
+
+    if (b == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->session == NULL || !b->session->started)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (b->pending) {
+        f = find(b, b->target);
+        if (f != NULL && b->target != b->current) {
+            f->retired = 1;
+            b->session->live_slots &= ~(UINT32_C(1) <<
+                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
+        }
+        event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
+    }
+    b->pending = 0;
+    b->pending_id = 0;
+    b->published_id = NULL;
+    b->internal_op = 0;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    b->cursor_pending = 0;
+    b->cursor_id = 0;
+    b->last_id = b->session->client.last_swap_id;
+    if (b->closing && !b->restore_complete)
+        b->closed = 1; /* the restore swap died with the old firmware */
+    return b->closed ? ASI_DIRECT_SESSION_ERR_STATE : ASI_DIRECT_SESSION_OK;
+}
+
 int asi_direct_external_cursor_present(struct asi_direct_external *b,
     const struct asi_direct_owner *o, uint32_t *submit_ret_out)
 {

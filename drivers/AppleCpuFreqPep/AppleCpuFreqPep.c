@@ -77,6 +77,15 @@ static volatile LONG gRegisteredProcessors = 0;
 static volatile LONG64 gNotifications[64];
 static volatile LONG64 gIdleExecutes = 0;
 static volatile LONG64 gDeepIdleExecutes = 0;
+/*
+ * Platform idle state 0 is "every registered CPU idle at once". The CPU that completes it
+ * (IDLE_EXECUTE with PlatformState 0) stores the generic-timer count in gPlatformIdleStart. The
+ * first CPU to leave idle afterwards, whichever it is, ends the interval and adds it to
+ * gPlatformIdleTicks, so the residency Windows reads is measured time, not an estimate.
+ */
+static volatile LONG64 gPlatformIdleStart = 0;
+static volatile LONG64 gPlatformIdleTicks = 0;
+static volatile LONG64 gPlatformIdleEntries = 0;
 static BOOLEAN gDeepWfiSupported = FALSE;
 static NTSTATUS gRegistrationStatus = STATUS_UNSUCCESSFUL;
 static PEP_KERNEL_INFORMATION gKernelInfo;
@@ -169,6 +178,45 @@ AuraStandbyCtl(ULONGLONG Op)
 #endif
 }
 
+static ULONG64
+ReadGenericTimerCount(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    ULONG64 v;
+    __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+    return v;
+#else
+    return 0ULL;
+#endif
+}
+
+static ULONG64
+ReadGenericTimerFrequency(VOID)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    ULONG64 v;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+#else
+    return 0ULL;
+#endif
+}
+
+/* Called by every CPU when it leaves idle: the first one ends a platform idle interval. */
+static VOID
+PlatformIdleLeave(VOID)
+{
+    LONG64 start;
+
+    if (ReadNoFence64(&gPlatformIdleStart) == 0)
+        return;
+    start = InterlockedExchange64(&gPlatformIdleStart, 0);
+    if (start != 0) {
+        ULONG64 now = ReadGenericTimerCount();
+        if (now > (ULONG64)start)
+            InterlockedAdd64(&gPlatformIdleTicks, (LONG64)(now - (ULONG64)start));
+    }
+}
 static VOID
 ExecuteAuraDeepWfi(VOID)
 {
@@ -588,7 +636,51 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         return FALSE;
 
     if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATES) {
-        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount = 0;
+        ((PPEP_PPM_QUERY_PLATFORM_STATES)Data)->PlatformStateCount = 1u;
+        return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE) {
+        PPEP_PPM_QUERY_PLATFORM_STATE p = (PPEP_PPM_QUERY_PLATFORM_STATE)Data;
+        ULONG i;
+        ULONG used = 0u;
+
+        if (p->StateIndex != 0u)
+            return FALSE;
+        /*
+         * Any CPU may complete the state, from its WFI (state 0) or deeper, but only while every
+         * other registered CPU is idle too. DependencyArrayCount is the OS's array size: read
+         * it, never write it.
+         */
+        for (i = 0; i < APPLE_CPUFREQ_CORE_MAX_CPUS; i++) {
+            if (!gCpus[i].Registered || gCpus[i].KernelHandle == NULL)
+                continue;
+            if (used >= p->State.DependencyArrayCount)
+                return FALSE;
+            p->State.DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle;
+            p->State.DependencyArray[used].ExpectedState = 0u;
+            p->State.DependencyArray[used].AllowDeeperStates = TRUE;
+            p->State.DependencyArray[used].LooseDependency = FALSE;
+            used++;
+        }
+        if (used == 0u)
+            return FALSE;
+        p->State.InitiatingProcessor = NULL;
+        p->State.InitiatingState = 0u;
+        p->State.Latency = 100u;            /* 10 us */
+        p->State.BreakEvenDuration = 2000u; /* 200 us */
+        p->State.DependencyArrayUsed = used;
+        return TRUE;
+    }
+    if (Notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES) {
+        PPEP_PPM_PLATFORM_STATE_RESIDENCIES p =
+            (PPEP_PPM_PLATFORM_STATE_RESIDENCIES)Data;
+        if (p->Count >= 1u && p->States != NULL) {
+            ULONG64 ticks = (ULONG64)InterlockedCompareExchange64(&gPlatformIdleTicks, 0, 0);
+            p->States[0].Residency =
+                AppleCpuFreqTicksTo100ns(ticks, ReadGenericTimerFrequency());
+            p->States[0].TransitionCount =
+                (ULONG64)InterlockedCompareExchange64(&gPlatformIdleEntries, 0, 0);
+        }
         return TRUE;
     }
     if (Notification == PEP_NOTIFY_PPM_QUERY_VETO_REASONS) {
@@ -682,7 +774,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_TEST_IDLE_STATE p = (PPEP_PPM_TEST_IDLE_STATE)Data;
         ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
         if (p->ProcessorState <= maxIdle &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+             p->PlatformState == 0u)) {
             p->VetoReason = PEP_IDLE_VETO_NONE;
             return TRUE;
         }
@@ -692,7 +785,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
         ULONG maxIdle = gDeepWfiSupported ? 1u : 0u;
         if (p->ProcessorState <= maxIdle &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+            (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+             p->PlatformState == 0u)) {
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
@@ -700,19 +794,30 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     }
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE p = (PPEP_PPM_IDLE_EXECUTE)Data;
-        if (p->ProcessorState == 0u &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+        BOOLEAN platOk = (p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ||
+                          p->PlatformState == 0u);
+        BOOLEAN platformEnter = (p->PlatformState == 0u);
+        if (p->ProcessorState == 0u && platOk) {
             InterlockedExchange(&cpu->IsIdle, 1);
+            if (platformEnter) {
+                InterlockedIncrement64(&gPlatformIdleEntries);
+                InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount());
+            }
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+            PlatformIdleLeave();
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
             return TRUE;
         }
-        if (gDeepWfiSupported && p->ProcessorState == 1u &&
-            p->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE) {
+        if (gDeepWfiSupported && p->ProcessorState == 1u && platOk) {
             InterlockedExchange(&cpu->IsIdle, 1);
+            if (platformEnter) {
+                InterlockedIncrement64(&gPlatformIdleEntries);
+                InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount());
+            }
             ExecuteAuraDeepWfi();
+            PlatformIdleLeave();
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);

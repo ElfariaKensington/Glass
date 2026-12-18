@@ -1104,8 +1104,15 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(name, L"AppleCentauriWifiD0V1");
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[9], stage, fault[72], count = 0;
-    UNREFERENCED_PARAMETER(Previous);
-    if (w->DataReady) return STATUS_NOT_SUPPORTED;
+    if (w->DataReady) {
+        /* D0 after D3 (sleep, hibernation): this firmware load cannot start
+         * the function again and the bus has clamped the N1, so touch nothing
+         * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
+         * firmware and enumerates this radio again; ask for it in case only
+         * this radio was powered down (a no-op once the bus has queued it). */
+        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
     stage = 1; status = CenStart(&w->Bus);
     if (NT_SUCCESS(status)) { stage = 2; status = WifiRadioStart(w); }

@@ -870,7 +870,8 @@ static VOID AgxwReleasePageTableShadowLocked(
             uint64_t val = (uint64_t)entries[e];
 
             if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                AgxwShadowUatLeafRefDecDeferredLocked(Adapter, val, &deferred_shadows);
+                AgxwShadowUatLeafRefDecDeferredLocked(
+                    Adapter, Shadow->OwnerProcess, val, &deferred_shadows);
         }
         if (deferred_shadows != NULL) {
             if (AgxwUsesAgx3Backend(Adapter)) {
@@ -1856,7 +1857,7 @@ ULONG AgxwTwinZeroForNewUseLocked(
                 entries[index] = 0;
                 if (track_leaf_shadows)
                     AgxwShadowUatLeafRefDecDeferredLocked(
-                        Adapter, entry, &deferred_shadows);
+                        Adapter, Twin->OwnerProcess, entry, &deferred_shadows);
             } else if (entry != 0u) {
                 entries[index] = 0;
             }
@@ -2060,7 +2061,7 @@ static ULONG AgxwTwinFramesUnnameLocked(
                 if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                     Adapter->AllocationShadowLookupCount != 0u)
                     AgxwShadowUatLeafRefDecDeferredLocked(
-                        Adapter, value, &deferred_shadows);
+                        Adapter, shadow->OwnerProcess, value, &deferred_shadows);
                 if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
                     AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                                          1u, 'T', (UCHAR)Event, NULL, 0u, 0u);
@@ -2511,6 +2512,8 @@ VOID AgxwPageTableTransactionCommitLocked(
         if (plan->NewShadow) {
             AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
         } else if (shadow->OwnerProcess != plan->OwnerProcess) {
+            AgxwShadowUatLeafTransferOwnerLocked(
+                Adapter, shadow->OwnerProcess, plan->OwnerProcess, shadow);
             AgxwPageTableTwinOwnerNoteLocked(Adapter, shadow->OwnerProcess, FALSE);
             AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
         }
@@ -2539,7 +2542,8 @@ VOID AgxwPageTableTransactionCommitLocked(
                 for (e = 0u; e < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); e++) {
                     uint64_t val = (uint64_t)rebuilt_entries[e];
                     if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                        AgxwShadowUatLeafRefIncLocked(Adapter, val);
+                        AgxwShadowUatLeafRefIncLocked(
+                            Adapter, shadow->OwnerProcess, val);
                 }
             }
             if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
@@ -4061,7 +4065,7 @@ static ULONG AgxwRevokeFramesDeferredLocked(
             if ((!shadow->LevelRecorded || shadow->TableLevel == 0u) &&
                 Adapter->AllocationShadowLookupCount != 0u)
                 AgxwShadowUatLeafRefDecDeferredLocked(
-                    Adapter, value, DeferredShadows);
+                    Adapter, shadow->OwnerProcess, value, DeferredShadows);
             if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
                 AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                                      1u, 'A', (UCHAR)Operation, NULL, 0u, 0u);

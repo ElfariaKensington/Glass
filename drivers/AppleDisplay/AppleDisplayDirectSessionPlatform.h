@@ -160,6 +160,13 @@ NTSTATUS AppleDisplayDirectOwnerFlipBegin(_In_opt_ const LONG *Damage,
                                         _Out_ ULONG *Index, _Out_ LONG *Copy,
                                         _Out_ BOOLEAN *CopyValid);
 VOID AppleDisplayDirectOwnerFlipCommit(_In_ BOOLEAN Drawn);
+/* Adapter power (PASSIVE, no AppleDisplay lock held). Suspend holds the
+ * service thread off the session from adapter D3. Resume, at adapter D0,
+ * reads the DART roots again: a warm DCP runs on; one iBoot cold-booted
+ * (S4) is restarted on its new roots and the panel given back to whoever
+ * owned it; anything else stops the run without touching the DCP. */
+VOID AppleDisplayDirectOwnerSuspend(VOID);
+NTSTATUS AppleDisplayDirectOwnerResume(VOID);
 /* PASSIVE_LEVEL. Stops the service thread and writes the final records. */
 VOID AppleDisplayDirectOwnerStop(VOID);
 /* Graceful normal lifecycle: exact POST restore plus all external token

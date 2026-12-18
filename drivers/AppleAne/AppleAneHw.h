@@ -19,6 +19,8 @@ VOID AneHwGetVersionStrings(
     _Out_ const WCHAR **OutBios,
     _Out_ const WCHAR **OutArch);
 NTSTATUS AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage);
+VOID AneHwSuspend(_In_ ANE_HW_HANDLE Handle);
+NTSTATUS AneHwResume(_In_ ANE_HW_HANDLE Handle);
 NTSTATUS AneHwDispatch(
     _In_ ANE_HW_HANDLE Handle,
     _In_ uint32_t IoControlCode,

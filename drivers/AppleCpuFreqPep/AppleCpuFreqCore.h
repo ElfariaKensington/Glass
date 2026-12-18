@@ -206,3 +206,7 @@ bool AppleCpuFreqLpmBudgetStep(
 
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
+
+/* Generic-timer ticks at FrequencyHz -> 100 ns units, without overflow for any tick count
+ * (saturates at UINT64_MAX). A zero frequency yields 0. */
+uint64_t AppleCpuFreqTicksTo100ns(uint64_t Ticks, uint64_t FrequencyHz);

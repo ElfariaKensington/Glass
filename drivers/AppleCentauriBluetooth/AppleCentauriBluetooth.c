@@ -568,8 +568,15 @@ NTSTATUS BtPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) 
 }
 NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     BT_DEVICE *b = BtGet(Device); NTSTATUS status;
-    UNREFERENCED_PARAMETER(Previous);
-    if (b->ChildAdded) return STATUS_NOT_SUPPORTED; /* Reinit/resume is unqualified. */
+    if (b->ChildAdded) {
+        /* D0 after D3 (sleep, hibernation): this firmware load cannot start
+         * the function again and the bus has clamped the N1, so touch nothing
+         * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
+         * firmware and enumerates this radio again; ask for it in case only
+         * this radio was powered down (a no-op once the bus has queued it). */
+        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     status = CenStart(&b->Bus);
     if (NT_SUCCESS(status)) status = BtOpenRings(b);

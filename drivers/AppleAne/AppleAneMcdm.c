@@ -535,10 +535,22 @@ static NTSTATUS
 AneDdiSetPowerState(_In_ PVOID MiniportDeviceContext, _In_ ULONG DeviceUid,
                     _In_ DEVICE_POWER_STATE DevicePowerState, _In_ POWER_ACTION ActionType)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+
     UNREFERENCED_PARAMETER(DeviceUid);
-    UNREFERENCED_PARAMETER(DevicePowerState);
     UNREFERENCED_PARAMETER(ActionType);
+
+    if (!a || !a->Hw)
+        return STATUS_SUCCESS;
+
+    /*
+     * The engine is stopped on the way down, so D0 can always boot it from the
+     * powered-off state: after a short D3, an aborted sleep and hibernation alike.
+     */
+    if (DevicePowerState != PowerDeviceD0)
+        AneHwSuspend(a->Hw);
+    else
+        a->StartHwStatus = AneHwResume(a->Hw);
     return STATUS_SUCCESS;
 }
 

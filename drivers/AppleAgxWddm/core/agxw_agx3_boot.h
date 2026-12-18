@@ -614,6 +614,11 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t default_max_power_mw;      /* RegionC default max power cap (mW) */
+    uint32_t default_pstate_cap_a;      /* RegionC default P-state cap A (x100) */
+    uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
+    uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
+    uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -693,6 +698,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
  * every graph/table/DMA allocation and every mapping until reboot. */
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+
+/* After a wake that may have cut the GPU's power (hibernation): whether this
+ * running session is gone, read from what a cold boot leaves behind. The
+ * caller holds every runtime user out. Never writes; reads no register of an
+ * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
+ * running, and for the firmware families with a boot of their own. */
+#define AGXW_G17_POWER_KEPT 0u
+#define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
+#define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
+/* The complete startup again, only after agxw_g17_boot_power_lost() says so
+ * (refused otherwise). Everything the old session owned is forgotten: no
+ * firmware holds it, so its memory may be used again for the new one. The
+ * contract is agxw_g17_boot_run's. */
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config);
 
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
@@ -1017,7 +1040,11 @@ enum agxw_g17_ddi_reason {
      * every other VM go on. Journalled once per VM; status = the failure,
      * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
      * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
-    AGXW_G17_REASON_CONTAINED = 53
+    AGXW_G17_REASON_CONTAINED = 53,
+    /* SERVICE: the GPU had lost its power while suspended (hibernation) and
+     * its firmware was started again; status = the result, where = what showed
+     * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
+    AGXW_G17_REASON_COLD_RESTART = 54
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {
@@ -1190,6 +1217,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
 #define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

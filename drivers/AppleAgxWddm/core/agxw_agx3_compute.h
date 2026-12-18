@@ -368,6 +368,9 @@ int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint
 int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
                                            uint8_t g17p_regs,
                                            struct agxw_g17_sksm_prepared *out);
+int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                             uint8_t g17p_regs, uint32_t wait_frag_gen,
+                                             struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_kick(uint32_t generation, uint8_t out[AGXW_G17_SKSM_ADD_KICKS_BYTES]);
 
 /* M5ApplicationCompute::new before any allocation: ENOTSUPP for a sampler
@@ -407,6 +410,13 @@ int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
                                 uint32_t generation, uint32_t slot, int pipelined,
                                 const struct agxw_g17_compute_registration *registration,
                                 uint8_t *desc_staging);
+int agxw_g17_compute_stage_slot_wait(const struct agxw_g17_compute_objects *objects,
+                                     const struct agxw_g17_compute_owner *owner,
+                                     const struct agxw_g17_translated_compute *command,
+                                     uint32_t generation, uint32_t slot, int pipelined,
+                                     uint32_t wait_frag_gen,
+                                     const struct agxw_g17_compute_registration *registration,
+                                     uint8_t *desc_staging);
 /* publish_dispatch: POINTERS+0x40 = head(generation) after the checks. */
 int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
                                       const struct agxw_g17_compute_registration *registration);

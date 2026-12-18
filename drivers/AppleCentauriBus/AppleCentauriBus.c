@@ -18,6 +18,8 @@ typedef struct _BUS_CONTEXT {
     volatile LONG ConfigReferences;
     ULONG StopCount,StopTrail[12][2]; /* AppleCentauriBusStopV1: step, status */
     volatile LONG RecoveryRequested; /* one owner restart per start */
+    BOOLEAN Suspended; /* D3 after a READY start: the N1 is clamped, D0 must reload */
+    WDFWORKITEM ResumeWork;
 } BUS_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUS_CONTEXT,BusContext)
 typedef struct _CHILD_CONTEXT {
@@ -558,17 +560,46 @@ NTSTATUS BusRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     }
     Unmap(b);WdfObjectDereference(Device);BusMark(b,0x24,STATUS_SUCCESS);return STATUS_SUCCESS;
 }
+/* Sleep and hibernation (BUS.md S1-S9). The radios enter D3 first and quiet
+ * their functions but keep their leases and pages, so D3 here never frees the
+ * core (S1). It clamps the whole N1 the way release does, which stops the
+ * Control firmware's DMA before the hibernation image is written (S4). The
+ * firmware cannot start a function twice on one load (S2), so D0 after that
+ * D3, warm or cold, reloads it the only way there is: this device restarts,
+ * which re-runs prepare (relink included, S7) and enumerates both radios
+ * again. The restart is queued from a work item (S6) and does not count
+ * against the crash-recovery budget (S5). */
+static VOID BusResumeRestart(WDFWORKITEM Item) {
+    BUS_CONTEXT *b=BusContext(WdfWorkItemGetParentObject(Item));
+    BusMark(b,0x13,STATUS_SUCCESS);
+    WdfDeviceSetFailed(b->Device,WdfDeviceFailedAttemptRestart);
+}
 NTSTATUS BusD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
-    BUS_CONTEXT *b=BusContext(Device);UNREFERENCED_PARAMETER(Previous);
+    BUS_CONTEXT *b=BusContext(Device);
+    if(b->Suspended) {
+        b->Suspended=FALSE;
+        /* No new leases and no consumer recovery calls on this load. */
+        WdfWaitLockAcquire(b->Lock,NULL);b->Provider.Closing=TRUE;WdfWaitLockRelease(b->Lock);
+        if(!InterlockedExchange(&b->RecoveryRequested,1) && b->ResumeWork) {
+            WdfWorkItemEnqueue(b->ResumeWork);BusMark(b,0x11,(NTSTATUS)Previous);
+        } else BusMark(b,0x14,(NTSTATUS)Previous);
+        return STATUS_SUCCESS;
+    }
+    /* S8: a start that never reached READY has nothing to reload. */
     return !b->Closing && b->Provider.Core.phase==CEN_READY?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS BusD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
-    BUS_CONTEXT *b=BusContext(Device);
+    BUS_CONTEXT *b=BusContext(Device);NTSTATUS status;
     BusMark(b,0x10,(NTSTATUS)Target);
-    /* A PnP stop or restart leaves D0 for D3 (not D3Final) before release;
-     * failing it left the device needing a reboot. Release does the teardown;
-     * the device is not re-entered without a new prepare. */
-    if(Target!=WdfPowerDeviceD3Final)b->Closing=TRUE;
+    if(Target==WdfPowerDeviceD3Final) {
+        b->Closing=TRUE;
+    } else if(b->ResourcesHeld && !b->Closing && b->Provider.OwnerHeld && b->Provider.Core.phase==CEN_READY) {
+        WdfWaitLockAcquire(b->Lock,NULL);
+        status=Quiet(b,-1)?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+        WdfWaitLockRelease(b->Lock);
+        /* S9: a failed clamp still reloads on D0; release retries the drain. */
+        b->Suspended=TRUE;BusMark(b,0x12,status);
+    }
     return STATUS_SUCCESS;
 }
 NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
@@ -580,6 +611,11 @@ NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     WdfDeviceInitSetPnpPowerEventCallbacks(Init,&pnp);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a,BUS_CONTEXT);a.ExecutionLevel=WdfExecutionLevelPassive;
     status=WdfDeviceCreate(&Init,&a,&device);if(!NT_SUCCESS(status))return status;b=BusContext(device);b->Device=device;
+    {
+        WDF_WORKITEM_CONFIG work;WDF_WORKITEM_CONFIG_INIT(&work,BusResumeRestart);
+        WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;
+        status=WdfWorkItemCreate(&work,&a,&b->ResumeWork);if(!NT_SUCCESS(status))return status;
+    }
     WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;return WdfWaitLockCreate(&a,&b->Lock);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Registry) {

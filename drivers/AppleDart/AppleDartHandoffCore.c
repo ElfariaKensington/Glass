@@ -563,3 +563,78 @@ int ntasi_dart_handoff_detach(struct ntasi_dart_handoff_runtime *runtime)
     memset(runtime, 0, sizeof(*runtime));
     return NTASI_DART_HANDOFF_OK;
 }
+
+int ntasi_dart_handoff_rebase(
+    struct ntasi_dart_handoff_runtime *runtime,
+    uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT])
+{
+    size_t index;
+
+    if (runtime == NULL || roots == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    for (index = 0; index < NTASI_DART_HANDOFF_ROOT_COUNT; index++) {
+        if (roots[index] == NULL ||
+            ((uintptr_t)roots[index] & (sizeof(uint64_t) - 1u)) != 0) {
+            return NTASI_DART_HANDOFF_ERR_ALIGN;
+        }
+    }
+    for (index = 0; index < runtime->window_count; index++) {
+        const struct ntasi_dart_handoff_table *table =
+            &runtime->tables[index];
+        uint64_t entry;
+
+        if (table->owned == 0) {
+            continue;
+        }
+        entry = roots[table->root_number][table->root_index];
+        if (entry != 0 && entry != table->root_entry) {
+            return NTASI_DART_HANDOFF_ERR_STATE;
+        }
+    }
+    for (index = 0; index < NTASI_DART_HANDOFF_ROOT_COUNT; index++) {
+        runtime->roots[index] = roots[index];
+    }
+    return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_republish(
+    struct ntasi_dart_handoff_runtime *runtime, size_t window)
+{
+    struct ntasi_dart_handoff_table *table;
+    uint64_t *entry;
+
+    if (runtime == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if (window >= runtime->window_count) {
+        return NTASI_DART_HANDOFF_ERR_RANGE;
+    }
+    table = &runtime->tables[window];
+    if (table->owned == 0) {
+        return NTASI_DART_HANDOFF_OK;
+    }
+    entry = &runtime->roots[table->root_number][table->root_index];
+    if (*entry != 0 && *entry != table->root_entry) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if (*entry == 0) {
+        /* The leaves were written before the hibernation image was; order
+         * them ahead of the root entry all the same. */
+        runtime->ops.publish_barrier(runtime->opaque);
+        *entry = table->root_entry;
+        runtime->ops.publish_barrier(runtime->opaque);
+    }
+    if (runtime->ops.invalidate(runtime->opaque) != 0) {
+        runtime->faulted = 1;
+        return NTASI_DART_HANDOFF_ERR_INVALIDATE;
+    }
+    runtime->faulted = 0;
+    return NTASI_DART_HANDOFF_OK;
+}

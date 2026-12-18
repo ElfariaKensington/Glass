@@ -37,10 +37,6 @@
 #include "AppleAopSensorsHid.h"
 #include "../AppleAopAudio/AppleAopIoctl.h"
 
-/* {5b7e0a92-1c48-4f3d-9a6f-2b8d5c0e7f21} -- AppleAopAudio broker interface */
-DEFINE_GUID(GUID_DEVINTERFACE_APPLE_AOP_AUDIO, 0x5b7e0a92, 0x1c48, 0x4f3d, 0x9a, 0x6f,
-            0x2b, 0x8d, 0x5c, 0x0e, 0x7f, 0x21);
-
 #define AOP_POOL_TAG               'spOA'
 #define AOP_PAGE_SIZE              0x4000u
 #define AOP_MAX_DMA_ALLOCS         128u
@@ -245,6 +241,7 @@ typedef struct _AOP_DEVICE_CONTEXT {
     uint32_t        DmStride;
     uint64_t        DmLastTs;
     BOOLEAN         DmOpened;
+    uint64_t        DmClientId;    /* of the open client, or the last one */
 
     /* Calibration data from live ADT & optional ALS file */
     AOP_CAL_BLOB    AccelCal[3];
@@ -272,6 +269,13 @@ typedef struct _AOP_DEVICE_CONTEXT {
     PKTHREAD        PollThread;
     KEVENT          StopEvent;
     volatile LONG   Stopping;
+
+    /* Power */
+    BOOLEAN         Resumed;       /* back from D3 at least once */
+    BOOLEAN         HibernateExit; /* the last D0 exit went into hibernation */
+    PVOID           DisplayCallback;
+    volatile LONG   DisplayOff;
+    KEVENT          DisplayEvent;  /* DisplayOff changed */
 } AOP_DEVICE_CONTEXT, *PAOP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AOP_DEVICE_CONTEXT, AopGetContext)
@@ -1420,27 +1424,15 @@ static NTSTATUS AopBrokerOpenByName(PAOP_DEVICE_CONTEXT Dev, PCUNICODE_STRING De
 static NTSTATUS AopBrokerOpen(PAOP_DEVICE_CONTEXT Dev)
 {
     DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
-    PZZWSTR ifaceList = NULL;
     NTSTATUS status;
 
     if (Dev->BrokerOpen)
         return STATUS_SUCCESS;
 
-    /* Prefer the canonical device interface published by AppleAopAudio across
-     * AOP Macs; fall back to the named control device when no interface link
-     * has arrived yet. */
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_AOP_AUDIO, NULL, 0u, &ifaceList);
-    if (NT_SUCCESS(status) && ifaceList != NULL && ifaceList[0] != L'\0') {
-        UNICODE_STRING ifaceName;
-        RtlInitUnicodeString(&ifaceName, ifaceList);
-        status = AopBrokerOpenByName(Dev, &ifaceName);
-        ExFreePool(ifaceList);
-        if (NT_SUCCESS(status))
-            return STATUS_SUCCESS;
-    } else if (ifaceList != NULL) {
-        ExFreePool(ifaceList);
-    }
-
+    /* AppleAopAudio answers the same requests on its device interface, but
+     * that queue stops with the audio device's power. A request left there
+     * would hold this driver's D0 exit, which waits for the poll thread, until
+     * the system wakes; a handle there would hold up the device's removal. */
     status = AopBrokerOpenByName(Dev, &devName);
     if (!NT_SUCCESS(status)) {
         Dev->Live.LastError = (uint32_t)status;
@@ -1516,14 +1508,15 @@ static BOOLEAN AopBrokerEpicCall(
     return TRUE;
 }
 
-static void AopPollBroker(PAOP_DEVICE_CONTEXT Dev)
+/* FALSE once the broker stopped answering: its device went away or lost power. */
+static BOOLEAN AopPollBroker(PAOP_DEVICE_CONTEXT Dev)
 {
     IO_STATUS_BLOCK iosb;
     NTSTATUS st;
     ULONG i;
 
     if (!Dev->BrokerOpen)
-        return;
+        return FALSE;
 
     RtlZeroMemory(&Dev->BrokerPollOut, sizeof(Dev->BrokerPollOut));
     RtlZeroMemory(&iosb, sizeof(iosb));
@@ -1531,7 +1524,7 @@ static void AopPollBroker(PAOP_DEVICE_CONTEXT Dev)
                                IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS,
                                NULL, 0u, &Dev->BrokerPollOut, (ULONG)sizeof(Dev->BrokerPollOut));
     if (!NT_SUCCESS(st) || st == STATUS_PENDING)
-        return;
+        return FALSE;
 
     for (i = 0u; i < Dev->BrokerPollOut.ReportCount && i < NTASI_AOP_BROKER_MAX_REPORTS; i++) {
         const NTASI_AOP_SENSOR_REPORT_ENTRY *rep = &Dev->BrokerPollOut.Reports[i];
@@ -1548,6 +1541,7 @@ static void AopPollBroker(PAOP_DEVICE_CONTEXT Dev)
         Dev->DmLastTs = Dev->BrokerPollOut.DmTimestamp;
         AopUpdateQuaternion(Dev, Dev->BrokerPollOut.DmData, Dev->BrokerPollOut.DmLen);
     }
+    return TRUE;
 }
 
 static BOOLEAN AopSendEpicV4Sync(
@@ -1723,15 +1717,18 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
                 Dev->DmStride = (plen + 75u) & ~63u;
                 (void)AopSetPropU32(Dev, se, 61u, 1u);
                 RtlZeroMemory(openBody, sizeof(openBody));
-                PutLe64(openBody + 4u, 1ULL);
+                PutLe64(openBody + 4u, Dev->DmClientId + 1ULL);
                 PutLe64(openBody + 16u, Dev->DmRing.Iova);
                 PutLe32(openBody + 24u, (uint32_t)Dev->DmRing.Size);
                 PutLe32(openBody + 28u, plen);
                 if (AopSendEpicV4Sync(Dev, se->Ep, se->Chan, AOP_EPIC_SUB_CLIENT_OPEN,
                                       openBody, sizeof(openBody), 0u, 250u) && Dev->ReplyRc == 0u) {
                     Dev->DmOpened = TRUE;
-                    (void)AopSetPropU32(Dev, se, 0u, 50000u);
+                    Dev->DmClientId++;
                 }
+                /* Refused with the last client still open: that one goes on. */
+                if (Dev->DmOpened)
+                    (void)AopSetPropU32(Dev, se, 0u, 50000u);
             }
         }
     }
@@ -1758,9 +1755,39 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
     }
 }
 
-static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev)
+/* Stop the periodic reports: a zero interval ends a service's reports, and the
+ * fusion engine stops writing its ring once its client is closed. The hinge
+ * service reports on movement only. AopConfigureAllSensors starts all again. */
+static void AopQuietSensors(PAOP_DEVICE_CONTEXT Dev)
+{
+    static const char *const names[] = { "als", "als-temp", "accel", "gyro" };
+    const AOP_SERVICE_ENTRY *se;
+    uint32_t i;
+
+    for (i = 0u; i < RTL_NUMBER_OF(names); i++) {
+        se = AopFindServiceByName(Dev, names[i]);
+        if (se)
+            (void)AopSetPropU32(Dev, se, 0u, 0u);
+    }
+
+    se = AopFindServiceByName(Dev, "devmotion6");
+    if (se && Dev->DmOpened) {
+        uint8_t closeBody[12];
+        (void)AopSetPropU32(Dev, se, 0u, 0u);
+        PutLe32(closeBody + 0u, 0u);
+        PutLe64(closeBody + 4u, Dev->DmClientId);
+        if (AopSendEpicV4Sync(Dev, se->Ep, se->Chan, AOP_EPIC_SUB_CLIENT_CLOSE,
+                              closeBody, sizeof(closeBody), 0u, 250u) && Dev->ReplyRc == 0u)
+            Dev->DmOpened = FALSE;
+    }
+}
+
+/* Wait up to Tries * 250 ms for the broker, then take over its sensor services.
+ * Repeating this against an AOP that kept running sets the same properties. */
+static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t Tries)
 {
     PNTASI_AOP_SENSOR_BROKER_INFO info;
+    BOOLEAN ready = FALSE;
     uint32_t waitIter, stableTicks = 0u, lastCount = 0u, i;
 
     info = (PNTASI_AOP_SENSOR_BROKER_INFO)ExAllocatePool2(
@@ -1771,15 +1798,27 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev)
     }
 
     Dev->Live.BootStage = 1u;
-    for (waitIter = 0u; waitIter < 120u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); waitIter++) {
+    Dev->Live.ServicesFound = 0u;
+    Dev->DmOpened = FALSE;
+    WdfSpinLockAcquire(Dev->StateLock);
+    Dev->Live.ServicesValid = 0u; /* stop repeating the samples from before */
+    WdfSpinLockRelease(Dev->StateLock);
+
+    for (waitIter = 0u; waitIter < Tries && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); waitIter++) {
         if (!Dev->BrokerOpen)
             (void)AopBrokerOpen(Dev);
-        if (Dev->BrokerOpen && AopBrokerGetInfo(Dev, info) && info->Ready != 0u)
-            break;
+        if (Dev->BrokerOpen) {
+            if (!AopBrokerGetInfo(Dev, info)) {
+                AopBrokerClose(Dev); /* the next try may find a new device */
+            } else if (info->Ready != 0u) {
+                ready = TRUE;
+                break;
+            }
+        }
         AopSleepMs(250u);
     }
 
-    if (!Dev->BrokerOpen || info->Ready == 0u) {
+    if (!ready) {
         if (Dev->Live.LastError == 0u)
             Dev->Live.LastError = (uint32_t)STATUS_DEVICE_NOT_READY;
         ExFreePoolWithTag(info, AOP_POOL_TAG);
@@ -1791,8 +1830,11 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev)
     lastCount = info->ServiceCount;
     for (waitIter = 0u; waitIter < 15u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); waitIter++) {
         AopSleepMs(200u);
-        if (!AopBrokerGetInfo(Dev, info))
-            break;
+        if (!AopBrokerGetInfo(Dev, info) || info->Ready == 0u) {
+            /* Gone again. BootStage stays below 4, so the poll thread retries. */
+            ExFreePoolWithTag(info, AOP_POOL_TAG);
+            return;
+        }
         if (info->ServiceCount == lastCount && info->ServiceCount >= 4u) {
             stableTicks++;
             if (stableTicks >= 3u)
@@ -1847,7 +1889,8 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev)
     if (Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 2u;
 
-    AopLoadAlsCalFile(Dev);
+    if (!Dev->Resumed)
+        AopLoadAlsCalFile(Dev);
     AopConfigureAllSensors(Dev);
 
     ExFreePoolWithTag(info, AOP_POOL_TAG);
@@ -1874,9 +1917,82 @@ static void AopPublishStateRegistry(PAOP_DEVICE_CONTEXT Dev)
     if (!NT_SUCCESS(st))
         return;
     (void)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(snap), &snap);
-    if (WdfRegistryWdmGetHandle(key) != NULL)
+    /* After a resume nothing on the poll thread may wait for the disk: the next
+     * D0 exit waits for the thread. */
+    if (!Dev->Resumed && WdfRegistryWdmGetHandle(key) != NULL)
         (void)ZwFlushKey(WdfRegistryWdmGetHandle(key));
     WdfRegistryClose(key);
+}
+
+/* Drop everything set up for an AOP run. Only with the AOP halted: the buffers
+ * freed here are its buffers. */
+static void AopForgetFirmwareState(PAOP_DEVICE_CONTEXT Dev)
+{
+    uint32_t i;
+
+    if (Dev->Dart0.L0Va && !Dev->Dart0.L0Owned)
+        MmUnmapIoSpace((PVOID)Dev->Dart0.L0Va, AOP_PAGE_SIZE);
+    if (Dev->Dart1.L0Va && !Dev->Dart1.L0Owned)
+        MmUnmapIoSpace((PVOID)Dev->Dart1.L0Va, AOP_PAGE_SIZE);
+    RtlZeroMemory(&Dev->Dart0, sizeof(Dev->Dart0));
+    RtlZeroMemory(&Dev->Dart1, sizeof(Dev->Dart1));
+    for (i = 0; i < Dev->DmaAllocCount; i++) {
+        if (Dev->DmaAllocs[i].RawVa)
+            MmFreeContiguousMemory(Dev->DmaAllocs[i].RawVa);
+    }
+    RtlZeroMemory(Dev->DmaAllocs, sizeof(Dev->DmaAllocs));
+    Dev->DmaAllocCount = 0u;
+
+    RtlZeroMemory(&Dev->SetupArena, sizeof(Dev->SetupArena));
+    Dev->SetupNextPage = 0u;
+    RtlZeroMemory(Dev->SetupExpected, sizeof(Dev->SetupExpected));
+    Dev->SetupExpectedCount = 0u;
+    Dev->SetupReadyMask = 0u;
+    Dev->SetupMapDone = FALSE;
+    Dev->SetupApReady = FALSE;
+    Dev->SetupPwrSent = FALSE;
+
+    Dev->RtkEpBitmap = 0ULL;
+    Dev->RtkApReady = FALSE;
+    RtlZeroMemory(Dev->Afk, sizeof(Dev->Afk));
+    RtlZeroMemory(Dev->Services, sizeof(Dev->Services));
+    Dev->ServiceCount = 0u;
+    Dev->ReplyReceived = FALSE;
+
+    RtlZeroMemory(&Dev->DmRing, sizeof(Dev->DmRing));
+    Dev->DmPayloadLen = 0u;
+    Dev->DmStride = 0u;
+    Dev->DmLastTs = 0ULL;
+    Dev->DmOpened = FALSE;
+
+    Dev->FwSegCount = 0u;
+    Dev->DapfWinCount = 0u;
+
+    WdfSpinLockAcquire(Dev->StateLock);
+    Dev->Live.ServicesValid = 0u;
+    WdfSpinLockRelease(Dev->StateLock);
+    Dev->Live.ServicesFound = 0u;
+    Dev->Live.BootStage = 0u;
+    Dev->Live.LastError = 0u;
+}
+
+/* The last step of a start. Taken alone after a D3 the AOP ran through: the D0
+ * exit stopped the reports, or cut this step short. */
+static void AopFinishSensorStart(PAOP_DEVICE_CONTEXT Dev)
+{
+    uint32_t t;
+
+    /* Pump 1.2s for AFK rings + service announcements */
+    for (t = 0; t < 600u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); t++) {
+        AopPumpOnce(Dev);
+        AopSleepMs(2u);
+    }
+    if (InterlockedCompareExchange(&Dev->Stopping, 0, 0))
+        return;
+
+    AopConfigureAllSensors(Dev);
+
+    Dev->Live.BootStage = 4u;
 }
 
 static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
@@ -1884,8 +2000,27 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
     NTSTATUS st;
     uint32_t t, ep;
 
+    if (Dev->Resumed) {
+        if ((AopRd32(Dev->AscBase, AOP_ASC_CPU_CTRL) & AOP_ASC_CPU_RUN) != 0u) {
+            /* D3 does not stop the AOP: the old session goes on. */
+            if (Dev->Live.BootStage >= 3u)
+                AopFinishSensorStart(Dev);
+            else
+                Dev->Live.LastError = (uint32_t)STATUS_DEVICE_BUSY;
+            return;
+        }
+        if (!Dev->HibernateExit && Dev->Live.BootStage != 0u) {
+            /* Halted, but not by a reboot: its image has been used. */
+            Dev->Live.BootStage = 1u;
+            Dev->Live.LastError = (uint32_t)STATUS_DEVICE_NOT_READY;
+            return;
+        }
+        AopForgetFirmwareState(Dev);
+    }
+
     AopLoadAdtCalibration(Dev);
-    AopLoadAlsCalFile(Dev);
+    if (!Dev->Resumed)
+        AopLoadAlsCalFile(Dev);
 
     st = AopDartInitStream(Dev, &Dev->Dart0, 0u, 0x11000000000ULL);
     if (!NT_SUCCESS(st)) { Dev->Live.LastError = (uint32_t)st; return; }
@@ -1973,15 +2108,7 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
         }
     }
 
-    /* Pump 1.2s for AFK rings + service announcements */
-    for (t = 0; t < 600u && !InterlockedCompareExchange(&Dev->Stopping, 0, 0); t++) {
-        AopPumpOnce(Dev);
-        AopSleepMs(2u);
-    }
-
-    AopConfigureAllSensors(Dev);
-
-    Dev->Live.BootStage = 4u;
+    AopFinishSensorStart(Dev);
 }
 
 static void AopSubmitVhfInput(PAOP_DEVICE_CONTEXT Dev, UCHAR ReportId, PVOID Buf, ULONG Len)
@@ -1999,10 +2126,13 @@ static void AopPollThreadRoutine(_In_ PVOID StartContext)
 {
     PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)StartContext;
     LARGE_INTEGER waitTimeout;
+    PVOID waitEvents[2] = { &dev->StopEvent, &dev->DisplayEvent };
+    BOOLEAN quiet = FALSE;
     uint32_t tick = 0;
+    uint32_t idleTicks = 0;
 
     if (dev->UseAopBroker)
-        AopBootAndConfigureSensorsBroker(dev);
+        AopBootAndConfigureSensorsBroker(dev, 120u);
     else
         AopBootAndConfigureSensors(dev);
     AopPublishStateRegistry(dev);
@@ -2010,9 +2140,38 @@ static void AopPollThreadRoutine(_In_ PVOID StartContext)
     waitTimeout.QuadPart = -50LL * 10000LL; /* 50 ms (20 Hz) */
 
     while (!InterlockedCompareExchange(&dev->Stopping, 0, 0)) {
+        /* With the display off nobody reads these sensors, and every report or
+         * poll would end an idle period of Modern Standby. */
+        if (InterlockedCompareExchange(&dev->DisplayOff, 0, 0)) {
+            if (!quiet && dev->Live.BootStage == 4u)
+                AopQuietSensors(dev);
+            quiet = TRUE;
+            if (KeWaitForMultipleObjects(RTL_NUMBER_OF(waitEvents), waitEvents, WaitAny, Executive,
+                                         KernelMode, FALSE, NULL, NULL) == STATUS_WAIT_0)
+                break;
+            continue;
+        }
+        if (quiet) {
+            quiet = FALSE;
+            if (dev->Live.BootStage == 4u)
+                AopConfigureAllSensors(dev);
+        }
+
+        if (dev->UseAopBroker && dev->Live.BootStage != 4u && ++idleTicks >= 100u) {
+            /* No broker yet: look again every 5 s. */
+            idleTicks = 0u;
+            AopBootAndConfigureSensorsBroker(dev, 1u);
+            if (dev->Live.BootStage == 4u)
+                AopPublishStateRegistry(dev);
+        }
         if (dev->Live.BootStage == 4u) {
             if (dev->UseAopBroker) {
-                AopPollBroker(dev);
+                if (!AopPollBroker(dev)) {
+                    AopBrokerClose(dev);
+                    AopBootAndConfigureSensorsBroker(dev, 120u);
+                    idleTicks = 0u;
+                    continue;
+                }
             } else {
                 AopPumpOnce(dev);
                 AopPollDevMotionFastpath(dev);
@@ -2076,6 +2235,8 @@ static void AopPollThreadRoutine(_In_ PVOID StartContext)
             break;
     }
 
+    if (!quiet && dev->Live.BootStage == 4u)
+        AopQuietSensors(dev);
     if (dev->UseAopBroker)
         AopBrokerClose(dev);
 
@@ -2394,6 +2555,58 @@ static VOID AopEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, bytes);
 }
 
+static NTSTATUS AopStartPollThread(PAOP_DEVICE_CONTEXT Dev)
+{
+    HANDLE hThread = NULL;
+    NTSTATUS status;
+
+    KeResetEvent(&Dev->StopEvent);
+    InterlockedExchange(&Dev->Stopping, 0);
+    status = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                  AopPollThreadRoutine, Dev);
+    if (NT_SUCCESS(status)) {
+        status = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType,
+                                           KernelMode, (PVOID *)&Dev->PollThread, NULL);
+        ZwClose(hThread);
+    }
+    return status;
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kConsoleDisplayStateGuid = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS AopDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PAOP_DEVICE_CONTEXT dev = (PAOP_DEVICE_CONTEXT)Context;
+    LONG off;
+
+    if (dev == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kConsoleDisplayStateGuid))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    if (InterlockedExchange(&dev->DisplayOff, off) != off)
+        KeSetEvent(&dev->DisplayEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static void AopStopPollThread(PAOP_DEVICE_CONTEXT Dev)
+{
+    InterlockedExchange(&Dev->Stopping, 1);
+    if (Dev->PollThread) {
+        KeSetEvent(&Dev->StopEvent, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(Dev->PollThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Dev->PollThread);
+        Dev->PollThread = NULL;
+    }
+}
+
 static NTSTATUS AopEvtPrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -2402,7 +2615,6 @@ static NTSTATUS AopEvtPrepareHardware(
     PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
     ULONG count, i, memIdx = 0;
     VHF_CONFIG vhfCfg;
-    HANDLE hThread = NULL;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
@@ -2471,17 +2683,43 @@ static NTSTATUS AopEvtPrepareHardware(
     dev->VhfStarted = TRUE;
 
     KeInitializeEvent(&dev->StopEvent, NotificationEvent, FALSE);
-    InterlockedExchange(&dev->Stopping, 0);
+    KeInitializeEvent(&dev->DisplayEvent, SynchronizationEvent, FALSE);
+    dev->Resumed = FALSE;
+    dev->HibernateExit = FALSE;
+    dev->DisplayOff = 0;
+    /* Reports the current state at once. Without it the sensors stay on. */
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device), &kConsoleDisplayStateGuid,
+            AopDisplayStateCallback, dev, &dev->DisplayCallback)))
+        dev->DisplayCallback = NULL;
+    return AopStartPollThread(dev);
+}
 
-    status = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                                  AopPollThreadRoutine, dev);
-    if (NT_SUCCESS(status)) {
-        status = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType,
-                                           KernelMode, (PVOID *)&dev->PollThread, NULL);
-        ZwClose(hThread);
-    }
+static NTSTATUS AopEvtD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
 
-    return status;
+    AopStopPollThread(dev);
+    dev->HibernateExit =
+        (TargetState == WdfPowerDeviceD3 &&
+         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AopEvtD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+
+    /* The first start of the thread is in PrepareHardware. */
+    if (PreviousState != WdfPowerDeviceD3 || dev->PollThread != NULL)
+        return STATUS_SUCCESS;
+
+    dev->Resumed = TRUE;
+    return AopStartPollThread(dev);
 }
 
 static NTSTATUS AopEvtReleaseHardware(
@@ -2492,13 +2730,11 @@ static NTSTATUS AopEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    InterlockedExchange(&dev->Stopping, 1);
-    KeSetEvent(&dev->StopEvent, IO_NO_INCREMENT, FALSE);
-    if (dev->PollThread) {
-        KeWaitForSingleObject(dev->PollThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(dev->PollThread);
-        dev->PollThread = NULL;
+    if (dev->DisplayCallback != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(dev->DisplayCallback);
+        dev->DisplayCallback = NULL;
     }
+    AopStopPollThread(dev);
 
     if (dev->VhfHandle) {
         VhfDelete(dev->VhfHandle, TRUE);
@@ -2545,6 +2781,8 @@ static NTSTATUS AopEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = AopEvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = AopEvtReleaseHardware;
+    pnp.EvtDeviceD0Entry = AopEvtD0Entry;
+    pnp.EvtDeviceD0Exit = AopEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, AOP_DEVICE_CONTEXT);

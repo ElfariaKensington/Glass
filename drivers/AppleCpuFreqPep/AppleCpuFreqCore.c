@@ -1949,3 +1949,24 @@ AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
     *OutDeciC = (int32_t)deci;
     return true;
 }
+
+uint64_t
+AppleCpuFreqTicksTo100ns(uint64_t Ticks, uint64_t FrequencyHz)
+{
+    uint64_t whole;
+    uint64_t rest;
+
+    if (FrequencyHz == 0u)
+        return 0u;
+    whole = Ticks / FrequencyHz; /* seconds */
+    rest = Ticks % FrequencyHz;  /* < FrequencyHz, so rest * 10^7 fits for any real timer rate */
+    if (whole > UINT64_MAX / UINT64_C(10000000))
+        return UINT64_MAX;
+    whole *= UINT64_C(10000000);
+    if (FrequencyHz > UINT64_MAX / UINT64_C(10000000)) {
+        /* Faster than 1.8 EHz: not a generic timer. Drop the fraction rather than overflow. */
+        return whole;
+    }
+    rest = rest * UINT64_C(10000000) / FrequencyHz;
+    return whole > UINT64_MAX - rest ? UINT64_MAX : whole + rest;
+}

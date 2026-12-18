@@ -3707,12 +3707,12 @@ static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS
         dst->CableInfo = src->CableInfo;
         dst->HopCount = src->HopCount;
         dst->RtkitVersion = src->RtkitVersion;
-        if (src->RtkitActive && src->Rc) {
+        if (!Ctx->Stopping && src->RtkitActive && src->Rc) {
             dst->M3Stat = RegRead32(src->Rc, ACIO_M3_STAT);
         } else {
             dst->M3Stat = src->LastM3Stat;
         }
-        if (src->DartActive && src->DartAcio) {
+        if (!Ctx->Stopping && src->DartActive && src->DartAcio) {
             dst->DartParams1 = RegRead32(src->DartAcio, DART_PARAMS1);
             dst->DartParams2 = RegRead32(src->DartAcio, DART_PARAMS2);
             dst->DartParams3 = RegRead32(src->DartAcio, DART_PARAMS3);
@@ -3836,8 +3836,12 @@ VOID AppleUsb4EvtIoDeviceControl(
                     }
                 }
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                ctx->Ports[req->PortIndex].ManualOverride = TRUE;
-                st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
+                if (ctx->Stopping) {
+                    st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                } else {
+                    ctx->Ports[req->PortIndex].ManualOverride = TRUE;
+                    st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
+                }
                 WdfWaitLockRelease(ctx->Lock);
             }
         }
@@ -3852,10 +3856,14 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                ctx->Ports[req->PortIndex].ManualOverride = TRUE;
-                AcioStopPort(ctx, &ctx->Ports[req->PortIndex]);
+                if (ctx->Stopping) {
+                    st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                } else {
+                    ctx->Ports[req->PortIndex].ManualOverride = TRUE;
+                    AcioStopPort(ctx, &ctx->Ports[req->PortIndex]);
+                    st = STATUS_SUCCESS;
+                }
                 WdfWaitLockRelease(ctx->Lock);
-                st = STATUS_SUCCESS;
             }
         }
         break;
@@ -3870,7 +3878,8 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                if (ctx->Ports[req->PortIndex].State != APPLE_USB4_STATE_OFF) {
+                /* While Stopping the port was already stopped by D0Exit (README U4). */
+                if (!ctx->Stopping && ctx->Ports[req->PortIndex].State != APPLE_USB4_STATE_OFF) {
                     AcioStopPort(ctx, &ctx->Ports[req->PortIndex]);
                 }
                 WdfWaitLockRelease(ctx->Lock);
@@ -3888,9 +3897,13 @@ VOID AppleUsb4EvtIoDeviceControl(
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                Usb4ProbeLinkAndTunnels(ctx, &ctx->Ports[req->PortIndex]);
+                if (ctx->Stopping) {
+                    st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                } else {
+                    Usb4ProbeLinkAndTunnels(ctx, &ctx->Ports[req->PortIndex]);
+                    st = STATUS_SUCCESS;
+                }
                 WdfWaitLockRelease(ctx->Lock);
-                st = STATUS_SUCCESS;
             }
         }
         break;
@@ -3910,7 +3923,9 @@ VOID AppleUsb4EvtIoDeviceControl(
             } else {
                 RtlZeroMemory(resp, sizeof(*resp));
                 WdfWaitLockAcquire(ctx->Lock, NULL);
-                if (IoControlCode == IOCTL_APPLE_USB4_CFG_READ) {
+                if (ctx->Stopping) {
+                    st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                } else if (IoControlCode == IOCTL_APPLE_USB4_CFG_READ) {
                     st = Usb4CfgRead32(&ctx->Ports[req->PortIndex], req->Route,
                                        req->Space, req->AdapterPort, req->Offset, &resp->Value);
                 } else {
@@ -4225,7 +4240,6 @@ NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
 
 NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
-    UNREFERENCED_PARAMETER(TargetState);
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
     ctx->Stopping = TRUE;
     if (ctx->PollTimer) {
@@ -4234,6 +4248,19 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
     if (ctx->PollWorkItem) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    /* Taking Lock also fences any hardware IOCTL already past its Stopping check. */
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (TargetState == WdfPowerDeviceD3) {
+        /* Sleep or hibernate: stop ACIO while it is still powered (README U1-U3).
+         * D3Final is left to ReleaseHardware, which stops every port. */
+        for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+            PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
+            if (port->Present && port->State != APPLE_USB4_STATE_OFF) {
+                AcioStopPort(ctx, port);
+            }
+        }
+    }
+    WdfWaitLockRelease(ctx->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -4266,6 +4293,7 @@ NTSTATUS AppleUsb4EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Stopping = TRUE; /* no hardware IOCTLs before the first D0Entry (README U5) */
     ctx->Device = device;
 
     UNICODE_STRING dosName;
@@ -4309,6 +4337,9 @@ NTSTATUS AppleUsb4EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_IO_QUEUE_CONFIG qCfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchSequential);
     qCfg.EvtIoDeviceControl = AppleUsb4EvtIoDeviceControl;
+    /* Not power-managed: AppleTypeC sends QUIESCE synchronously and must not
+     * wait on a held request while this device is in D3 (README U4/U5). */
+    qCfg.PowerManaged = WdfFalse;
     st = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     return st;
 }

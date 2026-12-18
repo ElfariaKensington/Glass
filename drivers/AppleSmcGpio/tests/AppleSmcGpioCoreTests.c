@@ -123,13 +123,16 @@ static void test_allow_list(void)
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
         int expected = (pin == NTASI_SMCGPIO_PIN_AFE_RESET ||
                         pin == NTASI_SMCGPIO_PIN_STM_RESET ||
-                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET);
+                        pin == NTASI_SMCGPIO_PIN_T8142_AFE_RESET ||
+                        pin == NTASI_SMCGPIO_PIN_J613_AFE_RESET);
 
         check(ntasi_smcgpio_pin_allowed(pin) == (expected != 0),
               "only the published reset pins are allowed");
     }
     check(!ntasi_smcgpio_pin_allowed(29),
           "pin 29 has no published consumer and stays refused");
+    check(!ntasi_smcgpio_pin_allowed(24),
+          "J613 stm-reset (24) has no consumer and stays refused");
     /* Pin 22 is PCIe port power (t602x-j414-j416.dtsi:101): driving it
      * would cut power to live hardware. It must stay refused. */
     check(!ntasi_smcgpio_pin_allowed(22), "PCIe pwren pin 22 refused");
@@ -148,6 +151,10 @@ static void test_mtp_reset_mask(void)
                   NTASI_SMCGPIO_OK &&
               mask == 0x02000000u,
           "J414s afe-reset (25)");
+    check(ntasi_smcgpio_mtp_reset_mask(NTASI_SMCGPIO_PIN_J613_AFE_RESET,
+                                       &mask) == NTASI_SMCGPIO_OK &&
+              mask == 0x00000100u,
+          "J613 afe-reset (8)");
     mask = 0xFFFFFFFFu;
     check(ntasi_smcgpio_mtp_reset_mask(22, &mask) ==
                   NTASI_SMCGPIO_ERR_REFUSED &&
@@ -175,6 +182,8 @@ static void test_crosscheck(void)
           "matching ADT key accepted for pin 26");
     check(ntasi_smcgpio_key_crosscheck(28, 0x67503163u),
           "matching ADT key accepted for pin 28 (gP1c)");
+    check(ntasi_smcgpio_key_crosscheck(8, 0x67503038u),
+          "matching ADT key accepted for pin 8 (gP08)");
     /* Uppercase hex, the low-gpio "gp" base, or any other disagreement
      * refuses the pin instead of trusting either side. */
     check(!ntasi_smcgpio_key_crosscheck(26, key4("gP1A")),

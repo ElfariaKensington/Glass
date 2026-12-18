@@ -347,6 +347,18 @@ int main(int argc, char **argv) {
     CHECK(rp.AuraCppcOwned == true, "AuraCppcOwned flag reported");
     free(buf);
 
+    /* 8. Platform idle residency: generic-timer ticks -> 100 ns units */
+    CHECK(AppleCpuFreqTicksTo100ns(24000000u, 24000000u) == 10000000u, "1 s at 24 MHz == 10^7");
+    CHECK(AppleCpuFreqTicksTo100ns(24u, 24000000u) == 10u, "24 ticks at 24 MHz == 1 us");
+    CHECK(AppleCpuFreqTicksTo100ns(1u, 24000000u) == 0u, "sub-100ns rounds down");
+    CHECK(AppleCpuFreqTicksTo100ns(12345u, 0u) == 0u, "zero frequency reports 0");
+    CHECK(AppleCpuFreqTicksTo100ns(UINT64_C(24000000) * 86400u * 365u, 24000000u) ==
+              UINT64_C(10000000) * 86400u * 365u, "a year at 24 MHz is exact");
+    CHECK(AppleCpuFreqTicksTo100ns(UINT64_MAX, 24000000u) ==
+              (UINT64_MAX / 24000000u) * 10000000u +
+              (UINT64_MAX % 24000000u) * 10000000u / 24000000u, "UINT64_MAX ticks do not overflow");
+    CHECK(AppleCpuFreqTicksTo100ns(UINT64_MAX, 1u) == UINT64_MAX, "1 Hz saturates");
+
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
@@ -386,6 +398,25 @@ def main() -> int:
     report["stages"].append({"name": "kernel-safety", "rc": rc, "seconds": dur, "output": out.strip()})
     if rc != 0:
         print(out, file=sys.stderr)
+        (out_dir / "cpufreq-pep-safety-e2e.json").write_text(json.dumps(report, indent=2) + "\n")
+        return 1
+
+    # Stage 1b: platform idle state rules in the driver source. Platform state 0 must depend on
+    # every registered CPU (otherwise one CPU's WFI counts as platform idle), must not write the
+    # OS-owned DependencyArrayCount, and must report measured residency, not a scaled count.
+    pep_src = (REPO / "drivers" / "AppleCpuFreqPep" / "AppleCpuFreqPep.c").read_text()
+    platform_rules = {
+        "dependency per registered CPU": "DependencyArray[used].TargetProcessor = gCpus[i].KernelHandle" in pep_src,
+        "DependencyArrayCount is read only": "DependencyArrayCount =" not in pep_src,
+        "residency from generic timer": "AppleCpuFreqTicksTo100ns(ticks, ReadGenericTimerFrequency())" in pep_src,
+        "every idle exit ends the interval": pep_src.count("PlatformIdleLeave();") == 2,
+        "interval starts only for platform state 0": pep_src.count(
+            "InterlockedExchange64(&gPlatformIdleStart, (LONG64)ReadGenericTimerCount())") == 2,
+    }
+    failed = [k for k, ok in platform_rules.items() if not ok]
+    report["stages"].append({"name": "platform-idle-source", "rc": 1 if failed else 0, "failed": failed})
+    if failed:
+        print("platform idle rules failed: " + ", ".join(failed), file=sys.stderr)
         (out_dir / "cpufreq-pep-safety-e2e.json").write_text(json.dumps(report, indent=2) + "\n")
         return 1
 

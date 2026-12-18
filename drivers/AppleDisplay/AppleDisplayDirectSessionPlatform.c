@@ -5,6 +5,7 @@
 #include "AppleDisplayCursorCore.h"
 #include "AppleDisplayModeCore.h"
 #include "../AppleDart/AppleDartT8110HandoffMmioCore.h"
+#include "AppleDisplayDirectPlatform.h"
 
 /*
  * Numbers in comments ("item N") refer to tests/DIRECT-GATE-FAILURE-MODEL.md.
@@ -40,6 +41,9 @@ typedef struct _DIRECT_SESSION_CONTEXT {
     struct ntasi_dart_t8110_handoff_mmio_io DcpDartIo;
     struct ntasi_dart_t8110_handoff_mmio_io Disp0DartIo;
     PUCHAR Roots[ASI_DIRECT_STREAM_COUNT];
+    /* S4 resume (F16): roots iBoot built this boot, kept mapped when a cold
+     * restart failed after it may have adopted them. */
+    PUCHAR ResumeRoots[ASI_DIRECT_STREAM_COUNT];
     PPHYSICAL_MEMORY_RANGE Ram;
     uint64_t HighestPhysical;
     struct asi_direct_gate *Gate;
@@ -1557,6 +1561,8 @@ static VOID J813sUnmapAll(PDIRECT_SESSION_CONTEXT C)
     for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         if (C->Roots[i] != NULL)
             MmUnmapIoSpace(C->Roots[i], J813S_PAGE);
+        if (C->ResumeRoots[i] != NULL)
+            MmUnmapIoSpace(C->ResumeRoots[i], J813S_PAGE);
     }
     if (C->Asc != NULL)
         MmUnmapIoSpace(C->Asc, J813S_PAGE);
@@ -1757,6 +1763,15 @@ typedef struct _DIRECT_SESSION_RUN {
     uint64_t LastServiceUs;
     BOOLEAN Stopped;            /* under Lock: no more session calls */
     BOOLEAN Quiescing;          /* close mutation, retain service/Unmap */
+    /* Adapter D3 until the D0 resume check: no session service (a cold
+     * DCP after S4 must not see the old session's traffic). Under Lock. */
+    BOOLEAN Suspended;
+    BOOLEAN Disowned;           /* resume refused: the DCP is not ours, stop
+                                   without a swap or a crashlog read */
+    uint32_t Resumes;
+    uint32_t ResumesCold;
+    int32_t ResumeLastState;    /* J813S_RESUME_* */
+    int32_t ResumeLastStatus;
     /* Item 75: this start's probe (the sid-23 runs), and the crash. */
     struct asi_direct_probe_result *Probe;
     volatile LONG CrashPending;
@@ -3356,7 +3371,8 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        if (Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING) {
+        if (Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING ||
+            Run->Suspended) {
             Handled = 0;
             Run->Gate->service_status = ASI_DIRECT_SESSION_OK;
         } else {
@@ -4121,10 +4137,12 @@ static VOID J813sHvFbShadowCtl(ULONG64 Action)
 #endif
 }
 
+static VOID J813sStopLocked(PDIRECT_SESSION_RUN Run);
+static VOID J813sStopTail(PDIRECT_SESSION_RUN Run);
+
 VOID AppleDisplayDirectOwnerStop(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
-    SIZE_T Size;
 
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -4133,6 +4151,14 @@ VOID AppleDisplayDirectOwnerStop(VOID)
         J813sUnlock(Run);
         return;
     }
+    J813sStopLocked(Run);
+    J813sUnlock(Run);
+    J813sStopTail(Run);
+}
+
+/* Under Lock: no session call after this one. */
+static VOID J813sStopLocked(PDIRECT_SESSION_RUN Run)
+{
     Run->Stopped = TRUE;
     if (Run->Cursor.Ready) {
         KIRQL OldIrql;
@@ -4140,7 +4166,13 @@ VOID AppleDisplayDirectOwnerStop(VOID)
         Run->Cursor.AdmissionOpen = FALSE;
         KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
     }
-    J813sUnlock(Run);
+}
+
+/* Unlocked, once, after J813sStopLocked. */
+static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
+{
+    SIZE_T Size;
+
     if (Run->Thread != NULL) {
         KeSetEvent(&Run->StopEvent, IO_NO_INCREMENT, FALSE);
         (VOID)KeWaitForSingleObject(Run->Thread, Executive, KernelMode, FALSE,
@@ -4158,7 +4190,7 @@ VOID AppleDisplayDirectOwnerStop(VOID)
     J813sLock(Run);
     /* Item 66: the POST framebuffer back on the panel before BasicDisplay
      * draws into it again. */
-    if (!Run->External.active &&
+    if (!Run->External.active && !Run->Disowned &&
         (Run->Session == NULL ||
          (Run->Session->s2r_state != ASI_DIRECT_S2R_DOMAINS_OFF &&
           Run->Session->s2r_state != ASI_DIRECT_S2R_FAULTED)))
@@ -4170,7 +4202,315 @@ VOID AppleDisplayDirectOwnerStop(VOID)
     J813sUnlock(Run);
     (VOID)J813sWriteRecords(Run, Size, TRUE);
     (VOID)AppleDisplayDirectScanoutRegister(NULL, NULL);
-    J813sCaptureAfterCrash(Run);
+    if (!Run->Disowned)
+        J813sCaptureAfterCrash(Run);
+}
+
+/* ---- Adapter power: S4 cold restart (F16, failure model C1-C21) ---- */
+
+/* ResumeLastState: what the D0 check found. */
+#define J813S_RESUME_LIVE          0  /* warm: roots and slots as we left them */
+#define J813S_RESUME_COLD          1  /* iBoot cold-booted DCP: restarted */
+#define J813S_RESUME_MIXED         2  /* not ours to decide: stopped */
+#define J813S_RESUME_S2R_WARM      3  /* S2R domains still off: left to s2r_resume */
+#define J813S_RESUME_DOMAINS_OFF   4  /* domains off while running: stopped */
+#define J813S_RESUME_ATTACH        5  /* a stream did not attach: stopped */
+#define J813S_RESUME_ROOT_REFUSED  6  /* new root in OS RAM / unmappable / moved
+                                         under live slots: stopped */
+
+static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
+{
+    UNICODE_STRING Path;
+    OBJECT_ATTRIBUTES Attr;
+    HANDLE Key = NULL;
+    static const PCWSTR Names[5] = {
+        L"DcpResumes", L"DcpResumesCold", L"DcpResumeLastState",
+        L"DcpResumeLastStatus", L"DcpResumeLastStep",
+    };
+    ULONG Vals[5];
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    Vals[0] = Run->Resumes;
+    Vals[1] = Run->ResumesCold;
+    Vals[2] = (ULONG)Run->ResumeLastState;
+    Vals[3] = (ULONG)Run->ResumeLastStatus;
+    Vals[4] = Run->Session != NULL ? (ULONG)Run->Session->step : 0u;
+    RtlInitUnicodeString(
+        &Path,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Parameters");
+    InitializeObjectAttributes(&Attr, &Path,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_SET_VALUE, &Attr)))
+        return;
+    for (ULONG i = 0; i < 5u; i++) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, Names[i]);
+        (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
+    }
+    ZwClose(Key);
+}
+
+VOID AppleDisplayDirectOwnerSuspend(VOID)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    J813sLock(Run);
+    if (!Run->Stopped)
+        Run->Suspended = TRUE;
+    J813sUnlock(Run);
+}
+
+/* All three display domains report a non-zero actual state ([7:4]). Only
+ * then may the DART and ASC pages be read (an SError otherwise). */
+static BOOLEAN J813sDisplayDomainsOn(PDIRECT_SESSION_CONTEXT C)
+{
+    const struct asi_dcp_s2r_layout *L = &asi_dcp_s2r_layout_t8142;
+
+    return (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
+            0xf0u) != 0u &&
+           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) &
+            0xf0u) != 0u &&
+           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
+            0xf0u) != 0u;
+}
+
+/* Mailbox ISR off, ring empty, staged message dropped: nothing the old
+ * firmware sent may reach the restarted session. Returns what Armed was. */
+static LONG J813sIrqMuteForRestart(PDIRECT_SESSION_CONTEXT C)
+{
+    LONG Prev = InterlockedExchange(&J813sIrq.Armed, 0);
+
+    KeMemoryBarrier();
+    for (ULONG i = 0; i < 1000u; i++) {
+        if (InterlockedCompareExchange(&J813sIrq.ProducerBusy, 0, 0) == 0)
+            break;
+        KeStallExecutionProcessor(5u);
+    }
+    (VOID)InterlockedExchange(&J813sIrq.Head, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Tail, 0);
+    (VOID)InterlockedExchange(&J813sIrq.Redrain, 0);
+    C->HasRxMsg = FALSE;
+    KeMemoryBarrier();
+    if (Prev == 0 && C->S2rSavedIrqArmed != 0)
+        Prev = C->S2rSavedIrqArmed;
+    return Prev;
+}
+
+/* Adapter D0 after D3. Warm (S0ix, S3 with the DCP kept): only lets the
+ * service thread run again. Cold (S4: iBoot booted DCP again and built new
+ * DART roots in its carveout): restart the session on the new roots, then
+ * give the owner or the external path the panel back. Anything else stops
+ * the run without touching the hardware. PASSIVE, no AppleDisplay locks
+ * that the service thread takes. */
+NTSTATUS AppleDisplayDirectOwnerResume(VOID)
+{
+    PDIRECT_SESSION_RUN Run = J813sOwner;
+    PDIRECT_SESSION_CONTEXT C;
+    const struct asi_dcp_board_config *Board;
+    struct asi_direct_probe_result *Probe = NULL;
+    struct ntasi_dart_t8110_handoff_snapshot Snap[ASI_DIRECT_STREAM_COUNT];
+    PUCHAR NewMap[ASI_DIRECT_STREAM_COUNT] = {NULL, NULL, NULL};
+    uint64_t *Roots[ASI_DIRECT_STREAM_COUNT];
+    uint32_t Sid[ASI_DIRECT_STREAM_COUNT];
+    BOOLEAN Moved = FALSE;
+    BOOLEAN PanelOn = FALSE;
+    BOOLEAN Deliver = FALSE;
+    int State = J813S_RESUME_LIVE;
+    int Status = ASI_DIRECT_SESSION_OK;
+    SIZE_T Size = 0;
+    unsigned i;
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_SUCCESS;
+    C = &Run->C;
+    Board = C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    Sid[ASI_DIRECT_STREAM_DCP] = Board->sid_dcp;
+    Sid[ASI_DIRECT_STREAM_PIODMA] = Board->sid_piodma;
+    Sid[ASI_DIRECT_STREAM_SCANOUT] = Board->sid_scanout;
+    /* Before the lock: the cold path needs it, and it must not fail there. */
+    Probe = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Probe), J813S_TAG);
+
+    J813sLock(Run);
+    if (Run->Stopped || Run->Quiescing || !Run->Suspended ||
+        Run->Session == NULL) {
+        Run->Suspended = FALSE;
+        J813sUnlock(Run);
+        if (Probe != NULL)
+            ExFreePoolWithTag(Probe, J813S_TAG);
+        return STATUS_SUCCESS;
+    }
+    Run->Resumes++;
+
+    /* 1. Power: the DART and the ASC are only readable with the domains on. */
+    if (C->S2rEnabled && C->S2rPs != NULL && !J813sDisplayDomainsOn(C)) {
+        if (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+            Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+            State = J813S_RESUME_S2R_WARM;   /* we turned them off: still ours */
+        } else {
+            State = J813S_RESUME_DOMAINS_OFF;
+            goto Refuse;
+        }
+        goto Done;
+    }
+
+    /* 2. The roots the DARTs use now. Read only; refused as at the start. */
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        const struct ntasi_dart_t8110_handoff_mmio_io *Io =
+            i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
+        int Attach;
+
+        RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
+        Attach = Board->dart_t8020
+                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
+                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
+            Status = Attach;
+            State = J813S_RESUME_ATTACH;
+            goto Refuse;
+        }
+        Roots[i] = (uint64_t *)C->Roots[i];
+        if (Snap[i].root_physical == Run->Gate->streams[i].root_physical)
+            continue;
+        Moved = TRUE;
+        if (J813sInOsRam(C, Snap[i].root_physical, J813S_PAGE)) {
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        NewMap[i] = J813sMap(Snap[i].root_physical, J813S_PAGE, TRUE);
+        if (NewMap[i] == NULL) {
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        Roots[i] = (uint64_t *)NewMap[i];
+    }
+
+    /* 3. Whose slots are they. */
+    State = asi_direct_session_dart_resume_state(Run->Session, Roots);
+    if (State == ASI_DIRECT_DART_RESUME_LIVE) {
+        if (Moved) {
+            /* Our tables under a root we never wrote: not a state we know. */
+            State = J813S_RESUME_ROOT_REFUSED;
+            goto Refuse;
+        }
+        State = J813S_RESUME_LIVE;
+        goto Done;
+    }
+    if (State != ASI_DIRECT_DART_RESUME_COLD) {
+        State = J813S_RESUME_MIXED;
+        goto Refuse;
+    }
+
+    /* 4. Cold. iBoot's scanout this boot, for the owner's view (C18). */
+    State = J813S_RESUME_COLD;
+    Run->ResumesCold++;
+    if (Probe != NULL &&
+        !NT_SUCCESS(AppleDisplayDirectPlatformProbeCollect(Board, Probe)) &&
+        Probe->fb_status != ASI_DIRECT_OK) {
+        ExFreePoolWithTag(Probe, J813S_TAG);
+        Probe = NULL;
+    }
+    {
+        LONG Armed = J813sIrqMuteForRestart(C);
+
+        /* The session boots with the ISR feeding the ring, as at start. */
+        if (Armed != 0)
+            (VOID)InterlockedExchange(&J813sIrq.Armed, Armed);
+        C->S2rSavedIrqArmed = 0;
+        KeMemoryBarrier();
+    }
+    Status = asi_direct_session_restart_cold(Run->Session, Roots);
+    if (Status != ASI_DIRECT_SESSION_OK) {
+        /* The session may have adopted the new roots before it failed:
+         * keep every mapping, stop. */
+        for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+            C->ResumeRoots[i] = NewMap[i];
+            NewMap[i] = NULL;
+        }
+        goto Refuse;
+    }
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        struct asi_direct_gate_stream *G = &Run->Gate->streams[i];
+
+        if (NewMap[i] != NULL) {
+            MmUnmapIoSpace(C->Roots[i], J813S_PAGE);
+            C->Roots[i] = NewMap[i];
+            NewMap[i] = NULL;
+        }
+        G->tcr = Snap[i].tcr;
+        G->ttbr = Snap[i].ttbr;
+        G->root_physical = Snap[i].root_physical;
+    }
+    J813sCursorOnPanelPowerLocked(Run, FALSE);
+    {
+        struct asi_direct_scanout Boot;
+        BOOLEAN HaveBoot = FALSE;
+        int WasOn;
+
+        if (Probe != NULL && Probe->fb_status == ASI_DIRECT_OK) {
+            J813sScanout(Probe, Run->Session, &Boot);
+            HaveBoot = Boot.length != 0u;
+        }
+        WasOn = asi_direct_owner_cold_restarted(&Run->Owner, Run->Session,
+                                                HaveBoot ? &Boot : NULL);
+        if (WasOn < 0)
+            Status = WasOn;
+        PanelOn = WasOn == 1;
+    }
+    if (Run->External.active) {
+        int Ext = asi_direct_external_cold_restarted(&Run->External);
+
+        if (Ext != ASI_DIRECT_SESSION_OK && Status == ASI_DIRECT_SESSION_OK)
+            Status = Ext;
+        Deliver = TRUE;
+    }
+    if (!Run->External.pending && !Run->External.cursor_pending)
+        (VOID)InterlockedExchange(&Run->PendingSwap, 0);
+    /* The hypervisor came back fresh: its fb shadow writes again. */
+    if (InterlockedCompareExchange(&J813sHvFbPaused, 0, 0) != 0)
+        J813sHvFbShadowCtl(1ULL);
+    goto Done;
+
+Refuse:
+    /* MIXED, or a root we may not use: the old firmware's state is not
+     * ours any more and the new one is not ours yet. No more session calls,
+     * no swap on the way out. */
+    Run->Disowned = TRUE;
+    J813sStopLocked(Run);
+
+Done:
+    for (i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
+        if (NewMap[i] != NULL)
+            MmUnmapIoSpace(NewMap[i], J813S_PAGE);
+    }
+    Run->ResumeLastState = State;
+    Run->ResumeLastStatus = Status;
+    Run->Suspended = FALSE;
+    InterlockedExchange(&Run->Dirty, 1);
+    Size = J813sSerialize(Run);
+    J813sUnlock(Run);
+    if (Probe != NULL)
+        ExFreePoolWithTag(Probe, J813S_TAG);
+    (VOID)J813sWriteRecords(Run, Size, TRUE);
+    J813sWriteResumeTelemetry(Run);
+    if (C->S2rEnabled)
+        J813sWriteS2rTelemetry(Run->Session, C);
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplay: J813 resume state=%d status=%d stopped=%u\n",
+               State, Status, Run->Stopped ? 1u : 0u);
+    if (Run->Disowned) {
+        J813sStopTail(Run);
+        return STATUS_SUCCESS;
+    }
+    if (Deliver)
+        J813sDeliver(Run);
+    if (PanelOn)
+        (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+    (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
 }
 
 /* J813 v3 backend. The retained Run is the sole mailbox/DART owner. */
