@@ -9285,6 +9285,15 @@ BOOLEAN AgxwG17RenderIsPowerSuspended(PAGXW_ADAPTER Adapter)
            InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderIsDisplayOff(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL &&
+           InterlockedCompareExchange(&st->DisplayOff, 0, 0) != 0;
+}
+
 static VOID AgxwG17rCancelThermalTimer(AGXW_G17R_STATE *St)
 {
     KIRQL oldIrql;
@@ -9310,11 +9319,80 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
     (VOID)InterlockedExchange(&st->DisplayOff, DisplayOff ? 1 : 0);
     if (DisplayOff)
     {
+        BOOLEAN idle = FALSE;
+
         AgxwG17rCancelThermalTimer(st);
         AgxwG17rNotifyPmpBusy(st, FALSE);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+        {
+            ULONGLONG deadline = KeQueryInterruptTime() + 500ULL * 10000ULL;
+
+            /* Drain any in-flight GPU work so effort=0 lets firmware
+             * idle_power_off cut GFX/GPX/AFR core rails autonomously, then
+             * cancel the 250 ms completion watchdog while idle. */
+            while (KeQueryInterruptTime() < deadline)
+            {
+                AgxwG17RenderService(Adapter);
+                KeEnterCriticalRegion();
+                ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+                idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
+                        InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
+                if (idle)
+                {
+                    if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+                    {
+                        if (st->Boot->current_effort != 0u)
+                            (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+                        (VOID)agxw_g17_boot_poll(st->Boot);
+                    }
+                    AgxwCompletionPausePollForSuspend(Adapter);
+                }
+                ExReleasePushLockExclusive(&Adapter->DeviceLock);
+                KeLeaveCriticalRegion();
+                if (idle)
+                    break;
+                {
+                    LARGE_INTEGER step;
+                    step.QuadPart = -20000LL; /* 2 ms */
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+                }
+            }
+            if (!idle)
+            {
+                KeEnterCriticalRegion();
+                ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+                idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
+                        InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
+                if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+                {
+                    if (st->Boot->current_effort != 0u)
+                        (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+                    (VOID)agxw_g17_boot_poll(st->Boot);
+                }
+                if (idle)
+                    AgxwCompletionPausePollForSuspend(Adapter);
+                ExReleasePushLockExclusive(&Adapter->DeviceLock);
+                KeLeaveCriticalRegion();
+            }
+            AgxwG17rNotifyPmpBusy(st, FALSE);
+        }
     }
     else
     {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+        {
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            (VOID)InterlockedExchange64(&st->LastIdlePoll, (LONG64)KeQueryInterruptTime());
+            if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
+                (VOID)agxw_g17_boot_poll(st->Boot);
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+        }
+        if (AgxwG17IrqRingHasPending(Adapter))
+            (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
         (VOID)AgxwCompletionArmPoll(Adapter);
     }
 }
@@ -10411,7 +10489,8 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain
                 holdMs = 1000u;
             if (InterlockedCompareExchange(&St->ThermalLevel, 0, 0) >= 2 && holdMs > 32u)
                 holdMs = 32u;
-            if (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL)
+            if (InterlockedCompareExchange(&St->DisplayOff, 0, 0) != 0 ||
+                (now >= refBoost && now - refBoost >= (ULONGLONG)holdMs * 10000ULL))
             {
                 (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);
                 AgxwG17rNotifyPmpBusy(St, FALSE);
@@ -10848,10 +10927,14 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
     {
         if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
             (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
-        if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
-            (VOID)AgxwCompletionArmFastPoll(Adapter);
-        else if (AgxwG17RenderNeedsFastPoll(Adapter))
-            (VOID)AgxwCompletionArmPoll(Adapter);
+        if (!(AgxwG17RenderIsDisplayOff(Adapter) &&
+              !AgxwG17RenderFencesOutstanding(Adapter)))
+        {
+            if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
+                (VOID)AgxwCompletionArmFastPoll(Adapter);
+            else if (AgxwG17RenderNeedsFastPoll(Adapter))
+                (VOID)AgxwCompletionArmPoll(Adapter);
+        }
     }
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
      * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit. */

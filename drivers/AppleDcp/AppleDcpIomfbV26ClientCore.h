@@ -290,6 +290,7 @@ struct asi_dcp_s2r_layout {
     uint8_t no_secure_port;
     uint8_t fe_first;       /* 1 on T6031 (DISP_FE is child of DISP_CPU) */
     uint8_t has_ps_wr_dis;  /* 1 on T8142 (shared ps-wr-dis bit 6), 0 on T6031 */
+    uint8_t panel_off_only; /* 1 on T6031: A534(0)/D572(0) panel-off S2R only (Linux hw.s2r=false) */
 };
 
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142;

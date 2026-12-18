@@ -28,6 +28,20 @@ static int healthy(const struct asi_direct_external *b)
         return 0;
     return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
 }
+static int healthy_for_power_on(const struct asi_direct_external *b)
+{
+    const struct asi_direct_session *s = b->session;
+    /* Wake must be allowed to reach asi_direct_session_s2r_resume() while
+     * S2R holds domains off, idle/stopped, or faulted. */
+    if (s == NULL || !s->started || s->crashed || s->dart_stopped)
+        return 0;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+        s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_FAULTED)
+        return !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+    return !s->dcpep.channel_dirty && !s->dart[ASI_DIRECT_STREAM_SCANOUT].faulted;
+}
 static void release_if_empty(struct asi_direct_external *b)
 {
     uint32_t i;
@@ -566,21 +580,25 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         o->d0_requests++;
     else
         o->d3_requests++;
-    if (!b->active || b->closed || b->closing || !healthy(b)) {
+    if (!b->active || b->closed || b->closing ||
+        !(on ? healthy_for_power_on(b) : healthy(b))) {
         o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
         return o->last_status;
     }
     s = b->session;
     if ((on != 0) == (o->panel_on != 0) &&
-        o->late_seen == s->late_submits_accepted) {
+        o->late_seen == s->late_submits_accepted &&
+        (!on || s->s2r_state == ASI_DIRECT_S2R_RUNNING)) {
         o->redundant_requests++;
         o->last_status = ASI_DIRECT_SESSION_OK;
         return ASI_DIRECT_SESSION_OK;
     }
-    status = settle_pending(b);
-    if (status != ASI_DIRECT_SESSION_OK) {
-        o->last_status = status;
-        return status;
+    if (s->s2r_state == ASI_DIRECT_S2R_RUNNING) {
+        status = settle_pending(b);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            o->last_status = status;
+            return status;
+        }
     }
     if (!on) {
         uint32_t level = o->saved_nits;
@@ -625,7 +643,7 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
             return status;
         }
         o->saved_nits = level;
-        if (s->ops.s2r_power_down != NULL) {
+        if (s->ops.s2r_power_down != NULL && s->ops.s2r_power_up != NULL) {
             status = asi_direct_session_s2r_suspend(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->on_window;
@@ -649,7 +667,8 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         s->window = &o->on_window;
         if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
             s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
-            s->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+            s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
+            s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
             status = asi_direct_session_s2r_resume(s);
             if (status != ASI_DIRECT_SESSION_OK) {
                 s->window = &o->off_window;

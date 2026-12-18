@@ -270,6 +270,7 @@ AppleSmcButtonsEvtDeviceAdd(
     RtlZeroMemory(context, sizeof(*context));
     context->Device = device;
     KeInitializeEvent(&context->PollStop, NotificationEvent, FALSE);
+    KeInitializeEvent(&context->PollWake, SynchronizationEvent, FALSE);
     AppleSmcButtonsLinkInit(&context->Link);
 
     if (lidSwitch) {
@@ -285,6 +286,37 @@ AppleSmcButtonsEvtDeviceAdd(
     return STATUS_SUCCESS;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcBtnGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleSmcButtonsDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSmcBtnGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (off == 0 && prev != 0 && context->PollRunning)
+        KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSmcButtonsEvtPrepareHardware(
     WDFDEVICE Device,
@@ -292,9 +324,9 @@ AppleSmcButtonsEvtPrepareHardware(
     WDFCMRESLIST ResourcesTranslated
     )
 {
+    PAPPLE_SMC_BUTTONS_CONTEXT context = AppleSmcButtonsGetContext(Device);
     ULONG count;
 
-    UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
     PAGED_CODE();
@@ -311,6 +343,16 @@ AppleSmcButtonsEvtPrepareHardware(
                 "unexpected _CRS: %u resource(s); NTAS0054 must be empty\n",
                 (unsigned)count);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kSmcBtnGuidConsoleDisplayState,
+                AppleSmcButtonsDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -417,6 +459,10 @@ AppleSmcButtonsEvtSelfManagedIoCleanup(
 
     PAGED_CODE();
 
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
     AppleSmcButtonsStopPolling(context);
     AppleSmcButtonsDeleteVhf(context);
     AppleSmcButtonsLinkClose(&context->Link);

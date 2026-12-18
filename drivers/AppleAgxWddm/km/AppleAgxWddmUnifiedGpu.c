@@ -1028,6 +1028,42 @@ static int AgxwG17RxPop(void *Context, uint32_t Role, uint64_t *Low, uint64_t *H
     return 0;
 }
 
+static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
+{
+    AGXW_G17_SYNC_RX_CTX *ctx = (AGXW_G17_SYNC_RX_CTX *)Context;
+    PUCHAR base;
+    BOOLEAN is_g18g;
+    ULONG drained = 0u;
+
+    if (ctx == NULL || ctx->Adapter == NULL || ctx->Role >= AGXW_G17_ROLES)
+        return FALSE;
+    if (InterlockedCompareExchange(&ctx->Adapter->G17IrqArmed, 0, 0) == 0)
+        return FALSE;
+    base = ctx->Adapter->G17IrqWindows[ctx->Role];
+    if (base == NULL)
+        return FALSE;
+    is_g18g = AgxwIsG18gAdapter(ctx->Adapter);
+    while (drained < 4096u)
+    {
+        if (is_g18g)
+        {
+            if ((READ_REGISTER_ULONG((volatile ULONG *)(base + 0x20u)) & 0xfu) == 0u)
+                break;
+            AgxwG17RawRead128(base, &ctx->Low, &ctx->High);
+        }
+        else
+        {
+            if ((READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+                 AGXW_G17_I2A_EMPTY) != 0u)
+                break;
+            ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+            ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+        }
+        drained++;
+    }
+    return drained != 0u;
+}
+
 static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
 {
     struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
@@ -1042,6 +1078,37 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
     }
     else
     {
+        /* Both ASC CPUs are already halted while PMGR_GFX is still powered.
+         * Switch to silence-discard first (whether previously 1 or 2) and
+         * drain the HARDWARE I2A mailbox FIFOs directly before disarming
+         * (G17IrqArmed = 0): on SoCs where PMGR_GPX stays hardware-pinned ON
+         * (T8142), unread hardware mailbox entries would otherwise keep
+         * level-high GSIV 998/999 asserting unclaimed forever. */
+        LONG prev = InterlockedExchange(&adapter->G17IrqArmed, 2);
+        if (prev != 0)
+        {
+            ULONG role;
+            ULONG roleCount = AgxwIsSingleAscUnifiedOwner(adapter) ? 1u : AGXW_G17_ROLES;
+            ULONG syncMsg = adapter->J813SyncMessageNumber;
+
+            __dsb(_ARM64_BARRIER_SY);
+            AgxwG17SyncAllMessages(adapter);
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+            {
+                for (role = 0u; role < roleCount; role++)
+                {
+                    AGXW_G17_SYNC_RX_CTX syncCtx;
+                    BOOLEAN got = FALSE;
+
+                    RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+                    syncCtx.Adapter = adapter;
+                    syncCtx.Role = role;
+                    (VOID)AgxwSynchronizeDxgkInterrupt(
+                        adapter, AgxwG17SynchronizedDrainHwOnly, &syncCtx,
+                        syncMsg, &got);
+                }
+            }
+        }
         /* Disarm before PMGR_GFX power-off and fence all DIRQL ISRs so no
          * CPU can touch GFX/GFX1 MMIO while or after power is cut. */
         (VOID)InterlockedExchange(&adapter->G17IrqArmed, 0);

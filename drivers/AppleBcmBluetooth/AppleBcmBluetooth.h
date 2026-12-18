@@ -636,6 +636,9 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     ULONG PollIntervalMs;             /* fallback rate; 0 = disabled */
     ULONG PollIdleIntervalMs;         /* rate after MSI proves itself */
     BOOLEAN PollTimerBackedOff;       /* the demotion has happened */
+    volatile LONG PollStopping;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
     volatile LONG PollTicks;
     /* Drains that returned on the lock-free pre-check without taking a single
      * lock or touching the arena. The evidence that an idle poll is free. */

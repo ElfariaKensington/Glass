@@ -443,6 +443,10 @@ typedef struct _NTASI_MCA_ADAPTER {
     struct ntasi_spksafe_supervisor Safety;
     UCHAR               SafetyProgrammedDvc[NTASI_SPKSAFE_SPEAKER_COUNT];
     WDFTIMER            SafetyTimer;
+    volatile LONG       SafetyStopping;
+    volatile LONG       CaptureStopping;
+    volatile LONG       DisplayOff;
+    PVOID               DisplayStateHandle;
 
     /*
      * ---- capture ------------------------------------------------------
@@ -656,6 +660,7 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
 /* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */

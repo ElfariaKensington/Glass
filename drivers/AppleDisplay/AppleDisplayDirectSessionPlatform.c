@@ -1148,6 +1148,8 @@ static uint64_t J813sNowTicks24Mhz(void *Opaque)
 #define J813S_DART_TLB_CMD           0x80u
 #define J813S_DART_TLB_CMD_BUSY      (1u << 31)
 #define J813S_DART_TLB_CMD_PWRDOWN   0xa000u
+#define J813S_DART_V1_ERROR          0x100u
+#define J813S_DART_V1_ERROR_MASK     0x104u
 #define J813S_DART_DIAG_LOCK         0x210u
 #define J813S_DART_ERR_IRQ_STATUS    0x704u
 #define J813S_DART_ENABLE_STREAMS    0xc00u
@@ -1186,9 +1188,11 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
     ULONG Bytes = 0;
     NTSTATUS Status;
 
+    /* Default ON for supported boards with verified S2R layouts (T8142/T6031);
+     * explicit DcpS2rEnable = 0 in Parameters acts as a kill-switch. */
     Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
     if (!NT_SUCCESS(Status))
-        return FALSE;
+        return TRUE;
     RtlInitUnicodeString(&Name, L"DcpS2rEnable");
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
                              sizeof(Buf), &Bytes);
@@ -1199,7 +1203,7 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
         RtlCopyMemory(&Val, Info->Data, sizeof(ULONG));
         return Val != 0u;
     }
-    return FALSE;
+    return TRUE;
 }
 
 static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
@@ -1259,26 +1263,51 @@ static void J813sCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
         WRITE_REGISTER_ULONG((volatile ULONG *)(C->Asc + Offset), Value);
 }
 
-static int J813sDartStreamsControl(PUCHAR Base, uint32_t Streams, BOOLEAN On,
+static int J813sDartStreamsControl(const J813S_DART_WINDOW *Dart,
+                                   uint32_t Streams, BOOLEAN On,
                                    BOOLEAN Flush)
 {
-    if (Base == NULL)
+    PUCHAR Base;
+    BOOLEAN HasV2;
+
+    if (Dart == NULL || Dart->Base == NULL ||
+        Dart->Length < (J813S_DART_DISABLE_STREAMS + sizeof(ULONG)))
         return -1;
+    Base = Dart->Base;
+    /* T8110 v2 DARTs (M4/M5, >=0x0202, 48-128 KiB maps) place the error mask
+     * and exception bitmaps at +0x4060/+0x4000 and use TLB_CMD 0xa000.
+     * T8110 v1 DARTs (M2/M3, e.g. T6031, 16 KiB = 0x4000 maps) have only
+     * +0x100/+0x104 error registers and flush with 0x0; touching +0x4060
+     * faults past the end of the 16 KiB MMIO mapping (BugCheck 0x50). */
+    HasV2 = (Dart->Length >= (J813S_DART_V2_ERROR_MASK + sizeof(ULONG)));
     if (On) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_DIAG_LOCK),
-                             0u);
-        WRITE_REGISTER_ULONG(
-            (volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK), 0u);
+        if (HasV2) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_DIAG_LOCK),
+                                 0u);
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK), 0u);
+        } else {
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)(Base + J813S_DART_V1_ERROR_MASK), 0u);
+        }
         WRITE_REGISTER_ULONG(
             (volatile ULONG *)(Base + J813S_DART_ENABLE_STREAMS), Streams);
         KeMemoryBarrier();
         return 0;
     }
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK),
-                         0xffffffffu);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_EXCEPTION0), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_ERR_IRQ_STATUS),
-                         0xffffffffu);
+    if (HasV2) {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V2_ERROR_MASK), 0xffffffffu);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_EXCEPTION0), 0u);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_ERR_IRQ_STATUS), 0xffffffffu);
+    } else {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V1_ERROR_MASK), 0xffffffffu);
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Base + J813S_DART_V1_ERROR), 0xffffffffu);
+    }
     for (uint32_t sid = 0; sid < 32u; sid++) {
         if ((Streams & (1u << sid)) != 0u)
             WRITE_REGISTER_ULONG(
@@ -1290,7 +1319,7 @@ static int J813sDartStreamsControl(PUCHAR Base, uint32_t Streams, BOOLEAN On,
         return 0;
 
     WRITE_REGISTER_ULONG((volatile ULONG *)(Base + J813S_DART_TLB_CMD),
-                         J813S_DART_TLB_CMD_PWRDOWN);
+                         HasV2 ? J813S_DART_TLB_CMD_PWRDOWN : 0u);
     KeMemoryBarrier();
     for (ULONG i = 0; i < 5000u; i++) {
         if ((READ_REGISTER_ULONG(
@@ -1309,7 +1338,7 @@ static int J813sS2rDispDartStreams(void *Opaque, uint32_t On)
         C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
     if (!C->S2rEnabled || C->Disp0Dart.Base == NULL)
         return 0;
-    return J813sDartStreamsControl(C->Disp0Dart.Base,
+    return J813sDartStreamsControl(&C->Disp0Dart,
                                    L->disp_streams,
                                    On != 0u, FALSE);
 }
@@ -1367,10 +1396,14 @@ static int J813sS2rPowerDown(void *Opaque)
     {
         ULONG CpuPs = READ_REGISTER_ULONG(
             (volatile ULONG *)(C->S2rPs + L->disp_cpu));
+        ULONG FePs = READ_REGISTER_ULONG(
+            (volatile ULONG *)(C->S2rPs + L->disp_fe));
         ULONG SysPs = READ_REGISTER_ULONG(
             (volatile ULONG *)(C->S2rPs + L->disp_sys));
         BOOLEAN CpuOn = (CpuPs & 0xf0u) != 0u;
+        BOOLEAN FeOn = (FePs & 0xf0u) != 0u;
         BOOLEAN SysOn = (SysPs & 0xf0u) != 0u;
+        BOOLEAN DartOn = (L->fe_first != 0u) ? (FeOn && SysOn) : SysOn;
 
         if (CpuOn) {
             /* Wait up to 5 ms for CPU_STATUS IDLE|STOPPED (macOS order). */
@@ -1393,10 +1426,11 @@ static int J813sS2rPowerDown(void *Opaque)
             KeMemoryBarrier();
         }
 
-        /* Disable + flush dart-dcp streams. The DART lives in
-         * DISP_SYS; touching it while that domain is off is the same fault. */
-        if (SysOn) {
-            Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams,
+        /* Disable + flush dart-dcp streams. The DART lives in DISP_SYS on
+         * T8142 and DISP_FE on T6031; touching it while its domain is off is
+         * a synchronous external abort (SError). */
+        if (DartOn) {
+            Ret = J813sDartStreamsControl(&C->DcpDart, L->dcp_streams,
                                           FALSE, TRUE);
             if (Ret != 0)
                 return -10 + Ret;
@@ -1520,7 +1554,7 @@ static int J813sS2rPowerUp(void *Opaque)
         KeMemoryBarrier();
     }
 
-    Ret = J813sDartStreamsControl(C->DcpDart.Base, L->dcp_streams, TRUE, FALSE);
+    Ret = J813sDartStreamsControl(&C->DcpDart, L->dcp_streams, TRUE, FALSE);
     if (Ret != 0)
         return -30 + Ret;
 
@@ -2152,6 +2186,7 @@ static VOID J813sPumpWaitIrq(PDIRECT_SESSION_CONTEXT C)
     PDIRECT_SESSION_RUN Run = (PDIRECT_SESSION_RUN)InterlockedCompareExchangePointer(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
     LARGE_INTEGER Timeout;
+    NTSTATUS WaitStatus;
 
     if (Run == NULL || Run->Stopped || &Run->C != C) {
         KeStallExecutionProcessor(J813S_STALL_US);
@@ -2160,9 +2195,11 @@ static VOID J813sPumpWaitIrq(PDIRECT_SESSION_CONTEXT C)
     if (J813sIrqRingDepth() != 0u)
         return;
     Timeout.QuadPart = -20000LL; /* 2 ms bounded wait; AIC 779 wakes immediately */
-    (VOID)KeWaitForSingleObject(&Run->RpcWakeEvent, Executive, KernelMode,
-                                FALSE, &Timeout);
+    WaitStatus = KeWaitForSingleObject(&Run->RpcWakeEvent, Executive, KernelMode,
+                                       FALSE, &Timeout);
     (VOID)InterlockedIncrement(&J813sIrq.RpcWakes);
+    if (WaitStatus == STATUS_TIMEOUT && J813sIrqRingDepth() == 0u && !C->HasRxMsg)
+        (VOID)J813sIrqTryBootOrFallbackDrain(C);
 }
 
 static VOID J813sFillRuntimeStats(PDIRECT_SESSION_RUN Run)
@@ -2868,6 +2905,9 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
             (uint32_t)InterlockedCompareExchange(&J813sProtoOverride, 0, 0);
         Config.poll_limit = J813S_POLL_LIMIT;
         Config.last_step = Arm == ASI_DIRECT_GATE_ARM_B ? ASI_DIRECT_STEP_POWER : 0;
+        Config.s2r_panel_off_only =
+            (C->S2rEnabled && C->S2rLayout != NULL &&
+             C->S2rLayout->panel_off_only != 0u) ? 1u : 0u;
         struct asi_direct_session_ops SessionOps = J813sOps;
         if (C->S2rEnabled) {
             SessionOps.cpu_write32 = J813sCpuWrite32;
@@ -3331,7 +3371,12 @@ static VOID J813sServiceThread(PVOID Context)
             } else {
                 SkipSleep = TRUE;
             }
-        } else if (PanelOff && !Pending && J813sIrqRingDepth() == 0u) {
+        } else if (Run->Suspended ||
+                   (PanelOff && !Pending &&
+                    (J813sIrqRingDepth() == 0u ||
+                     (Run->Session != NULL &&
+                      Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING &&
+                      Run->Session->s2r_state != ASI_DIRECT_S2R_REFUSED_OFF)))) {
             WaitIndefinite = TRUE;
         } else if (IrqDriven) {
             TargetUs = Pending ? J813S_IRQ_WATCHDOG_ACTIVE_US
@@ -3433,7 +3478,8 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        if (Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING ||
+        if ((Run->Session->s2r_state != ASI_DIRECT_S2R_RUNNING &&
+             Run->Session->s2r_state != ASI_DIRECT_S2R_REFUSED_OFF) ||
             Run->Suspended) {
             Handled = 0;
             Run->Gate->service_status = ASI_DIRECT_SESSION_OK;

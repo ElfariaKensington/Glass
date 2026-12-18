@@ -417,8 +417,11 @@ AppleSmcButtonsPollOnce(
     if (Context->PressCount != prevPresses)
         Context->TelemetryDirty = TRUE;
 
-    /* Poll MSLD (lid switch) immediately on first tick and every ~480 ms. */
-    if (!Context->LidStateKnown || (Context->LidPollTick % 8u) == 0u) {
+    /* Poll MSLD (lid switch) immediately on first tick, every ~480 ms when display
+     * is on (8 x 60 ms), or every 250 ms tick when display is off so lid-open wakes promptly. */
+    if (!Context->LidStateKnown ||
+        InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
+        (Context->LidPollTick % 8u) == 0u) {
         BOOLEAN closed = FALSE;
         if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
             Context->LidPollCount++;
@@ -468,15 +471,21 @@ AppleSmcButtonsPollRoutine(
     )
 {
     PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)StartContext;
+    PVOID waitObjects[2] = { &context->PollStop, &context->PollWake };
     LARGE_INTEGER interval;
 
-    /* Negative == relative, in 100 ns units. */
-    interval.QuadPart = -((LONGLONG)APPLE_SMC_BUTTONS_POLL_INTERVAL_MS * 10000);
-
     for (;;) {
-        NTSTATUS wait = KeWaitForSingleObject(&context->PollStop, Executive,
-                                              KernelMode, FALSE, &interval);
-        if (wait == STATUS_SUCCESS)
+        ULONG periodMs =
+            (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+                ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
+                : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
+        NTSTATUS wait;
+
+        /* Negative == relative, in 100 ns units. */
+        interval.QuadPart = -((LONGLONG)periodMs * 10000LL);
+        wait = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
+                                        KernelMode, FALSE, &interval, NULL);
+        if (wait == STATUS_WAIT_0)
             break; /* stop event signalled */
         AppleSmcButtonsPollOnce(context);
     }
