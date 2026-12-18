@@ -1801,13 +1801,7 @@ void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
 static int render_payload_is_rt(const void *payload, size_t bytes)
 {
     const uint8_t *raw = (const uint8_t *)payload;
-    if (raw == NULL)
-        return 0;
-    /* Keep G15_RENDER_MESH_OUTPUT renders isolated from pipelined renders/computes
-     * (matching Linux g16 8f8b9d52bf mesh-output exclusion). */
-    if (bytes >= 4u && (get32_le(raw, 0u) & G15_RENDER_MESH_OUTPUT) != 0u)
-        return 1;
-    if (bytes <= AGXW_G17_UAPI_RENDER_RAY_QUERY)
+    if (raw == NULL || bytes <= AGXW_G17_UAPI_RENDER_RAY_QUERY)
         return 0;
     for (uint32_t s = 0u; s < 2u; s++)
     {
@@ -4409,8 +4403,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     slot->utile_width = cmd.utile_width;
     slot->utile_height = cmd.utile_height;
     slot->is_rt = (rt[0].scs.enabled != 0u || rt[1].scs.enabled != 0u ||
-                   rt[0].ift.enabled != 0u || rt[1].ift.enabled != 0u ||
-                   (cmd.flags & G15_RENDER_MESH_OUTPUT) != 0u)
+                   rt[0].ift.enabled != 0u || rt[1].ift.enabled != 0u)
                       ? 1u
                       : 0u;
     slot->pad = 0u;
