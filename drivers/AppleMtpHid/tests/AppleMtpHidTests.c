@@ -603,6 +603,15 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapRestart(&keyboard) ==
            AppleMtpBootstrapSuccess);
     assert(keyboard.State == AppleMtpBootstrapReady);
+    assert(AppleMtpBootstrapObserveReady(&keyboard, keyboard.Interface) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapPowerLost(NULL) ==
+           AppleMtpBootstrapInvalidArgument);
+    assert(AppleMtpBootstrapPowerLost(&keyboard) ==
+           AppleMtpBootstrapSuccess);
+    assert(keyboard.State == AppleMtpBootstrapNeedResources &&
+           keyboard.InterfaceKind == AppleMtpInterfaceKeyboard &&
+           !keyboard.ReadyObserved);
 
     assert(AppleMtpBootstrapInitialize(
                &stm, AppleMtpInterfaceStm, 3U) ==
@@ -654,6 +663,16 @@ TestBootstrapStateAndGpio(void)
            touch.Gpio.Present && touch.Gpio.Id == 0xa7U);
     assert(AppleMtpBootstrapRecordGpio(&touch, &block) ==
            AppleMtpBootstrapInvalidGpio);
+    /* A coprocessor that lost power has to be given its firmware again, but
+     * keeps the reset line its INIT asked for. */
+    touch.State = AppleMtpBootstrapReady;
+    touch.ReadyObserved = 1;
+    assert(AppleMtpBootstrapPowerLost(&touch) ==
+           AppleMtpBootstrapSuccess);
+    assert(touch.State == AppleMtpBootstrapNeedResources &&
+           touch.RequiresFirmware && !touch.ReadyObserved &&
+           touch.Interface == 3U && touch.Gpio.Present &&
+           touch.Gpio.Id == 0xa7U);
 
     assert(AppleMtpBootstrapInitialize(
                &touch, AppleMtpInterfaceMultiTouch, 3U) ==

@@ -200,6 +200,13 @@ uint32_t ntasi_aop_cpu_run_value(uint32_t cpu_control)
     return cpu_control | NTASI_AOP_CPU_RUN;
 }
 
+enum ntasi_aop_resume_action ntasi_aop_resume_plan(uint32_t cpu_control, bool hibernated)
+{
+    if (ntasi_aop_cpu_running(cpu_control))
+        return NTASI_AOP_RESUME_LIVE;
+    return hibernated ? NTASI_AOP_RESUME_RESTART : NTASI_AOP_RESUME_LOST;
+}
+
 int ntasi_aop_boot_plan(const struct ntasi_aop_boot_probe *probe,
                         enum ntasi_aop_boot_policy policy,
                         struct ntasi_aop_boot_plan *out)

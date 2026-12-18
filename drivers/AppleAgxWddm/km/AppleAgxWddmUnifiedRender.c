@@ -445,6 +445,12 @@ typedef struct _AGXW_G17R_STATE {
     uint64_t EmptyRoot;      /* shared permanently-zeroed 16 KiB upper/retract root */
     PUCHAR EmptyRootCpu;
     struct agxw_g17_job *SharedJob;
+    /* The jobs of sessions that ended in a power loss (hibernation). The newest
+     * one stays as it was: AgxwG17RenderPeekTaReady and a journal flush may
+     * still hold it, as they take no lock. The one before it is what the next
+     * job open uses instead of allocating another. */
+    struct agxw_g17_job *RetiredJob;
+    struct agxw_g17_job *ReusableJob;
     ULONG SharedJobOwner;    /* VM slot currently bound as SharedJob->vm (0 = parked) */
     ULONG InflightSlot;      /* VM slot with a generation currently in flight (0 = idle) */
     ULONG LastPublishedSlot; /* OwnerSlot of the most recently published command on SharedJob (0 = none) */
@@ -3833,6 +3839,7 @@ static int AgxwG17rPublishActiveLocked(AGXW_G17R_STATE *St, ULONG Slot, USHORT D
 static VOID AgxwG17rParkSharedJobLocked(AGXW_G17R_STATE *St, ULONG FromSlot);
 static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                           USHORT Ddi, ULONG ContextId, BOOLEAN *Lost);
+static BOOLEAN AgxwG17rPowerLostLocked(AGXW_G17R_STATE *St);
 
 /* Microseconds since `Start` on the performance counter. The interrupt-time
  * clock moves in timer ticks (boot 102's hand-offs read 16856 and 0 us). */
@@ -3879,6 +3886,15 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
     if (St->Adapter != NULL &&
         InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
     {
+        St->ActiveSlot = 0u;
+        St->ActiveRoot = 0u;
+        return 0;
+    }
+    if (AgxwG17rPowerLostLocked(St))
+    {
+        /* A device goes before the wake restarted the GPU: the table that
+         * named its root went with the power, and the restart writes a new one
+         * (AgxwG17rColdRestartLocked). Nothing can walk the root meanwhile. */
         St->ActiveSlot = 0u;
         St->ActiveRoot = 0u;
         return 0;
@@ -4508,7 +4524,13 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         /* Item 50 (H9): record vm->Root and vm->Ttb[0..1] on any VM; publish
          * into hardware TTBAT[SharedContext] ONLY if this VM is currently
          * active in the slot. Non-current VMs are published on their next
-         * submit hand-off without disturbing the active VM. */
+         * submit hand-off without disturbing the active VM. After a power
+         * loss none is: the restart writes a new table. */
+        if (st->ActiveSlot == VmId && AgxwG17rPowerLostLocked(st))
+        {
+            st->ActiveSlot = 0u;
+            st->ActiveRoot = 0u;
+        }
         if (st->ActiveSlot == VmId)
         {
             if (vm->Inflight)
@@ -6986,8 +7008,13 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
     }
-    job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*job),
-                                                 AGXW_G17R_TAG);
+    job = St->ReusableJob;
+    St->ReusableJob = NULL;
+    if (job != NULL)
+        RtlZeroMemory(job, sizeof(*job));
+    else
+        job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*job),
+                                                     AGXW_G17R_TAG);
     if (St->SharedContext != 0u)
     {
         if (St->PendingQueue == NULL)
@@ -7161,6 +7188,164 @@ static VOID AgxwG17rSyncG14ObjectsLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, 
         St->Vm[v].DriverPdeSnapValid = FALSE;
     }
     AgxwG17rCaptureDriverPdesLocked(St, Vm);
+}
+
+/* ---- The GPU after a power loss (resume from hibernation) ------------------------------
+ *
+ * The system image brings back this driver's memory and every client's page
+ * tables, but not the GPU: its firmware, its context table and the job's queues
+ * are gone. Every submit drained before the suspend, so no client lost work; the
+ * session and its one job only have to be made again, and the next submit opens
+ * that job the way the boot's first one did. */
+
+/* DeviceLock held. Only while suspended: awake, the firmware keeps its power. */
+static BOOLEAN AgxwG17rPowerLostLocked(AGXW_G17R_STATE *St)
+{
+    return St != NULL && St->Adapter != NULL &&
+           InterlockedCompareExchange(&St->PowerSuspended, 0, 0) != 0 &&
+           InterlockedCompareExchange(&St->Lost, 0, 0) == 0 &&
+           AgxwG17SessionPowerLostLocked(St->Adapter) != AGXW_G17_POWER_KEPT;
+}
+
+/* The table the entry Index of the table at Cpu names, 0 for none. */
+static uint64_t AgxwG17rNextTableLocked(AGXW_G17R_STATE *St, uint64_t Cpu, uint32_t Index)
+{
+    const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
+    uint64_t entry;
+
+    if (Cpu == 0u)
+        return 0u;
+    entry = ((volatile const uint64_t *)(ULONG_PTR)Cpu)[Index];
+    if ((entry & tableMask) != tableMask)
+        return 0u;
+    return AgxwG17rResolveTableCpuLocked(St, entry & NTASI_AGX_UAT_OFFSET_MASK);
+}
+
+/* DeviceLock held, GPU without power: take the old job's objects out of the
+ * tables below Root. Their memory is used again for other objects, and a job
+ * open refuses a driver address that still maps another page. An entry that
+ * names any other page is not this job's and stays. */
+static VOID AgxwG17rForgetObjectsLocked(AGXW_G17R_STATE *St, uint64_t Root)
+{
+    const BOOLEAN clean = AgxwNeedsUatTableClean(St->Adapter);
+    const uint64_t rootCpu = AgxwG17rResolveTableCpuLocked(St, Root);
+    uint64_t leafCpu = 0u;
+    uint64_t leafSpan = ~UINT64_C(0); /* the 32 MiB leafCpu covers */
+
+    if (rootCpu == 0u)
+        return;
+    for (uint32_t i = 0u; i < St->SharedObjectCount; i++)
+    {
+        const struct agxw_g17_vm_object *o = &St->SharedObjects[i];
+
+        for (uint32_t n = 0u; n < o->pages; n++)
+        {
+            const uint64_t va = o->va + (uint64_t)n * AGXW_G17R_PAGE;
+            volatile uint64_t *leaf;
+
+            if ((va >> 25u) != leafSpan)
+            {
+                leafSpan = va >> 25u;
+                leafCpu = AgxwG17rNextTableLocked(
+                    St, AgxwG17rNextTableLocked(St, rootCpu, (uint32_t)((va >> 36u) & 0x7ffu)),
+                    (uint32_t)(leafSpan & 0x7ffu));
+            }
+            if (leafCpu == 0u)
+                continue;
+            leaf = (volatile uint64_t *)(ULONG_PTR)leafCpu + ((va >> 14u) & 0x7ffu);
+            if ((*leaf & NTASI_AGX_UAT_PTE_VALID) == 0u ||
+                (*leaf & NTASI_AGX_UAT_OFFSET_MASK) !=
+                    o->physical + (uint64_t)n * AGXW_G17R_PAGE)
+                continue;
+            *leaf = 0u;
+            if (clean)
+                AgxwCleanDcachePoc((const VOID *)leaf, sizeof(*leaf));
+        }
+    }
+    KeMemoryBarrier();
+}
+
+/* DeviceLock held, PASSIVE, power lost: forget the old session's job, start the
+ * firmware again and leave the adapter as it is before its first job. Failure is
+ * the loss every later submit reports (a TDR then resets the clients). */
+static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
+{
+    const BOOLEAN outstanding = St->InflightSlot != 0u || St->PendingCount != 0u ||
+                                InterlockedCompareExchange(&St->Outstanding, 0, 0) != 0;
+    const LONG64 now = (LONG64)KeQueryInterruptTime();
+    const ULONG cause = AgxwG17SessionPowerLostLocked(St->Adapter);
+    struct agxw_g17_job *old = St->SharedJob;
+    NTSTATUS status;
+
+    (VOID)InterlockedExchange(&St->TaWatchActive, 0);
+    (VOID)InterlockedExchange(&St->FastPollNeeded, 0);
+    (VOID)InterlockedExchange(&St->PersistPending, 0);
+    St->TaWatchJob = NULL;
+    St->PersistJob = NULL;
+    St->TibJob = NULL;
+    St->LastTib = AGXW_G17R_TIB_NONE;
+    if (St->SharedObjects != NULL && St->SharedObjectCount != 0u)
+    {
+        for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+        {
+            BOOLEAN duplicate = FALSE;
+
+            if (!St->Vm[v].Assigned || !St->Vm[v].Published || St->Vm[v].Root == 0u)
+                continue;
+            for (ULONG prev = 1u; prev < v && !duplicate; prev++)
+                duplicate = St->Vm[prev].Assigned && St->Vm[prev].Published &&
+                            St->Vm[prev].Root == St->Vm[v].Root;
+            if (!duplicate)
+                AgxwG17rForgetObjectsLocked(St, St->Vm[v].Root);
+        }
+    }
+    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+    {
+        AGXW_G17R_VM *vm = &St->Vm[v];
+
+        AgxwG17rFreeVmMapperLocked(St, vm);
+        vm->Job = NULL;
+        vm->PoolsAliased = FALSE;
+        vm->ObjectsVerified = FALSE;
+        vm->VerifiedObjectCount = 0u;
+        vm->ObjectCount = 0u;
+        vm->DriverPdeSnapValid = FALSE;
+        vm->DriverMidCount = 0u;
+        vm->Ordinal = 0u;
+        vm->FirstGeneration = 0u;
+        vm->RanFenceValid = FALSE;
+    }
+    St->SharedObjectCount = 0u;
+    St->SharedJob = NULL;
+    St->SharedJobOwner = 0u;
+    St->ActiveSlot = 0u;
+    St->ActiveRoot = 0u;
+    St->TtbatPublished = FALSE;
+    if (old != NULL)
+    {
+        if (St->ReusableJob == NULL)
+            St->ReusableJob = St->RetiredJob;
+        else if (St->RetiredJob != NULL)
+            ExFreePoolWithTag(St->RetiredJob, AGXW_G17R_TAG);
+        St->RetiredJob = old;
+    }
+    St->LastServiceDrainedPending = FALSE;
+    St->DeferredCrossVmDrain = FALSE;
+    (VOID)InterlockedExchange64(&St->LastWorkTime, now);
+    (VOID)InterlockedExchange64(&St->LastBoostWorkTime, 0);
+    (VOID)InterlockedExchange64(&St->LastComputeTime, 0);
+    (VOID)InterlockedExchange64(&St->LastRetireTime, now);
+    (VOID)InterlockedExchange64(&St->LastIdlePoll, now);
+
+    status = AgxwG17SessionColdRestartLocked(St->Adapter);
+    AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_COLD_RESTART, status, cause,
+                   ((ULONGLONG)(KeQueryInterruptTime() - (ULONGLONG)now) / 10u));
+    if (NT_SUCCESS(status) && !outstanding)
+        return STATUS_SUCCESS;
+    /* Work that was still out when the power went can never report its end. */
+    AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_STATE);
+    AgxwG17rDropOutstanding(St);
+    return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 /* Publish one generation, render or compute by the header's type (F73: the
@@ -7853,6 +8038,19 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_LOST,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    /* A submit may come before the explicit resume (see below): after a power
+     * loss it must not reach the session that went with it. */
+    if (AgxwG17rPowerLostLocked(st))
+    {
+        status = AgxwG17rColdRestartLocked(st);
+        (VOID)InterlockedExchange(&st->PowerSuspended, 0);
+        if (!NT_SUCCESS(status))
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_LOST, status, where,
+                           SubmissionFenceId);
+            return status;
+        }
     }
     /* Parse 1..AGXW_G17R_MAX_COMMANDS hardware RENDER/COMPUTE commands, each
      * optionally preceded by DRM_ASAHI_SET_RENDER_RESOURCES or
@@ -9142,12 +9340,15 @@ _Use_decl_annotations_
 NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN wasSuspended;
 
     if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (AgxwG17rPowerLostLocked(st))
+        status = AgxwG17rColdRestartLocked(st);
     wasSuspended = (InterlockedExchange(&st->PowerSuspended, 0) != 0);
     if (wasSuspended && InterlockedCompareExchange(&st->Lost, 0, 0) == 0 &&
         st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
@@ -9159,7 +9360,7 @@ NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
     KeLeaveCriticalRegion();
     if (wasSuspended)
         (VOID)AgxwCompletionArmPoll(Adapter);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 _Use_decl_annotations_

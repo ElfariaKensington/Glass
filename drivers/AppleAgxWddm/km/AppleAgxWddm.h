@@ -5444,6 +5444,10 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
+ * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);

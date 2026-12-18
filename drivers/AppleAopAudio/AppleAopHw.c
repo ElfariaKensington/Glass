@@ -1378,6 +1378,48 @@ VOID AppleAopTearDown(PNTASI_AOP_ADAPTER Adapter)
     Adapter->AudioConfigured = FALSE;
 }
 
+/*
+ * Back from D3. A running AOP kept its session, so nothing is sent to it. One
+ * that hibernation left halted starts again from the loader's image; the
+ * capture ring belongs to the stream and is kept. Caller holds TransportLock.
+ */
+VOID AppleAopResume(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernated)
+{
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    ULONG slot;
+
+    switch (ntasi_aop_resume_plan(AppleAopRead32(Adapter->Mapped[NTASI_AOP_RES_ASC],
+                                                 NTASI_AOP_CPU_CONTROL),
+                                  Hibernated != FALSE)) {
+    case NTASI_AOP_RESUME_LIVE:
+        return;
+    case NTASI_AOP_RESUME_RESTART:
+        status = STATUS_SUCCESS;
+        break;
+    case NTASI_AOP_RESUME_LOST:
+    default:
+        break;
+    }
+
+    Adapter->AscReady = FALSE;
+    Adapter->AudioServiceFound = FALSE;
+    Adapter->AudioAttached = FALSE;
+    Adapter->AudioConfigured = FALSE;
+    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+        AppleAopFreeShared(&Adapter->Endpoints[slot].Shared);
+        RtlZeroMemory(&Adapter->Endpoints[slot], sizeof(Adapter->Endpoints[slot]));
+    }
+
+    if (NT_SUCCESS(status))
+        status = AppleAopDartInspect(Adapter);
+    if (NT_SUCCESS(status))
+        status = AppleAopBringUp(Adapter);
+    if (!NT_SUCCESS(status))
+        DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAopAudio: no capture after resume, status 0x%08x\n",
+                   (ULONG)status);
+}
+
 /* --------------------------------------------------------- ADMAC ring ---- */
 
 static ULONG AppleAopAdmacRead(PNTASI_AOP_ADAPTER Adapter, ULONG Offset)

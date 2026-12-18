@@ -1243,6 +1243,18 @@ NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+#if APPLE_DISPLAY_DIRECT_SESSION
+    /* Adapter D3 holds the direct session's service; adapter D0 checks
+     * whether the DCP is still the one we left (S0ix, S3) or iBoot booted
+     * it again (S4) and restarts it then. PASSIVE and before the fast
+     * mutex: the restart waits on the DCP and writes the registry. */
+    if (DeviceUid == DISPLAY_ADAPTER_HW_ID && AppleDisplayDirectOwnerActive()) {
+        if (DevicePowerState == PowerDeviceD0)
+            (VOID)AppleDisplayDirectOwnerResume();
+        else
+            AppleDisplayDirectOwnerSuspend();
+    }
+#endif
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     /* Dxgkrnl may issue power notifications after StopDevice while another
      * display driver is starting.  An inactive miniport owns no hardware and

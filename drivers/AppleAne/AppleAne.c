@@ -486,6 +486,11 @@ typedef struct _ANE_PROGRAM {
     ANE_DMA_BUF Regions[ANE_MAX_REGIONS];
     ANE_DMA_BUF Aux[ANE_AUX_COUNT];
     ANE_SURFACE_DESC Surfaces[ANE_MAX_SURFACES];
+    /* What a newly booted firmware needs to take the program again. */
+    BOOLEAN OnFirmware;                       /* the running firmware knows the IDs above */
+    PUCHAR RegionImage[ANE_MAX_REGIONS];      /* file content of the writable regions */
+    uint32_t RegionImageSize[ANE_MAX_REGIONS];
+    uint8_t LoadCmd[ANE_LOAD_SIZE];
 } ANE_PROGRAM;
 
 typedef struct _ANE_DEVICE_STATE {
@@ -566,6 +571,13 @@ typedef struct _ANE_DEVICE_STATE {
 
     /* Latched hardware IRQ status bits ACKed by DIRQL ISR */
     volatile LONG LatchedIrqPending;
+
+    /* FALSE while the engine may be without power: the ISR must not read it. */
+    volatile BOOLEAN IrqLive;
+
+    /* D3: stopped and powered off, nothing may start it before D0. */
+    BOOLEAN Suspended;
+    BOOLEAN ResumeToReady;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -1545,6 +1557,7 @@ AnePowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
         }
     }
 
+    Dev->IrqLive = TRUE;
     Dev->Stage = ANE_STAGE_POWERED;
     return STATUS_SUCCESS;
 }
@@ -1555,6 +1568,11 @@ AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
     if (!Dev->Powered)
         return STATUS_SUCCESS;
+
+    /* The firmware is stopped. Let an ISR that is already running leave the engine. */
+    Dev->IrqLive = FALSE;
+    KeMemoryBarrier();
+    AneSleepUs(100u);
 
     if (prof->UsePmgr2Psd) {
         if (Dev->PmgrSub) {
@@ -2289,8 +2307,11 @@ AneCleanStop(_Inout_ ANE_DEVICE_STATE *Dev)
 static void
 AneFreeProgramResources(_Inout_ ANE_DEVICE_STATE *Dev, _Inout_ ANE_PROGRAM *Prog)
 {
-    for (uint32_t i = 0; i < ANE_MAX_REGIONS; ++i)
+    for (uint32_t i = 0; i < ANE_MAX_REGIONS; ++i) {
         AneDmaFree(Dev, &Prog->Regions[i]);
+        if (Prog->RegionImage[i])
+            ExFreePoolWithTag(Prog->RegionImage[i], ANE_POOL_TAG);
+    }
     for (uint32_t i = 0; i < ANE_AUX_COUNT; ++i)
         AneDmaFree(Dev, &Prog->Aux[i]);
     RtlZeroMemory(Prog, sizeof(*Prog));
@@ -2305,7 +2326,7 @@ AneUnloadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Handle)
     if (!p->Active)
         return STATUS_NOT_FOUND;
 
-    if (Dev->Booted) {
+    if (Dev->Booted && p->OnFirmware) {
         uint8_t termCmd[ANE_TERMINATE_SIZE] = {0};
         AnePut16(termCmd + 4u, ANE_CMD_TERMINATE_PROCESS);
         AnePut32(termCmd + 8u, p->FwProgramId);
@@ -2321,6 +2342,80 @@ AneUnloadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Handle)
 
     AneFreeProgramResources(Dev, p);
     return STATUS_SUCCESS;
+}
+
+/* LOAD_PROGRAM and CREATE_PROCESS: hand the program's mapped sections to the running firmware. */
+static NTSTATUS
+AneStartProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Inout_ ANE_PROGRAM *Prog,
+                      _Out_ uint32_t *FailStep)
+{
+    uint8_t loadCmd[ANE_LOAD_SIZE];
+    RtlCopyMemory(loadCmd, Prog->LoadCmd, sizeof(loadCmd));
+    *FailStep = 0u;
+    Prog->OnFirmware = FALSE;
+
+    /* Keep LOAD_PROGRAM and CREATE_PROCESS in the command pool for program lifetime. */
+    NTSTATUS st = AneSendCommand(Dev, ANE_CH_IO, loadCmd, sizeof(loadCmd), TRUE, ANE_FW_TIMEOUT_US);
+    if (!NT_SUCCESS(st)) {
+        *FailStep = 110u;
+        return st;
+    }
+
+    uint32_t fwProgId = AneGet32(loadCmd + ANE_LOAD_ID_OFF);
+    if (fwProgId == ANE_LOAD_ID_REQ) {
+        *FailStep = 111u;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    /* CREATE_PROCESS (0x0202, 0x258 bytes) */
+    uint8_t createCmd[ANE_CREATE_SIZE];
+    RtlZeroMemory(createCmd, sizeof(createCmd));
+    AnePut16(createCmd + 4u, ANE_CMD_CREATE_PROCESS);
+    AnePut32(createCmd + 8u, fwProgId);
+
+    st = AneSendCommand(Dev, ANE_CH_IO, createCmd, sizeof(createCmd), TRUE, ANE_FW_TIMEOUT_US);
+    if (!NT_SUCCESS(st)) {
+        uint8_t unlCmd[ANE_UNLOAD_SIZE] = {0};
+        AnePut16(unlCmd + 4u, ANE_CMD_UNLOAD_PROGRAM);
+        AnePut32(unlCmd + 8u, fwProgId);
+        (void)AneSendCommand(Dev, ANE_CH_IO, unlCmd, sizeof(unlCmd), FALSE, ANE_FW_TIMEOUT_US);
+        *FailStep = 112u;
+        return st;
+    }
+
+    Prog->FwProgramId = fwProgId;
+    Prog->FwProcessId = AneGet32(createCmd + 12u);
+    Prog->OnFirmware = TRUE;
+    Dev->BarKnown = FALSE;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Put the writable regions back to what the first LOAD saw. The read-only ones
+ * cannot have changed: the DART refuses the engine's writes. A region without
+ * file content that holds an input or an output keeps the client's data.
+ */
+static void
+AneResetProgramRegions(_Inout_ ANE_PROGRAM *Prog)
+{
+    for (uint32_t i = 0; i < Prog->RegionCount; ++i) {
+        ANE_DMA_BUF *buf = &Prog->Regions[i];
+        if (!buf->Cpu)
+            continue;
+        if (Prog->RegionImage[i]) {
+            RtlZeroMemory(buf->Cpu, (SIZE_T)buf->AllocSize);
+            RtlCopyMemory(buf->Cpu, Prog->RegionImage[i], Prog->RegionImageSize[i]);
+            continue;
+        }
+        for (uint32_t s = 0; s < Prog->SurfaceCount; ++s) {
+            if (Prog->Surfaces[s].RegionIndex == i &&
+                Prog->Surfaces[s].Direction == ANE_DIR_SCRATCH) {
+                RtlZeroMemory(buf->Cpu, (SIZE_T)buf->AllocSize);
+                break;
+            }
+        }
+    }
+    __dsb(_ARM64_BARRIER_SY);
 }
 
 static NTSTATUS
@@ -2381,6 +2476,18 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
         if (r->FileSize > 0ULL) {
             RtlCopyMemory(prog->Regions[i].Cpu, payload + r->FileOffset, (SIZE_T)r->FileSize);
             __dsb(_ARM64_BARRIER_SY);
+        }
+        if (r->FileSize > 0ULL && r->Writable != 0u) {
+            /* The engine can change this region; a replay needs the original. */
+            prog->RegionImage[i] = (PUCHAR)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (SIZE_T)r->FileSize, ANE_POOL_TAG);
+            if (!prog->RegionImage[i]) {
+                AneFreeProgramResources(Dev, prog);
+                Out->FailStep = 104u;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            RtlCopyMemory(prog->RegionImage[i], payload + r->FileOffset, (SIZE_T)r->FileSize);
+            prog->RegionImageSize[i] = (uint32_t)r->FileSize;
         }
     }
 
@@ -2455,45 +2562,18 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     }
     AnePut32(loadCmd + ANE_LOAD_ID_OFF, ANE_LOAD_ID_REQ);
 
-    /* Keep LOAD_PROGRAM and CREATE_PROCESS in the command pool for program lifetime. */
-    NTSTATUS st = AneSendCommand(Dev, ANE_CH_IO, loadCmd, sizeof(loadCmd), TRUE, ANE_FW_TIMEOUT_US);
+    RtlCopyMemory(prog->LoadCmd, loadCmd, sizeof(prog->LoadCmd));
+
+    NTSTATUS st = AneStartProgramLocked(Dev, prog, &Out->FailStep);
     if (!NT_SUCCESS(st)) {
         AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 110u;
-        Out->LastError = (uint32_t)st;
+        if (Out->FailStep != 111u)
+            Out->LastError = (uint32_t)st;
         return st;
     }
 
-    uint32_t fwProgId = AneGet32(loadCmd + ANE_LOAD_ID_OFF);
-    if (fwProgId == ANE_LOAD_ID_REQ) {
-        AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 111u;
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    /* CREATE_PROCESS (0x0202, 0x258 bytes) */
-    uint8_t createCmd[ANE_CREATE_SIZE];
-    RtlZeroMemory(createCmd, sizeof(createCmd));
-    AnePut16(createCmd + 4u, ANE_CMD_CREATE_PROCESS);
-    AnePut32(createCmd + 8u, fwProgId);
-
-    st = AneSendCommand(Dev, ANE_CH_IO, createCmd, sizeof(createCmd), TRUE, ANE_FW_TIMEOUT_US);
-    if (!NT_SUCCESS(st)) {
-        uint8_t unlCmd[ANE_UNLOAD_SIZE] = {0};
-        AnePut16(unlCmd + 4u, ANE_CMD_UNLOAD_PROGRAM);
-        AnePut32(unlCmd + 8u, fwProgId);
-        (void)AneSendCommand(Dev, ANE_CH_IO, unlCmd, sizeof(unlCmd), FALSE, ANE_FW_TIMEOUT_US);
-        AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 112u;
-        Out->LastError = (uint32_t)st;
-        return st;
-    }
-
-    uint32_t fwProcId = AneGet32(createCmd + 12u);
     prog->Active = TRUE;
     prog->Handle = slotIdx + 1u;
-    prog->FwProgramId = fwProgId;
-    prog->FwProcessId = fwProcId;
     prog->RegionCount = In->RegionCount;
     prog->SurfaceCount = In->SurfaceCount;
     prog->CustomBarCount = (In->CustomBarCount <= ANE_MAX_CUSTOM_BARS) ? In->CustomBarCount : 0u;
@@ -2502,8 +2582,8 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     Dev->BarKnown = FALSE;
 
     Out->ProgramHandle = prog->Handle;
-    Out->FwProgramId = fwProgId;
-    Out->FwProcessId = fwProcId;
+    Out->FwProgramId = prog->FwProgramId;
+    Out->FwProcessId = prog->FwProcessId;
     Out->SharedAllocCount = Dev->SharedCount;
     Out->LoadElapsedUs = AneNowUs() - t0;
     return STATUS_SUCCESS;
@@ -2985,18 +3065,79 @@ AneInitDartAndMappings(_Inout_ ANE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Stop the engine if it has power, then boot it again on the mappings it already
+ * has and give it back every loaded program. The engine may have lost all its
+ * registers since it was stopped (hibernation): power, DART, DAPF, RVBAR and the
+ * firmware's data are written as at the first start. Handles stay valid, the
+ * firmware's program and process IDs behind them change.
+ */
+static NTSTATUS
+AneRestartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    uint32_t failStep = 0u;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (Dev->Powered) {
+        st = AneCleanStop(Dev);
+        if (!NT_SUCCESS(st))
+            goto fail;
+        AneSleepUs(5000u);
+    }
+
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i)
+        Dev->Programs[i].OnFirmware = FALSE;
+    Dev->SharedReady = 0u;
+    (void)InterlockedExchange(&Dev->LatchedIrqPending, 0);
+
+    st = AnePowerUp(Dev);
+    if (NT_SUCCESS(st))
+        st = AneDartAttachSid0(Dev);
+    if (NT_SUCCESS(st))
+        st = AneProgramDapf(Dev);
+    if (NT_SUCCESS(st))
+        st = AneBootAndStartup(Dev);
+    if (!NT_SUCCESS(st))
+        goto fail;
+
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i) {
+        ANE_PROGRAM *prog = &Dev->Programs[i];
+        if (!prog->Active)
+            continue;
+        AneResetProgramRegions(prog);
+        st = AneStartProgramLocked(Dev, prog, &failStep);
+        if (!NT_SUCCESS(st)) {
+            /* It loaded before, so the firmware is not in the state we think it is. */
+            Dev->FailStep = failStep;
+            goto fail;
+        }
+    }
+    return STATUS_SUCCESS;
+
+fail:
+    Dev->LastError = (uint32_t)st;
+    Dev->Stage = ANE_STAGE_ERROR;
+    return st;
+}
+
 static NTSTATUS
 AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 {
     if (TargetStage == 0u || TargetStage > ANE_STAGE_READY)
         TargetStage = ANE_STAGE_READY;
 
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
     if (Dev->Stage == ANE_STAGE_READY)
         return STATUS_SUCCESS;
 
     NTSTATUS st = STATUS_SUCCESS;
     Dev->FailStep = 0u;
     Dev->LastError = 0u;
+
+    /* The mappings of an earlier start are still there: boot on them, do not make them again. */
+    if (Dev->Stage == ANE_STAGE_ERROR && Dev->Pool.Cpu)
+        return AneRestartLocked(Dev);
 
     /* Stage 1: ADT discovery at Aura's fixed ADT_EL2_42_BIT IPA (0x5300000000). */
     if (Dev->Stage < ANE_STAGE_ADT || Dev->Stage == ANE_STAGE_ERROR) {
@@ -3130,48 +3271,15 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 static NTSTATUS
 AnePowerCycleLocked(_Inout_ ANE_DEVICE_STATE *Dev)
 {
+    if (Dev->Suspended || !Dev->Pool.Cpu)
+        return STATUS_DEVICE_NOT_READY;
+
     /* Unload any active programs first */
     for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i) {
         if (Dev->Programs[i].Active)
             (void)AneUnloadProgramLocked(Dev, i + 1u);
     }
-
-    NTSTATUS st = AneCleanStop(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        return st;
-    }
-
-    AneSleepUs(5000u);
-
-    st = AnePowerUp(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneDartAttachSid0(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneProgramDapf(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneBootAndStartup(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-    return STATUS_SUCCESS;
+    return AneRestartLocked(Dev);
 }
 
 static void
@@ -3387,6 +3495,47 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
     return st;
 }
 
+/* D3: stop the firmware and power the engine off. Mappings and programs stay. */
+VOID
+AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    if (!dev)
+        return;
+    ExAcquireFastMutex(&dev->Lock);
+    if (!dev->Suspended) {
+        dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
+        if (dev->Powered) {
+            (void)AneCleanStop(dev);
+            /* Not READY, so nothing is loaded or executed; a later start boots again. */
+            dev->Stage = ANE_STAGE_ERROR;
+        }
+        dev->Suspended = TRUE;
+    }
+    ExReleaseFastMutex(&dev->Lock);
+}
+
+/* D0 after AneHwSuspend(). An engine that was not running before stays off. */
+NTSTATUS
+AneHwResume(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    NTSTATUS st = STATUS_SUCCESS;
+    if (!dev)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&dev->Lock);
+    if (dev->Suspended) {
+        dev->Suspended = FALSE;
+        if (dev->ResumeToReady) {
+            dev->FailStep = 0u;
+            dev->LastError = 0u;
+            st = AneRestartLocked(dev);
+        }
+    }
+    ExReleaseFastMutex(&dev->Lock);
+    return st;
+}
+
 NTSTATUS
 AneHwDispatch(
     _In_ ANE_HW_HANDLE Handle,
@@ -3561,7 +3710,7 @@ BOOLEAN
 AneHwIsrAck(_In_opt_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev || !dev->Engine || !dev->Powered)
+    if (!dev || !dev->Engine || !dev->IrqLive)
         return FALSE;
     const ANE_SOC_PROFILE *prof = AneProf(dev);
     uint32_t pending = AneRd32(dev->Engine, prof->IrqStatusOff);

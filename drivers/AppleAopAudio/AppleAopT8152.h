@@ -322,6 +322,12 @@ typedef struct _NTASI_AOP_T8152_STATE {
     WDFTIMER           DmaTimer;
     WDFTIMER           WatchdogTimer;
     BOOLEAN            WatchdogActive;
+
+    /* Power (protected by CtrlLock) */
+    BOOLEAN            Suspended;       /* D0 exit .. D0 entry: no hardware access */
+    BOOLEAN            HibernateExit;   /* the last D0 exit went into hibernation */
+    BOOLEAN            CircuitsCreated; /* the first start completed */
+    ULONG              ColdRestarts;
     ULONG              WatchdogTicks;
     ULONGLONG          DmaTimerTicks;
 
@@ -347,8 +353,9 @@ BOOLEAN  AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter,
+                              WDF_POWER_DEVICE_STATE PreviousState);
+VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);
 
 /* speakerguardd v2 Windows kernel interlock (IOCTL 0x810..0x816) */
 VOID     AppleAopT8152Sgv2OnFileClose(PNTASI_AOP_T8152_STATE State,

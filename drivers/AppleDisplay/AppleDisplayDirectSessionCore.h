@@ -486,6 +486,7 @@ struct asi_direct_session {
     uint8_t cursor_clear_pending;
     uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
+    uint32_t restarts_cold;    /* asi_direct_session_restart_cold attempts */
 };
 
 /* Range build: fill `snap` from the platform (kind and batch as given). */
@@ -528,6 +529,31 @@ int asi_direct_session_blank(struct asi_direct_session *session,
  * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
 int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
 int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
+/* Hibernation (S4) resume, F16. iBoot cold-booted DCP and rebuilt the DART
+ * roots; Windows RAM, with our leaf tables and buffers, came back as it was.
+ * dart_resume_state reads, through the roots the platform probed now, the
+ * root slot of every table the session owns: LIVE when each still names its
+ * table (a warm resume: nothing to do), COLD when every one is empty, MIXED
+ * otherwise (a foreign entry, or no tables of ours: not ours to decide). */
+enum {
+    ASI_DIRECT_DART_RESUME_LIVE = 0,
+    ASI_DIRECT_DART_RESUME_COLD = 1,
+    ASI_DIRECT_DART_RESUME_MIXED = 2,
+};
+int asi_direct_session_dart_resume_state(
+    const struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
+
+/* Only on COLD (ERR_STATE and no write otherwise): adopt the new roots, put
+ * every owned table back under them, release what the old firmware held and
+ * start again from RTKit WAKE to A412. On a failure after the roots are
+ * adopted the session stays stopped with step/status saying where; tables
+ * and buffers stay mapped. The panel is not touched: see
+ * asi_direct_owner_cold_restarted. */
+int asi_direct_session_restart_cold(
+    struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
 
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
@@ -803,6 +829,17 @@ int asi_direct_owner_init(struct asi_direct_owner *owner,
 int asi_direct_owner_panel_power(struct asi_direct_owner *owner,
                                struct asi_direct_session *session,
                                struct asi_direct_gate *gate, int on);
+
+/* After asi_direct_session_restart_cold: the owner's view of the panel made
+ * true again. The cold panel shows nothing of ours, so the owner counts it
+ * off; a flip in flight before the image is taken as landed (its buffer
+ * holds the newest frame); `boot`, if given, is the scanout iBoot put up
+ * this time (C18). Returns 1 when the panel was on before, and the caller
+ * turns it on again through whichever path owns scanout (owner or
+ * external), 0 when it was off, or an error. Sends nothing. */
+int asi_direct_owner_cold_restarted(struct asi_direct_owner *owner,
+                                    struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *boot);
 
 /* Gate 7: map Windows' framebuffer (the POST framebuffer dxgkrnl handed
  * over) into sid 0 and show it, BGRA8, in place of iBoot's scanout. While
