@@ -57,6 +57,7 @@ void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
 void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
                                    uint64_t context_key,
                                    uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_set_cross_slot_barrier(struct agxw_g17_job *job);
 void agxw_g15_job_forget_vm(struct agxw_g17_job *job, uint64_t vm_ttb0);
 void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode);
 void agxw_g15_job_set_barrier_mode(struct agxw_g17_job *job, uint32_t mode);

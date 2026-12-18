@@ -674,7 +674,8 @@ struct agxw_g15_job_state {
     uint16_t pending_vdm_barrier;
     uint16_t pending_cdm_barrier;
     uint8_t have_explicit_barriers;
-    uint8_t pad_bar[3];
+    uint8_t force_cross_slot_barrier;
+    uint8_t pad_bar[2];
 
     /* Cached parsed commands */
     struct agxw_g17_render_command last_render;
@@ -1720,6 +1721,7 @@ static void g15_reset_barrier_tracking(struct agxw_g15_job_state *gs)
     gs->pending_vdm_barrier = 0xffffu;
     gs->pending_cdm_barrier = 0xffffu;
     gs->have_explicit_barriers = 0u;
+    gs->force_cross_slot_barrier = 0u;
 }
 
 void agxw_g15_job_forget_vm(struct agxw_g17_job *job, uint64_t vm_ttb0)
@@ -1779,6 +1781,15 @@ void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fen
     gs->pending_vdm_barrier = vdm_barrier;
     gs->pending_cdm_barrier = cdm_barrier;
     gs->have_explicit_barriers = 1u;
+    gs->force_cross_slot_barrier = 0u;
+}
+
+void agxw_g15_job_set_cross_slot_barrier(struct agxw_g17_job *job)
+{
+    struct agxw_g15_job_state *gs =
+        (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    if (gs != NULL)
+        gs->force_cross_slot_barrier = 1u;
 }
 
 void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
@@ -1790,7 +1801,13 @@ void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
 static int render_payload_is_rt(const void *payload, size_t bytes)
 {
     const uint8_t *raw = (const uint8_t *)payload;
-    if (raw == NULL || bytes <= AGXW_G17_UAPI_RENDER_RAY_QUERY)
+    if (raw == NULL)
+        return 0;
+    /* Keep G15_RENDER_MESH_OUTPUT renders isolated from pipelined renders/computes
+     * (matching Linux g16 8f8b9d52bf mesh-output exclusion). */
+    if (bytes >= 4u && (get32_le(raw, 0u) & G15_RENDER_MESH_OUTPUT) != 0u)
+        return 1;
+    if (bytes <= AGXW_G17_UAPI_RENDER_RAY_QUERY)
         return 0;
     for (uint32_t s = 0u; s < 2u; s++)
     {
@@ -2307,6 +2324,11 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
     uint64_t ift_w[6];
     g15_ift_words(&rt->ift, ift_w);
     uint64_t eot_r = prog_rsrc(u, &u->end_of_tile);
+    /* ZLS_CONTROL bit 0 (depth-only ZLS) is only admitted on G16G (and M5 G17S);
+     * Linux drm/asahi 4e93bc4b96 rejects bit 0 on all G15 (G15G/G15S/G15C) GPUs. */
+    uint64_t zls_ctrl = (work_abi == AGXW_G15_WORK_ABI_G16G)
+                            ? u->zls_control
+                            : (u->zls_control & ~UINT64_C(1));
     uint64_t eot_a = prog_addr(G15_USC_BASE, &u->end_of_tile);
     uint64_t bg_r = prog_rsrc(u, &u->background);
     uint64_t bg_a = prog_addr(G15_USC_BASE, &u->background);
@@ -2354,7 +2376,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         val[i++] = (uint64_t)u->depth_clear;
         val[i++] = (uint64_t)u->stencil_clear;
         val[i++] = u->occlusion_query_base & ~UINT64_C(15);
-        val[i++] = u->zls_control;
+        val[i++] = zls_ctrl;
         val[i++] = 0x04040404u;
         val[i++] = 0u;
         val[i++] = u->depth.base;
@@ -2443,7 +2465,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         val[i++] = (uint64_t)u->depth_clear;
         val[i++] = (uint64_t)u->stencil_clear;
         val[i++] = u->occlusion_query_base & ~UINT64_C(15);
-        val[i++] = u->zls_control;
+        val[i++] = zls_ctrl;
         val[i++] = 0x04040404u;
         val[i++] = 0u;
         val[i++] = u->depth.base;
@@ -2551,7 +2573,7 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
          * partial pass where loadOp=CLEAR must clear rather than load
          * uninitialized RAM. */
         uint64_t partial_zls =
-            u->zls_control |
+            zls_ctrl |
             (u->depth.base != 0u ? (UINT64_C(1) << 19) : 0u) |
             (u->stencil.base != 0u ? (UINT64_C(1) << 18) : 0u);
         put64(w, 0x938u, partial_zls);
@@ -4024,13 +4046,18 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         !job->boot->running || job->boot->faulted)
     {
         if (gs != NULL)
+        {
             gs->have_explicit_barriers = 0u;
+            gs->force_cross_slot_barrier = 0u;
+        }
         return AGXW_G17_JOB_ERR_STATE;
     }
     int explicit_bar = (int)gs->have_explicit_barriers;
+    int force_cross_slot = (int)gs->force_cross_slot_barrier;
     uint16_t vdm_bar = gs->pending_vdm_barrier;
     uint16_t cdm_bar = gs->pending_cdm_barrier;
     gs->have_explicit_barriers = 0u;
+    gs->force_cross_slot_barrier = 0u;
     pipelined = (gs->order_count > 0u);
     if (pipelined)
     {
@@ -4166,6 +4193,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     if (gs->inflight_count == 0u)
         gs->ta_waited_fs_ord = gs->draw_ordinal;
     int early_tiling = (pipelined && !do_initbm && !gs->prev_render_was_initbm &&
+                        !force_cross_slot &&
                         (cmd.flags & G15_RENDER_FRAGMENT_BARRIERS) != 0u &&
                         (explicit_bar || gs->last_submitted_is_compute == 0u));
     if (do_initbm)
@@ -4175,28 +4203,42 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
         ta_head = (ta_head + 1u) % G15_QUEUE_CAP;
         gs->pb_exposed = 1u;
     }
-    if (pipelined && explicit_bar)
+    if (pipelined && (explicit_bar || force_cross_slot))
     {
-        uint32_t whole_cp = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 1, cdm_bar, cmd.prior_cdm,
-                                                    gs->submit_base_cp_ord, gs->submit_cdm_ords,
-                                                    gs->submit_cdm_count, gs->compute_ordinal);
-        uint32_t whole_fs = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar, cmd.prior_vdm,
-                                                    gs->submit_base_fs_ord, gs->submit_vdm_ords,
-                                                    gs->submit_vdm_count, gs->draw_ordinal);
-        uint32_t want_cp = stage_pref.valid
-                               ? g15_resolve_barrier_ord(gs, job->vm_ttb[0], 1,
-                                                         stage_pref.ta_cdm_barrier,
-                                                         stage_pref.ta_prior_cdm,
-                                                         gs->submit_base_cp_ord, gs->submit_cdm_ords,
-                                                         gs->submit_cdm_count, gs->compute_ordinal)
-                               : whole_cp;
-        uint32_t want_fs = stage_pref.valid
-                               ? g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0,
-                                                         stage_pref.ta_vdm_barrier,
-                                                         stage_pref.ta_prior_vdm,
-                                                         gs->submit_base_fs_ord, gs->submit_vdm_ords,
-                                                         gs->submit_vdm_count, gs->draw_ordinal)
-                               : (early_tiling ? 0u : whole_fs);
+        uint32_t whole_cp = force_cross_slot
+                                ? gs->compute_ordinal
+                                : g15_resolve_barrier_ord(gs, job->vm_ttb[0], 1, cdm_bar,
+                                                          cmd.prior_cdm, gs->submit_base_cp_ord,
+                                                          gs->submit_cdm_ords, gs->submit_cdm_count,
+                                                          gs->compute_ordinal);
+        uint32_t whole_fs = force_cross_slot
+                                ? gs->draw_ordinal
+                                : g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar,
+                                                          cmd.prior_vdm, gs->submit_base_fs_ord,
+                                                          gs->submit_vdm_ords, gs->submit_vdm_count,
+                                                          gs->draw_ordinal);
+        uint32_t want_cp = force_cross_slot
+                               ? whole_cp
+                               : (stage_pref.valid
+                                      ? g15_resolve_barrier_ord(gs, job->vm_ttb[0], 1,
+                                                                stage_pref.ta_cdm_barrier,
+                                                                stage_pref.ta_prior_cdm,
+                                                                gs->submit_base_cp_ord,
+                                                                gs->submit_cdm_ords,
+                                                                gs->submit_cdm_count,
+                                                                gs->compute_ordinal)
+                                      : whole_cp);
+        uint32_t want_fs = force_cross_slot
+                               ? whole_fs
+                               : (stage_pref.valid
+                                      ? g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0,
+                                                                stage_pref.ta_vdm_barrier,
+                                                                stage_pref.ta_prior_vdm,
+                                                                gs->submit_base_fs_ord,
+                                                                gs->submit_vdm_ords,
+                                                                gs->submit_vdm_count,
+                                                                gs->draw_ordinal)
+                                      : (early_tiling ? 0u : whole_fs));
         fs_want_cp = whole_cp;
         if (want_cp > gs->ta_waited_cp_ord && gs->cp_inflight_count > 0u)
         {
@@ -4367,7 +4409,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     slot->utile_width = cmd.utile_width;
     slot->utile_height = cmd.utile_height;
     slot->is_rt = (rt[0].scs.enabled != 0u || rt[1].scs.enabled != 0u ||
-                   rt[0].ift.enabled != 0u || rt[1].ift.enabled != 0u)
+                   rt[0].ift.enabled != 0u || rt[1].ift.enabled != 0u ||
+                   (cmd.flags & G15_RENDER_MESH_OUTPUT) != 0u)
                       ? 1u
                       : 0u;
     slot->pad = 0u;
@@ -4438,12 +4481,17 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
         !job->boot->running || job->boot->faulted)
     {
         if (gs != NULL)
+        {
             gs->have_explicit_barriers = 0u;
+            gs->force_cross_slot_barrier = 0u;
+        }
         return AGXW_G17_JOB_ERR_STATE;
     }
     int explicit_bar = (int)gs->have_explicit_barriers;
+    int force_cross_slot = (int)gs->force_cross_slot_barrier;
     uint16_t vdm_bar = gs->pending_vdm_barrier;
     gs->have_explicit_barriers = 0u;
+    gs->force_cross_slot_barrier = 0u;
     int pipelined = (gs->order_count > 0u);
     if (pipelined)
     {
@@ -4532,11 +4580,14 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     uint32_t cp_ch_start = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_COMPUTE);
     if (gs->inflight_count == 0u)
         gs->cp_waited_fs_ord = gs->draw_ordinal;
-    if (pipelined && explicit_bar)
+    if (pipelined && (explicit_bar || force_cross_slot))
     {
-        uint32_t want_fs = g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar, cmd.prior_vdm,
-                                                   gs->submit_base_fs_ord, gs->submit_vdm_ords,
-                                                   gs->submit_vdm_count, gs->draw_ordinal);
+        uint32_t want_fs = force_cross_slot
+                               ? gs->draw_ordinal
+                               : g15_resolve_barrier_ord(gs, job->vm_ttb[0], 0, vdm_bar,
+                                                         cmd.prior_vdm, gs->submit_base_fs_ord,
+                                                         gs->submit_vdm_ords, gs->submit_vdm_count,
+                                                         gs->draw_ordinal);
         if (want_fs > gs->cp_waited_fs_ord && gs->inflight_count > 0u)
         {
             uint32_t fs_wait_stamp = stamp_of(want_fs);
@@ -4546,7 +4597,7 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
                                gs->q_fs.target_stamp))
             {
                 encode_cross_barrier(gs, cu->prev_barrier.mem.cpu, &gs->q_fs, fs_wait_stamp,
-                                     AGXW_G15_EVENT_FS, target, 0u, 1);
+                                     AGXW_G15_EVENT_FS, target, 0u, force_cross_slot ? 0 : 1);
                 put64_v(gs->q_cp.ring.mem.cpu, (size_t)cp_head * 8u, cu->prev_barrier.va);
                 cp_head = (cp_head + 1u) % G15_QUEUE_CAP;
             }
