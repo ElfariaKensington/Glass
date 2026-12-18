@@ -238,6 +238,24 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
                     }
                 }
             }
+            if (rep->dispext_count < APPLE_PMP_MAX_DISPEXT &&
+                (name_eq8(nm, "DISPEXT0") || name_eq8(nm, "DISPEXT1") ||
+                 name_eq8(nm, "DISPEXT2") || name_eq8(nm, "DISPEXT3"))) {
+                struct apple_pmp_dispext_dev *de = &rep->dispext[rep->dispext_count++];
+                de->bit = i;
+                if (dvfs_sel != 0u && rep->has_soc_dvfs &&
+                    dvfs_ord < rep->soc_dvfs_count) {
+                    uint32_t def_dom = load_le32(r + 0x18u);
+                    de->has_dvfs = true;
+                    de->dvfs_entry = rep->soc_dvfs_base + dvfs_ord;
+                    de->def_domain = def_dom;
+                    if (def_dom > 0u && def_dom < APPLE_PMP_MAX_DVFS_DOMAINS &&
+                        rep->dvfs_domain_states[def_dom] > 1u) {
+                        uint32_t max_lvl = (uint32_t)rep->dvfs_domain_states[def_dom] - 1u;
+                        de->def_max = (uint8_t)(max_lvl > 0x1Fu ? 0x1Fu : max_lvl);
+                    }
+                }
+            }
             if (!rep->ans_found && name_eq8(nm, "ANS")) {
                 rep->ans_found = true;
                 rep->ans_bit = i;
@@ -466,8 +484,13 @@ void apple_pmp_report_pre_seed_boot_devices(struct apple_pmp_report *rep)
      * is live permanently latches the GPU memory/fabric path to reduced QoS.
      */
     if (rep->has_ps_req) {
+        uint32_t k;
         if (rep->disp_found && rep->disp_bit < 64u)
             claim |= (UINT64_C(1) << rep->disp_bit);
+        for (k = 0u; k < rep->dispext_count; k++) {
+            if (rep->dispext[k].bit < 64u)
+                claim |= (UINT64_C(1) << rep->dispext[k].bit);
+        }
         if (rep->ans_found && rep->ans_bit < 64u)
             claim |= (UINT64_C(1) << rep->ans_bit);
         if (rep->ps_group_mask != 0u)
@@ -482,6 +505,17 @@ void apple_pmp_report_pre_seed_boot_devices(struct apple_pmp_report *rep)
         uint64_t word = APPLE_PMP_FLOOR_VALID | (uint64_t)(rep->disp_def_max & 0x1Fu);
         ptd_write64(rep, rep->disp_dvfs_entry, word);
         rep->disp_dvfs_word = word;
+    }
+    {
+        uint32_t k;
+        for (k = 0u; k < rep->dispext_count; k++) {
+            struct apple_pmp_dispext_dev *de = &rep->dispext[k];
+            if (de->has_dvfs && de->def_max > 0u) {
+                uint64_t word = APPLE_PMP_FLOOR_VALID | (uint64_t)(de->def_max & 0x1Fu);
+                ptd_write64(rep, de->dvfs_entry, word);
+                de->dvfs_word = word;
+            }
+        }
     }
 
     rep->boot_devs_preseeded = true;
@@ -507,6 +541,10 @@ void apple_pmp_report_claim_boot_devices(struct apple_pmp_report *rep)
      */
     if (rep->disp_found && rep->disp_bit < 64u)
         claim |= (UINT64_C(1) << rep->disp_bit);
+    for (i = 0u; i < rep->dispext_count; i++) {
+        if (rep->dispext[i].bit < 64u)
+            claim |= (UINT64_C(1) << rep->dispext[i].bit);
+    }
     if (rep->ans_found && rep->ans_bit < 64u)
         claim |= (UINT64_C(1) << rep->ans_bit);
     if (rep->ps_group_mask != 0u)
