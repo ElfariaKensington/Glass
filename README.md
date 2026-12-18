@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass/tree/unified-windows)
 [![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-support)
-[![macOS Firmware: 27.2](https://img.shields.io/badge/macOS%20firmware-27.2-555555.svg)](#external-firmware)
+[![macOS Firmware: 27.2 / 27.3](https://img.shields.io/badge/macOS%20firmware-27.2%20%2F%2027.3-555555.svg)](#external-firmware)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing)
 
 [Stack](#stack) · [Highlights](#highlights--benchmarks) · [Hardware Support](#hardware-support) · [Subsystem & Driver Matrix](docs/driver-unification.md) · [Architecture](#architecture) · [External Firmware](#external-firmware) · [Build & Test](#build-and-test) · [Contributing](#contributing)
@@ -17,8 +17,8 @@
 </div>
 
 > [!WARNING]
-> Glass is experimental research software targeting the **macOS 27.2** firmware
-> baseline. It requires Windows Test Signing (`bcdedit /set testsigning on`) and
+> Glass is experimental research software targeting the **macOS 27.2 / 27.3** firmware
+> baselines (with runtime `26B123` / `26C60`–`26C62` GPU & DCP detection). It requires Windows Test Signing (`bcdedit /set testsigning on`) and
 > can crash Windows, corrupt data, or leave a test machine needing recovery.
 > Always use disposable installations and verified backups.
 
