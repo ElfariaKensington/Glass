@@ -186,6 +186,24 @@ bool AppleCpuFreqThermalUpdate(
     int32_t DieDeciC,
     int32_t SkinDeciC);
 
+/*
+ * One step of the Low Power Mode package power limiter. Caps[d] is domain d's
+ * current power-budget cap and LpmMaxState[d] its Energy Saver ceiling.
+ * Above TargetMw the last (fastest) domain gives up one usable state; an
+ * earlier domain steps down only once every later one is at MinState. Below
+ * 90% of TargetMw the first domain recovers first, each up to its ceiling.
+ * Dominated states in SkipStateMask are stepped over. Returns false when no
+ * cap should move.
+ */
+bool AppleCpuFreqLpmBudgetStep(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const uint32_t *Caps,
+    const uint32_t *LpmMaxState,
+    uint32_t PkgMw,
+    uint32_t TargetMw,
+    uint32_t *OutDomain,
+    uint32_t *OutCap);
+
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
 

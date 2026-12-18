@@ -1860,6 +1860,70 @@ AppleCpuFreqThermalUpdate(
     return next != prev;
 }
 
+static bool
+LpmStateSkipped(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State)
+{
+    return State < 32u && (Desc->SkipStateMask & (1u << State)) != 0u;
+}
+
+bool
+AppleCpuFreqLpmBudgetStep(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    const uint32_t *Caps,
+    const uint32_t *LpmMaxState,
+    uint32_t PkgMw,
+    uint32_t TargetMw,
+    uint32_t *OutDomain,
+    uint32_t *OutCap)
+{
+    uint32_t count;
+    uint32_t i;
+
+    if (Profile == NULL || Caps == NULL || LpmMaxState == NULL ||
+        OutDomain == NULL || OutCap == NULL || TargetMw == 0u || PkgMw == 0u)
+        return false;
+    count = Profile->DomainCount;
+    if (count == 0u || count > APPLE_CPUFREQ_CORE_MAX_DOMAINS)
+        return false;
+
+    if (PkgMw > TargetMw) {
+        for (i = count; i-- > 0u;) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
+            uint32_t next;
+
+            if (Caps[i] <= d->MinState)
+                continue;
+            next = (Caps[i] > d->MaxState) ? d->MaxState : Caps[i] - 1u;
+            while (next > d->MinState && LpmStateSkipped(d, next))
+                next--;
+            *OutDomain = i;
+            *OutCap = next;
+            return true;
+        }
+        return false;
+    }
+
+    if (PkgMw < (uint32_t)(((uint64_t)TargetMw * 90u) / 100u)) {
+        for (i = 0; i < count; i++) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
+            uint32_t ceiling = LpmMaxState[i];
+            uint32_t next;
+
+            if (ceiling > d->MaxState)
+                ceiling = d->MaxState;
+            if (Caps[i] >= ceiling)
+                continue;
+            next = (Caps[i] < d->MinState) ? d->MinState : Caps[i] + 1u;
+            while (next < ceiling && LpmStateSkipped(d, next))
+                next++;
+            *OutDomain = i;
+            *OutCap = next;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool
 AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
 {
