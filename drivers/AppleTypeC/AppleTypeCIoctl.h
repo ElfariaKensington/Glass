@@ -165,7 +165,8 @@ _Static_assert(sizeof(AURA_USBC_ADT_HW_DESC) == 88u, "AURA_USBC_ADT_HW_DESC ABI 
 #define APPLE_TYPEC_PIPE_USB3   1u
 #define APPLE_TYPEC_PIPE_USB4   2u
 
-#define APPLE_TYPEC_MAX_PORTS   4u
+#define APPLE_TYPEC_MAX_PORTS          4u
+#define APPLE_TYPEC_MAGSAFE_PORT_INDEX 5u
 
 typedef struct _APPLE_TYPEC_PORT_STATUS {
     uint32_t Present;
@@ -253,6 +254,33 @@ typedef struct _APPLE_TYPEC_CMD_RESPONSE {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_FORCE_POLL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_GET_MAGSAFE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _APPLE_TYPEC_MAGSAFE_STATUS {
+    uint32_t Present;
+    uint32_t SpmiBus;
+    uint32_t HpmUsid;
+    uint32_t WakeStatus;
+    uint32_t SspsStatus;
+    uint32_t PreWakeMode;
+    uint32_t PreWakePowerState;
+    uint32_t PreWakeStatus;
+    uint32_t ModeFourCc;
+    uint32_t PowerState;
+    uint32_t AceStatus;
+    uint32_t AcePowerStatus;
+    uint32_t PdStatus;
+    uint32_t BootStatus;
+    uint32_t ActivePdo;
+    uint32_t ActiveRdo;
+    uint32_t IntEventLo;
+    uint32_t IntEventHi;
+    uint32_t IntMaskLo;
+    uint32_t IntMaskHi;
+    uint32_t PlugPresent;
+    uint32_t PollCount;
+} APPLE_TYPEC_MAGSAFE_STATUS;
 
 typedef struct _APPLE_TYPEC_DP_STATE_REQUEST {
     uint32_t PortIndex;

@@ -160,8 +160,11 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define ACE3_REG_INT_CLEAR1         0x18u
 #define ACE3_REG_STATUS             0x1Au
 #define ACE3_REG_POWER_STATE        0x20u
+#define ACE3_REG_BOOT_STATUS        0x2Du
 #define ACE3_REG_ACTIVE_PDO         0x34u
+#define ACE3_REG_ACTIVE_RDO         0x35u
 #define ACE3_REG_POWER_STATUS       0x3Fu
+#define ACE3_REG_PD_STATUS          0x40u
 #define ACE3_REG_RX_ID_SOP          0x48u
 #define ACE3_REG_DATA_STATUS        0x5Fu
 #define ACE3_CMD_INVALID            0x444D4321u /* "!CMD" */
@@ -493,7 +496,7 @@ FindHandoffHwDesc(
 }
 
 static void
-ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof)
+ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
 {
     PHYSICAL_ADDRESS adtPhys;
     uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
@@ -520,14 +523,21 @@ ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof)
         return;
     }
     if (AppleAdtQueryUsbTopology(full, mapBytes, &topo)) {
-        if (topo.SpmiBusCount == 1u || topo.SpmiBusCount == 2u) {
-            Prof->SpmiBusCount = (uint8_t)topo.SpmiBusCount;
-        }
-        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
-            if ((topo.HpmValidMask & (1u << p)) != 0u) {
-                Prof->HpmBus[p]  = topo.HpmBus[p];
-                Prof->HpmUsid[p] = topo.HpmUsid[p];
+        if (OverlayUsbPorts) {
+            if (topo.SpmiBusCount == 1u || topo.SpmiBusCount == 2u) {
+                Prof->SpmiBusCount = (uint8_t)topo.SpmiBusCount;
             }
+            for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+                if ((topo.HpmValidMask & (1u << p)) != 0u) {
+                    Prof->HpmBus[p]  = topo.HpmBus[p];
+                    Prof->HpmUsid[p] = topo.HpmUsid[p];
+                }
+            }
+        }
+        if (topo.MagSafeValid) {
+            Prof->HasMagSafeHpm  = TRUE;
+            Prof->MagSafeHpmBus  = topo.MagSafeHpmBus;
+            Prof->MagSafeHpmUsid = topo.MagSafeHpmUsid;
         }
     }
     MmUnmapIoSpace((PVOID)full, mapBytes);
@@ -727,8 +737,9 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
                 Ctx->RuntimeProfile.DpXbarState[p] = hwDesc.DpXbarState[p];
             }
         }
+        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile, FALSE);
     } else {
-        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile);
+        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile, TRUE);
     }
     Ctx->Profile = &Ctx->RuntimeProfile;
 
@@ -1898,6 +1909,75 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
 }
 
+/* Power-only MagSafe 3 HPM (hpm5): SPMI status/contract poll without any ATCPHY/USB/DP touches. */
+static void PollMagSafeLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, BOOLEAN ForceDetail) {
+    PAPPLE_TYPEC_PORT_STATE ms = &Ctx->MagSafePort;
+    if (!ms->Present) {
+        return;
+    }
+
+    uint8_t evBuf[11] = { 0 };
+    uint8_t rdoBuf[8] = { 0 };
+    uint32_t modeCc = 0, status = 0, activePdo = 0;
+    uint16_t pwrStatus = 0;
+    uint8_t pstate = 0xFFu;
+    APPLE_TYPEC_MAGSAFE_STATUS snap = Ctx->MagSafeStatus;
+
+    if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_EVENT1, evBuf, 11))) {
+        BOOLEAN any = FALSE;
+        for (int i = 0; i < 11; i++) {
+            if (evBuf[i] != 0) any = TRUE;
+        }
+        if (any) {
+            (void)Ace3WriteReg(Ctx, ms, ACE3_REG_INT_CLEAR1, evBuf, 11);
+        }
+        RtlCopyMemory(&snap.IntEventLo, evBuf, 4);
+        RtlCopyMemory(&snap.IntEventHi, evBuf + 4, 4);
+    }
+
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+        return;
+    }
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_POWER_STATUS, (uint8_t *)&pwrStatus, 2);
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_ACTIVE_PDO, (uint8_t *)&activePdo, 4);
+    if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_ACTIVE_RDO, rdoBuf, sizeof(rdoBuf)))) {
+        RtlCopyMemory(&snap.ActiveRdo, rdoBuf, 4);
+        if (activePdo == 0u) {
+            RtlCopyMemory(&activePdo, rdoBuf + 4, 4);
+        }
+    }
+
+    uint32_t plugNow = (status & ACE3_STATUS_PLUG_PRESENT) ? 1u : 0u;
+    if (ForceDetail || plugNow != snap.PlugPresent) {
+        uint8_t maskBuf[11] = { 0 };
+        uint32_t pdStatus = 0, bootStatus = 0;
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_MASK1, maskBuf, 11))) {
+            RtlCopyMemory(&snap.IntMaskLo, maskBuf, 4);
+            RtlCopyMemory(&snap.IntMaskHi, maskBuf + 4, 4);
+        }
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_PD_STATUS, (uint8_t *)&pdStatus, 4))) {
+            snap.PdStatus = pdStatus;
+        }
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_BOOT_STATUS, (uint8_t *)&bootStatus, 4))) {
+            snap.BootStatus = bootStatus;
+        }
+    }
+
+    snap.Present        = 1u;
+    snap.SpmiBus        = ms->SpmiBus;
+    snap.HpmUsid        = ms->HpmUsid;
+    snap.ModeFourCc     = modeCc;
+    snap.PowerState     = pstate;
+    snap.AceStatus      = status;
+    snap.AcePowerStatus = pwrStatus;
+    snap.ActivePdo      = activePdo;
+    snap.PlugPresent    = plugNow;
+    snap.PollCount++;
+    Ctx->MagSafeStatus  = snap;
+}
+
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
@@ -1908,6 +1988,7 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
         }
+        PollMagSafeLocked(ctx, FALSE);
     }
     WdfWaitLockRelease(ctx->Lock);
 }
@@ -1959,6 +2040,16 @@ VOID AppleTypeCEvtIoDeviceControl(
             for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
                 out->Ports[i] = ctx->Ports[i].Snapshot;
             }
+            bytesReturned = sizeof(*out);
+        }
+        WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+        return;
+    }
+    if (IoControlCode == IOCTL_APPLE_TYPEC_GET_MAGSAFE) {
+        APPLE_TYPEC_MAGSAFE_STATUS *out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            *out = ctx->MagSafeStatus;
             bytesReturned = sizeof(*out);
         }
         WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -2208,14 +2299,19 @@ VOID AppleTypeCEvtIoDeviceControl(
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
         }
         if (NT_SUCCESS(status)) {
-            if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present ||
-                in->DataInLen > sizeof(in->DataIn)) {
+            PAPPLE_TYPEC_PORT_STATE targetPort = NULL;
+            if (in->PortIndex < APPLE_TYPEC_MAX_PORTS && ctx->Ports[in->PortIndex].Present) {
+                targetPort = &ctx->Ports[in->PortIndex];
+            } else if (in->PortIndex == APPLE_TYPEC_MAGSAFE_PORT_INDEX && ctx->MagSafePort.Present) {
+                targetPort = &ctx->MagSafePort;
+            }
+            if (targetPort == NULL || in->DataInLen > sizeof(in->DataIn)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 /* METHOD_BUFFERED aliases input and output SystemBuffer; snapshot request first. */
                 APPLE_TYPEC_CMD_REQUEST req = *in;
                 RtlZeroMemory(out, sizeof(*out));
-                NTSTATUS cmdSt = Ace3Exec4cc(ctx, &ctx->Ports[req.PortIndex], req.FourCc,
+                NTSTATUS cmdSt = Ace3Exec4cc(ctx, targetPort, req.FourCc,
                                              req.DataInLen ? req.DataIn : NULL, req.DataInLen,
                                              out->DataOut, sizeof(out->DataOut));
                 out->Status = (uint32_t)cmdSt;
@@ -2231,6 +2327,7 @@ VOID AppleTypeCEvtIoDeviceControl(
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], TRUE);
         }
+        PollMagSafeLocked(ctx, TRUE);
         status = STATUS_SUCCESS;
         break;
     }
@@ -2380,6 +2477,35 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
     }
 
+    RtlZeroMemory(&ctx->MagSafePort, sizeof(ctx->MagSafePort));
+    RtlZeroMemory(&ctx->MagSafeStatus, sizeof(ctx->MagSafeStatus));
+    if (prof->HasMagSafeHpm &&
+        prof->MagSafeHpmBus < 2u &&
+        ctx->SpmiBase[prof->MagSafeHpmBus] != NULL &&
+        prof->MagSafeHpmUsid != 0u &&
+        prof->MagSafeHpmUsid != 0xFFu) {
+        BOOLEAN collision = FALSE;
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (ctx->Ports[p].Present &&
+                ctx->Ports[p].SpmiBus == prof->MagSafeHpmBus &&
+                ctx->Ports[p].HpmUsid == prof->MagSafeHpmUsid) {
+                collision = TRUE;
+                break;
+            }
+        }
+        if (!collision) {
+            ctx->MagSafePort.Present   = TRUE;
+            ctx->MagSafePort.PortIndex = APPLE_TYPEC_MAGSAFE_PORT_INDEX;
+            ctx->MagSafePort.SpmiBus   = prof->MagSafeHpmBus;
+            ctx->MagSafePort.HpmUsid   = prof->MagSafeHpmUsid;
+            ctx->MagSafeStatus.Present = 1u;
+            ctx->MagSafeStatus.SpmiBus = prof->MagSafeHpmBus;
+            ctx->MagSafeStatus.HpmUsid = prof->MagSafeHpmUsid;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL, "MagSafe 3 HPM discovered: bus=%u usid=0x%02x\n",
+                      prof->MagSafeHpmBus, prof->MagSafeHpmUsid);
+        }
+    }
+
     if (ctx->DisplayStateHandle == NULL) {
         NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
             WdfDeviceWdmGetDeviceObject(Device),
@@ -2429,6 +2555,7 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         UnmapIf(&ctx->Ports[p].DrdCfg,  &ctx->Ports[p].DrdCfgLen);
         ctx->Ports[p].Present = FALSE;
     }
+    ctx->MagSafePort.Present = FALSE;
     UnmapIf(&ctx->SpmiBase[0], &ctx->SpmiLen[0]);
     UnmapIf(&ctx->SpmiBase[1], &ctx->SpmiLen[1]);
     UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
@@ -2473,6 +2600,7 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         port->DpXbarState           = 0u;
         port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
     }
+    Ctx->MagSafePort.HpmAwake = FALSE;
 }
 
 /* Detect cold SoC power loss via ATCPHY hardware state (covers hybrid sleep as
@@ -2529,6 +2657,37 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
             port->ProxyGaidWakeRetries = 0u;
         }
         PollOnePortLocked(ctx, port, TRUE);
+    }
+
+    if (ctx->MagSafePort.Present) {
+        PAPPLE_TYPEC_PORT_STATE ms = &ctx->MagSafePort;
+        NTSTATUS wakeSt = SpmiWakeup(ctx, ms->SpmiBus, ms->HpmUsid);
+        ctx->MagSafeStatus.WakeStatus = (uint32_t)wakeSt;
+        ctx->MagSafeStatus.SspsStatus = (uint32_t)STATUS_SUCCESS;
+        if (NT_SUCCESS(wakeSt)) {
+            ms->HpmAwake = TRUE;
+            uint32_t modeCc = 0, preStatus = 0;
+            uint8_t pstate = 0xFFu;
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_STATUS, (uint8_t *)&preStatus, 4);
+            ctx->MagSafeStatus.PreWakeMode       = modeCc;
+            ctx->MagSafeStatus.PreWakePowerState = pstate;
+            ctx->MagSafeStatus.PreWakeStatus     = preStatus;
+            if (modeCc != 0x614D4244u /* 'DBMa' */ && pstate != 0u && pstate != 0xFFu) {
+                uint8_t s0 = 0u;
+                NTSTATUS sspsSt = Ace3Exec4cc(ctx, ms, "SSPS", &s0, 1, NULL, 0);
+                ctx->MagSafeStatus.SspsStatus = (uint32_t)sspsSt;
+            }
+            TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                      "MagSafe3 D0Entry: bus=%u usid=0x%02x preMode=0x%08x prePstate=0x%02x preSt=0x%08x sspsSt=0x%08x\n",
+                      ms->SpmiBus, ms->HpmUsid, modeCc, pstate, preStatus, ctx->MagSafeStatus.SspsStatus);
+        } else {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                      "MagSafe3 D0Entry: SpmiWakeup(bus=%u usid=0x%02x) failed 0x%08x\n",
+                      ms->SpmiBus, ms->HpmUsid, wakeSt);
+        }
+        PollMagSafeLocked(ctx, TRUE);
     }
 
     WdfWaitLockRelease(ctx->Lock);

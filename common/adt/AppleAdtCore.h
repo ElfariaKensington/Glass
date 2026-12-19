@@ -836,6 +836,10 @@ typedef struct _APPLE_ADT_USB_TOPOLOGY {
     uint32_t HpmValidMask; /* bit p = HpmBus[p]/HpmUsid[p] populated */
     uint8_t  HpmBus[APPLE_ADT_USB_MAX_PORTS];
     uint8_t  HpmUsid[APPLE_ADT_USB_MAX_PORTS];
+    uint8_t  MagSafeValid;
+    uint8_t  MagSafeHpmBus;
+    uint8_t  MagSafeHpmUsid;
+    uint32_t MagSafePortType;
     uint32_t DcpExtMask;   /* bit d = /arm-io/dcpext{d} present */
     uint32_t HasLioa;
     uint32_t AopGpioValid;
@@ -944,6 +948,16 @@ AppleAdtUsbTopologyCallback(
                 t->HpmUsid[idx] = usid;
                 t->HpmValidMask |= (1u << idx);
             }
+        } else if (spmiBus != 0xFFu && AppleAdtStrEq(path[3], pathLen[3], "hpm5")) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 4u) {
+                uint8_t usid = (uint8_t)(AppleAdtRd32(propVal) & 0xFFu);
+                if (usid != 0u && usid != 0xFFu) {
+                    t->MagSafeHpmBus = spmiBus;
+                    t->MagSafeHpmUsid = usid;
+                }
+            } else if (AppleAdtStrEq(propName, 32u, "port-type") && propSize >= 4u) {
+                t->MagSafePortType = AppleAdtRd32(propVal);
+            }
         }
     }
     return 1;
@@ -960,8 +974,11 @@ AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLO
         p[i] = 0;
     for (uint32_t i = 0u; i < APPLE_ADT_USB_MAX_PORTS; ++i)
         out->HpmUsid[i] = 0xFFu;
+    out->MagSafeHpmUsid = 0xFFu;
 
     (void)AppleAdtWalkProps(buf, size, AppleAdtUsbTopologyCallback, out);
+    if (out->MagSafeHpmUsid != 0xFFu && out->MagSafePortType == 0x11u)
+        out->MagSafeValid = 1u;
     if (out->ChipId == 0u)
         out->ChipId = out->CompatChipId;
     if (out->SpmiBusMask & 2u)
