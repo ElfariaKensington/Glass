@@ -112,6 +112,10 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];
+    /* Power-only MagSafe 3 HPM (hpm5, port-type 0x11), discovered from live ADT */
+    BOOLEAN     HasMagSafeHpm;
+    uint8_t     MagSafeHpmBus;
+    uint8_t     MagSafeHpmUsid;
 } APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
@@ -147,7 +151,9 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     uint32_t        ProxyUsb4PortMask;
     uint32_t        HandoffSections;
 
-    APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     MagSafePort;
+    APPLE_TYPEC_MAGSAFE_STATUS MagSafeStatus;
 
     volatile LONG   InterruptCount;
     uint32_t        PollTicks;
