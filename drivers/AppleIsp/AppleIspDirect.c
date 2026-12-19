@@ -325,6 +325,10 @@ VOID AppleIspDirectFreeChunkList(_Inout_ APPLE_ISP_CHUNK_LIST *List)
         ExFreePoolWithTag(List->Alloc, NTASI_ISP_POOL_TAG);
     if (List->AllocSize)
         ExFreePoolWithTag(List->AllocSize, NTASI_ISP_POOL_TAG);
+    if (List->Phys)
+        ExFreePoolWithTag(List->Phys, NTASI_ISP_POOL_TAG);
+    if (List->MappedSize)
+        ExFreePoolWithTag(List->MappedSize, NTASI_ISP_POOL_TAG);
     RtlZeroMemory(List, sizeof(*List));
 }
 
@@ -349,7 +353,13 @@ NTSTATUS AppleIspDirectAllocChunkedAtIova(_Inout_ PNTASI_ISP_DEVICE Device,
     Chunks->AllocSize = (SIZE_T *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                   maxChunks * sizeof(SIZE_T),
                                                   NTASI_ISP_POOL_TAG);
-    if (!Chunks->Alloc || !Chunks->AllocSize) {
+    Chunks->Phys = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                maxChunks * sizeof(ULONGLONG),
+                                                NTASI_ISP_POOL_TAG);
+    Chunks->MappedSize = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                      maxChunks * sizeof(ULONGLONG),
+                                                      NTASI_ISP_POOL_TAG);
+    if (!Chunks->Alloc || !Chunks->AllocSize || !Chunks->Phys || !Chunks->MappedSize) {
         AppleIspDirectFreeChunkList(Chunks);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -399,6 +409,8 @@ NTSTATUS AppleIspDirectAllocChunkedAtIova(_Inout_ PNTASI_ISP_DEVICE Device,
 
         Chunks->Alloc[Chunks->Count] = raw;
         Chunks->AllocSize[Chunks->Count] = allocSz;
+        Chunks->Phys[Chunks->Count] = alignedPa;
+        Chunks->MappedSize[Chunks->Count] = want;
         Chunks->Count++;
         mapped += want;
     }
@@ -595,6 +607,29 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
     APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
 
     if (Req->arg[0] != 0ULL) {
+        /*
+         * A release.  The firmware frees what it allocated for a stream when
+         * the stream is set up again.  The surface is only marked here, so
+         * the ANE no longer looks it up; it is freed with the device, as on
+         * the base.  Freeing released surfaces once a stream has stopped is
+         * left to a later change.
+         */
+        ULONGLONG iova = DirectFwIova(Device->Backend, Req->arg[0]);
+        KIRQL irql;
+        KeAcquireSpinLock(&s->PeerSurfLock, &irql);
+        for (ULONG i = 0; i < Device->SharedSurfaceCount; ++i) {
+            const NTASI_ISP_SURFACE *sf = &Device->SharedSurface[i];
+            if (!sf->Mapped || DirectFwIova(Device->Backend, sf->Iova) != iova)
+                continue;
+            if (sf->Iova == s->LogIova || sf->Iova == s->BtIova)
+                break;
+            if (!s->SharedReleased[i]) {
+                s->SharedReleased[i] = TRUE;
+                s->SharedReleasedCount++;
+            }
+            break;
+        }
+        KeReleaseSpinLock(&s->PeerSurfLock, irql);
         ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
         return;
     }
@@ -610,16 +645,18 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         return;
     }
 
-    ULONG idx = Device->SharedSurfaceCount;
     NTASI_ISP_SURFACE surf;
+    APPLE_ISP_CHUNK_LIST chunks;
     NTSTATUS st;
     BOOLEAN needsCpuVa = (reqType == 0x4c4f47ULL) ||
                          (reqType == 0x4d495343ULL && reqSize <= 0x100000ULL) ||
                          (reqSize <= 0x100000ULL);
+    RtlZeroMemory(&surf, sizeof(surf));
+    RtlZeroMemory(&chunks, sizeof(chunks));
     if (needsCpuVa)
         st = AppleIspDirectSurfaceCreate(Device, reqSize, &surf);
     else
-        st = AppleIspDirectSurfaceCreateChunked(Device, reqSize, &surf, &s->SharedChunks[idx]);
+        st = AppleIspDirectSurfaceCreateChunked(Device, reqSize, &surf, &chunks);
     if (!NT_SUCCESS(st)) {
         AppleIspDirectLogStr(s, "SM_FAIL t=0x"); AppleIspDirectLogHex(s, reqType);
         AppleIspDirectLogStr(s, " sz=0x"); AppleIspDirectLogHex(s, reqSize);
@@ -631,8 +668,32 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         return;
     }
 
-    Device->SharedSurface[idx] = surf;
-    Device->SharedSurfaceCount++;
+    ULONG surfId = 0u;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->PeerSurfLock, &irql);
+    ULONG idx = Device->SharedSurfaceCount;
+    if (idx < NTASI_ISP_DIRECT_SHARED_MAX) {
+        if (Device->Backend->PeerDoorbell != 0ULL) {
+            surfId = ++s->NextSharedId;
+            if (surfId == 0u)
+                surfId = ++s->NextSharedId;
+        }
+        Device->SharedSurface[idx] = surf;
+        s->SharedChunks[idx] = chunks;
+        s->SharedId[idx] = surfId;
+        s->SharedAneRef[idx] = 0u;
+        s->SharedReleased[idx] = FALSE;
+        Device->SharedSurfaceCount++;
+    }
+    KeReleaseSpinLock(&s->PeerSurfLock, irql);
+    if (idx >= NTASI_ISP_DIRECT_SHARED_MAX) {
+        AppleIspDirectSurfaceDestroy(Device, &surf);
+        AppleIspDirectFreeChunkList(&chunks);
+        ntasi_isp_sm_reply_ack(Rsp, Req->arg[0]);
+        return;
+    }
+
+    s->SmAllocCount++;
     if (reqType == 0x4c4f47ULL) { /* "LOG" */
         s->LogVirt = surf.Virtual;
         s->LogIova = surf.Iova;
@@ -643,7 +704,7 @@ static VOID DirectHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         s->BtSize = surf.Size;
     }
 
-    ntasi_isp_sm_reply_allocated(Rsp, surf.Iova);
+    ntasi_isp_sm_reply_allocated_id(Rsp, surf.Iova, surfId);
     AppleIspDirectLogStr(s, "SM t=0x"); AppleIspDirectLogHex(s, reqType);
     AppleIspDirectLogStr(s, " sz=0x"); AppleIspDirectLogHex(s, surf.Size);
     AppleIspDirectLogStr(s, " -> 0x"); AppleIspDirectLogHex(s, surf.Iova);
@@ -846,6 +907,15 @@ VOID AppleIspDirectServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
     PAGED_CODE();
 
     (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
+
+    /*
+     * While the firmware is down (cold restart or teardown) isp_sys is gated
+     * and the IPC rings are freed: a late wake must touch neither.
+     */
+    if (!s->PmgrSysUp || Device->IpcSurface.Virtual == NULL) {
+        (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+        return;
+    }
 
     if (s->Mbox && s->Mbox2 && (!b->RequirePmgrSubUpForMbox || s->PmgrSubUp)) {
         ULONG pending = AppleIspRd32(s->Mbox, b->MboxIrqIntOff);

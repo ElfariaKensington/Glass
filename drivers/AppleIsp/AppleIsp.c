@@ -24,6 +24,24 @@
 #define STATIC_NTASI_ISP_MEDIASUBTYPE_NV12                                         \
     0x3231564EL, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
 
+/*
+ * Top-down 32-bit BGRA (MEDIASUBTYPE_RGB32 / BI_RGB) for Windows Camera UWP
+ * and Media Foundation consumers whose D3D11 pipeline expects a BGRA shared
+ * surface rather than a shared DXGI_FORMAT_NV12 texture.
+ */
+#define STATIC_NTASI_ISP_MEDIASUBTYPE_RGB32                                        \
+    0xE436EB7EL, 0x524F, 0x11CE, 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70
+
+static const GUID NTASI_ISP_MEDIASUBTYPE_RGB32 = {
+    STATIC_NTASI_ISP_MEDIASUBTYPE_RGB32
+};
+
+static BOOLEAN AppleIspFormatIsRgb32(_In_opt_ const KSDATAFORMAT *Format)
+{
+    return Format != NULL &&
+           IsEqualGUID(&Format->SubFormat, &NTASI_ISP_MEDIASUBTYPE_RGB32);
+}
+
 /* The private telemetry property set declared in AppleIsp.h.  No EXTERN_C on
  * the definition: in C that macro is a bare `extern`, and `extern ... = {...}`
  * is a definition with a redundant storage class.  A file-scope `const` in C
@@ -110,6 +128,63 @@ const GUID NTASI_ISP_PROPSETID_Telemetry = {
         }                                                                          \
     }
 
+/* Top-down 32-bit BGRA range (negative biHeight = top-down DIB). */
+#define NTASI_ISP_DECLARE_RANGE_RGB32(w, h)                                        \
+    {                                                                              \
+        {   /* KSDATARANGE */                                                      \
+            sizeof(KS_DATARANGE_VIDEO2), 0, 0, 0,                                  \
+            {STATIC_KSDATAFORMAT_TYPE_VIDEO},                                      \
+            {STATIC_NTASI_ISP_MEDIASUBTYPE_RGB32},                                 \
+            {STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO2}                             \
+        },                                                                         \
+        TRUE,  /* bFixedSizeSamples   */                                           \
+        FALSE, /* bTemporalCompression */                                          \
+        0,     /* StreamDescriptionFlags */                                        \
+        0,     /* MemoryAllocationFlags  */                                        \
+        {                                                                          \
+            {STATIC_KSDATAFORMAT_TYPE_VIDEO},                                      \
+            0,                                                                     \
+            {(w), (h)}, {(w), (h)}, {(w), (h)},                                    \
+            1, 1, 1, 1,                                                            \
+            {(w), (h)}, {(w), (h)},                                                \
+            1, 1,                                                                  \
+            0, 0, 0, 0,                                                            \
+            NTASI_ISP_FRAME_INTERVAL_100NS,                                        \
+            NTASI_ISP_FRAME_INTERVAL_100NS,                                        \
+            (DWORD)((w) * (h) * 4u * 8u * NTASI_ISP_FRAME_RATE_FPS_MAX),           \
+            (DWORD)((w) * (h) * 4u * 8u * NTASI_ISP_FRAME_RATE_FPS_MAX)            \
+        },                                                                         \
+        {   /* KS_VIDEOINFOHEADER2 */                                              \
+            {0, 0, (w), (h)},                                                      \
+            {0, 0, (w), (h)},                                                      \
+            (DWORD)((w) * (h) * 4u * 8u * NTASI_ISP_FRAME_RATE_FPS_MAX),           \
+            0,                                                                     \
+            NTASI_ISP_FRAME_INTERVAL_100NS,                                        \
+            0, /* dwInterlaceFlags: progressive */                                 \
+            0, /* dwCopyProtectFlags */                                            \
+            (w), (h),                                                              \
+            {0},                                                                   \
+            0,                                                                     \
+            {                                                                      \
+                sizeof(KS_BITMAPINFOHEADER),                                       \
+                (w),                                                               \
+                -(h),     /* negative height = top-down BGRA32 */                  \
+                1,                                                                 \
+                32,                                                                \
+                0,        /* BI_RGB */                                             \
+                (DWORD)((w) * (h) * 4u),                                           \
+                0, 0, 0, 0                                                         \
+            }                                                                      \
+        }                                                                          \
+    }
+
+/* RGB32 (BGRA) published first so Windows Camera UWP picks a Triton-native BGRA
+ * preview surface; NV12 modes follow so isp-capture.exe and NV12 clients work unchanged. */
+static const KS_DATARANGE_VIDEO2 g_FormatRgb32_1280x720 =
+    NTASI_ISP_DECLARE_RANGE_RGB32(1280, 720);
+static const KS_DATARANGE_VIDEO2 g_FormatRgb32_1920x1080 =
+    NTASI_ISP_DECLARE_RANGE_RGB32(1920, 1080);
+
 /* Modes 0, 2, 4, 6, 8 of ntasi_isp_j414s_modes, in table order. */
 static const KS_DATARANGE_VIDEO2 g_FormatNv12_1920x1080 =
     NTASI_ISP_DECLARE_RANGE(1920, 1080, 1920);
@@ -122,7 +197,11 @@ static const KS_DATARANGE_VIDEO2 g_FormatNv12_1280x960 =
 static const KS_DATARANGE_VIDEO2 g_FormatNv12_640x480 =
     NTASI_ISP_DECLARE_RANGE(640, 480, 640);
 
+#define NTASI_ISP_RGB32_RANGE_COUNT 2u
+
 static const PKSDATARANGE g_CapturePinRanges[] = {
+    (PKSDATARANGE)&g_FormatRgb32_1280x720,
+    (PKSDATARANGE)&g_FormatRgb32_1920x1080,
     (PKSDATARANGE)&g_FormatNv12_1920x1080,
     (PKSDATARANGE)&g_FormatNv12_1920x1440,
     (PKSDATARANGE)&g_FormatNv12_1280x720,
@@ -150,14 +229,14 @@ static NTSTATUS AppleIspValidatePublishedFormats(VOID)
     ULONG i;
 
     if (RTL_NUMBER_OF(g_CapturePinRanges) !=
-        NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT)
+        NTASI_ISP_RGB32_RANGE_COUNT + NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT)
         return STATUS_INTERNAL_ERROR;
     if (ntasi_isp_landscape_mode_count() != NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT)
         return STATUS_INTERNAL_ERROR;
 
     for (i = 0; i < NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT; i++) {
         const KS_DATARANGE_VIDEO2 *range =
-            (const KS_DATARANGE_VIDEO2 *)g_CapturePinRanges[i];
+            (const KS_DATARANGE_VIDEO2 *)g_CapturePinRanges[NTASI_ISP_RGB32_RANGE_COUNT + i];
         const KS_VIDEOINFOHEADER2 *vih = &range->VideoInfoHeader;
         ULONG modeIndex = g_PublishedModeIndex[i];
         const struct ntasi_isp_mode *mode;
@@ -758,6 +837,7 @@ static NTSTATUS AppleIspDeviceAdd(_In_ PKSDEVICE Device)
     KeInitializeMutex(&device->CommandLock, 0);
     KeInitializeSpinLock(&device->StateLock);
     KeInitializeDpc(&device->Dpc, AppleIspDpc, device);
+    AppleIspAneInit(device);
 
     Device->Context = device;
     return STATUS_SUCCESS;
@@ -795,6 +875,8 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return status;
     }
     AppleIspAdvancePhase(device, NtasiIspPhaseResourcesMapped);
+
+    AppleIspAneReadPolicy(device, Device->PhysicalDeviceObject);
 
     if (device->Gsiv != 0) {
         RtlZeroMemory(&connect, sizeof(connect));
@@ -973,6 +1055,7 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
         return;
 
     AppleIspTeardownRuntime(device);
+    AppleIspAneRelease(device);
 
     if (device->InterruptConnected) {
         RtlZeroMemory(&disconnect, sizeof(disconnect));
@@ -1213,6 +1296,8 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
         return STATUS_INVALID_PARAMETER;
 
+    Device->OutputRgb32 = AppleIspFormatIsRgb32(Format);
+
     if (Device->IsT8152) {
         status = AppleIspT8152ConfigureCapture(Device, modeIndex);
         if (!NT_SUCCESS(status))
@@ -1397,6 +1482,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
             status = AppleIspDirectCommandSend(device, (ULONG)length, 0u);
             if (!NT_SUCCESS(status)) {
                 AppleIspDirectStreamHalt(device);
+                AppleIspAneStreamFailed(device);
                 AppleIspRecordFailure(device, status);
                 break;
             }
@@ -1407,10 +1493,12 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                 if (!NT_SUCCESS(status)) {
                     device->Streaming = TRUE;
                     AppleIspDirectStreamHalt(device);
+                    AppleIspAneStreamFailed(device);
                     AppleIspRecordFailure(device, status);
                     break;
                 }
             }
+            AppleIspAneStreamStarted(device);
         } else {
             status = AppleIspStreamSubmit(device);
             if (!NT_SUCCESS(status)) {
@@ -1492,10 +1580,13 @@ static NTSTATUS AppleIspPinCreate(_In_ PKSPIN Pin, _In_ PIRP Irp)
         NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor->AllocatorFraming, NTASI_ISP_POOL_TAG))) {
         PKSALLOCATOR_FRAMING_EX framing =
             (PKSALLOCATOR_FRAMING_EX)Pin->Descriptor->AllocatorFraming;
-        framing->FramingItem[0].PhysicalRange.MinFrameSize = geometry.total_size;
-        framing->FramingItem[0].PhysicalRange.MaxFrameSize = geometry.total_size;
-        framing->FramingItem[0].FramingRange.Range.MinFrameSize = geometry.total_size;
-        framing->FramingItem[0].FramingRange.Range.MaxFrameSize = geometry.total_size;
+        ULONG frameSize = AppleIspFormatIsRgb32(Pin->ConnectionFormat)
+                              ? (ULONG)(geometry.width * geometry.height * 4u)
+                              : geometry.total_size;
+        framing->FramingItem[0].PhysicalRange.MinFrameSize = frameSize;
+        framing->FramingItem[0].PhysicalRange.MaxFrameSize = frameSize;
+        framing->FramingItem[0].FramingRange.Range.MinFrameSize = frameSize;
+        framing->FramingItem[0].FramingRange.Range.MaxFrameSize = frameSize;
     }
 
     return STATUS_SUCCESS;
@@ -1524,7 +1615,7 @@ DECLARE_SIMPLE_FRAMING_EX(
     NTASI_ISP_FRAME_BUFFERS,
     FILE_64_BYTE_ALIGNMENT - 1,
     0,
-    1920u * 1440u * 3u / 2u);
+    1920u * 1080u * 4u);
 
 /*
  * ==========================================================================
@@ -1575,10 +1666,15 @@ static NTSTATUS AppleIspPinIntersectHandler(
         const KS_DATARANGE_VIDEO2 *req = (const KS_DATARANGE_VIDEO2 *)DataRange;
         LONG reqW = req->VideoInfoHeader.bmiHeader.biWidth;
         LONG reqH = req->VideoInfoHeader.bmiHeader.biHeight;
+        LONG matchH = match->VideoInfoHeader.bmiHeader.biHeight;
+        if (!IsEqualGUID(&DataRange->SubFormat, &KSDATAFORMAT_SUBTYPE_WILDCARD) &&
+            !IsEqualGUID(&DataRange->SubFormat, &MatchingDataRange->SubFormat))
+            return STATUS_NO_MATCH;
         if (reqH < 0) reqH = -reqH;
+        if (matchH < 0) matchH = -matchH;
         if (reqW != 0 && reqW != match->VideoInfoHeader.bmiHeader.biWidth)
             return STATUS_NO_MATCH;
-        if (reqH != 0 && reqH != match->VideoInfoHeader.bmiHeader.biHeight)
+        if (reqH != 0 && reqH != matchH)
             return STATUS_NO_MATCH;
     }
 

@@ -446,6 +446,12 @@ AneDdiStartDevice(
         }
     }
 
+    /* Offer the ISP its peer endpoint (MLVNR) once the firmware serves requests. */
+    if (NT_SUCCESS(a->StartHwStatus)) {
+        NTSTATUS pst = AneHwPeerStart(a->Hw);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerStartStatus", (ULONG)pst);
+    }
+
     a->Started = TRUE;
     AneDiagNote(a, 29u, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -457,6 +463,17 @@ AneDdiStopDevice(_In_ PVOID MiniportDeviceContext)
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
     if (!a)
         return STATUS_SUCCESS;
+
+    /* The ISP lets go of its endpoint while this engine is still up. */
+    if (a->Hw) {
+        ANE_HW_PEER_STATS ps;
+        AneHwPeerStats(a->Hw, &ps);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerMapped", ps.Mapped);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerReports", ps.Reports);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerErrors", ps.Errors);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerLastError", ps.LastError);
+        AneHwPeerStop(a->Hw);
+    }
 
     a->Stopping = TRUE;
     a->Started = FALSE;
@@ -488,13 +505,19 @@ AneDdiInterruptRoutine(_In_ PVOID MiniportDeviceContext, _In_ ULONG MessageNumbe
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
     if (!a || !a->Hw)
         return FALSE;
-    return AneHwIsrAck(a->Hw);
+    BOOLEAN mine = AneHwIsrAck(a->Hw);
+    /* The ISP peer's work arrives while nothing waits: let the DPC wake its service. */
+    if (mine && AneHwPeerActive(a->Hw) && a->DxgkInterface.DxgkCbQueueDpc)
+        (VOID)a->DxgkInterface.DxgkCbQueueDpc(a->DxgkInterface.DeviceHandle);
+    return mine;
 }
 
 static VOID
 AneDdiDpcRoutine(_In_ PVOID MiniportDeviceContext)
 {
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+    if (a && a->Hw)
+        AneHwPeerKick(a->Hw);
     if (a && a->DxgkInterface.DxgkCbNotifyDpc && a->DxgkInterface.DeviceHandle) {
         a->DxgkInterface.DxgkCbNotifyDpc(a->DxgkInterface.DeviceHandle);
     }
