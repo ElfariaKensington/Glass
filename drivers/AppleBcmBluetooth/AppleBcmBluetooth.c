@@ -1549,21 +1549,72 @@ AppleBcmBtDestroyRingsOrderly(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     return !timedOut && destroyed == attempted;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kBcmBtGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleBcmBtDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PAPPLE_BCM_BT_DEVICE_CONTEXT context = (PAPPLE_BCM_BT_DEVICE_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kBcmBtGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (context->PollTimer == NULL)
+        return STATUS_SUCCESS;
+
+    if (off != 0) {
+        (VOID)WdfTimerStop(context->PollTimer, FALSE);
+    } else if (prev != 0 && context->TransportReady &&
+               InterlockedCompareExchange(&context->PollStopping, 0, 0) == 0 &&
+               context->PollIntervalMs != 0) {
+        ULONG interval = (context->PollTimerBackedOff &&
+                          context->PollIdleIntervalMs != 0)
+                             ? context->PollIdleIntervalMs
+                             : context->PollIntervalMs;
+        (VOID)WdfTimerStart(context->PollTimer,
+                            WDF_REL_TIMEOUT_IN_MS(interval));
+    }
+    return STATUS_SUCCESS;
+}
+
 /*
- * ARM THE PERIODIC DRAIN. Idempotent: WdfTimerStart on a running periodic
- * timer only re-bases it, and the callback is a no-op until TransportReady.
+ * ARM THE ONE-SHOT SELF-REARMING DRAIN. Starts at PollIntervalMs (or
+ * PollIdleIntervalMs if already backed off) unless DisplayOff is active.
  */
 static VOID
 AppleBcmBtStartPollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
+    ULONG interval;
+
     if (Context->PollTimer == NULL)
         return;
+    InterlockedExchange(&Context->PollStopping, 0);
+    if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0)
+        return;
+    interval = (Context->PollTimerBackedOff && Context->PollIdleIntervalMs != 0)
+                   ? Context->PollIdleIntervalMs
+                   : Context->PollIntervalMs;
     (VOID)WdfTimerStart(Context->PollTimer,
-                        WDF_REL_TIMEOUT_IN_MS(Context->PollIntervalMs));
+                        WDF_REL_TIMEOUT_IN_MS(interval));
     BT_LOG(DPFLTR_INFO_LEVEL,
-          "periodic completion-ring drain armed at %lu ms; an unsolicited "
+          "one-shot completion-ring drain armed at %lu ms; an unsolicited "
           "event no longer waits for the next host command\n",
-          Context->PollIntervalMs);
+          interval);
 }
 
 /* BTHX queues cannot be power managed: BthMini queries the transport before
@@ -4178,46 +4229,36 @@ AppleBcmBtEvtPollTimer(WDFTIMER Timer)
     PAPPLE_BCM_BT_DEVICE_CONTEXT context =
         AppleBcmBtGetContext(WdfTimerGetParentObject(Timer));
 
-    if (!context->TransportReady)
+    if (!context->TransportReady ||
+        InterlockedCompareExchange(&context->PollStopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
         return;
     (VOID)InterlockedIncrement(&context->PollTicks);
     AppleBcmBtDrainCompletionRings(context, AppleBcmBtDrainSourceTimer);
 
-    /*
-     * BACK OFF THE MOMENT MSI PROVES ITSELF.
-     *
-     * This is the correction to 0.16.0.0, which armed a fixed 1 ms periodic
-     * timer unconditionally and left it running for the life of the device
-     * whether or not it was needed.
-     *
-     * The timer exists for ONE failure mode: a platform where the BCM4388's
-     * message-signaled interrupt does not reach the guest, so nothing wakes
-     * the driver when an unsolicited event lands and it sits in the ring until
-     * the stack's next command incidentally polls. If MSI DOES deliver, the
-     * DPC already drains on every message and this timer is pure overhead --
-     * paid by the whole guest, forever, to solve a problem that is not
-     * happening.
-     *
-     * So the first interrupt this device ever takes demotes the timer from the
-     * fallback interval to the idle interval. It is NOT stopped outright: an
-     * interrupt path that works for command replies and drops one unsolicited
-     * message would strand exactly the event this whole change exists to
-     * deliver, and a stopped timer could not recover it. A slow tick is a
-     * bounded safety net; the default pair is 32 ms fallback / 512 ms idle,
-     * which is between 30x and 500x less periodic work than 0.16.0.0 and still
-     * strictly better than the unbounded wait that preceded it.
-     */
     if (!context->PollTimerBackedOff && context->PollIdleIntervalMs != 0 &&
         InterlockedCompareExchange(&context->InterruptCount, 0, 0) > 0) {
         context->PollTimerBackedOff = TRUE;
-        (VOID)WdfTimerStart(Timer,
-                            WDF_REL_TIMEOUT_IN_MS(context->PollIdleIntervalMs));
         BT_LOG(DPFLTR_INFO_LEVEL,
               "MSI delivery confirmed (%ld messages); the completion-ring poll "
               "backs off from %lu ms to %lu ms. The DPC is doing the work and "
               "the timer is now only a missed-interrupt safety net\n",
               context->InterruptCount, context->PollIntervalMs,
               context->PollIdleIntervalMs);
+    }
+
+    /* Re-arm one-shot timer at the active or backed-off idle interval so
+     * demotion actually changes the firing cadence (KMDF periodic timers keep
+     * their creation-time period regardless of WdfTimerStart's DueTime). */
+    if (context->TransportReady &&
+        InterlockedCompareExchange(&context->PollStopping, 0, 0) == 0 &&
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+        ULONG interval = (context->PollTimerBackedOff &&
+                          context->PollIdleIntervalMs != 0)
+                             ? context->PollIdleIntervalMs
+                             : context->PollIntervalMs;
+        if (interval != 0)
+            (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(interval));
     }
 
     /*
@@ -6286,16 +6327,19 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                     InterlockedExchange(&context->BarGateClosed, 1);
                     BT_LOG(DPFLTR_WARNING_LEVEL,
                            "stage=d0-reentry controller RTI not live after D3 "
-                           "(rti=0x%lx); keeping BAR gate closed\n",
+                           "(rti=0x%lx); requesting device restart for cold boot\n",
                            rtiStatus);
-                    return STATUS_DEVICE_NOT_READY;
+                    WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+                    return STATUS_SUCCESS;
                 }
             } else {
+                InterlockedExchange(&context->BarGateClosed, 1);
                 BT_LOG(DPFLTR_WARNING_LEVEL,
                        "stage=d0-reentry function/decode unavailable after D3 "
-                       "(0x%x); keeping BAR gate closed\n",
+                       "(0x%x); requesting device restart for cold boot\n",
                        presentStatus);
-                return presentStatus;
+                WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+                return STATUS_SUCCESS;
             }
         }
         /*
@@ -6360,6 +6404,7 @@ AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     BT_LOG(DPFLTR_INFO_LEVEL, "stage=d0-exit target=%d closing BAR gate\n",
            (int)TargetState);
     context->TransportReady = FALSE;
+    InterlockedExchange(&context->PollStopping, 1);
     if (context->PollTimer != NULL)
         (VOID)WdfTimerStop(context->PollTimer, TRUE);
     AppleBcmBtStopBthxIo(context);
@@ -7077,8 +7122,9 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
               "start-path persists\n", status);
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, AppleBcmBtEvtPollTimer,
-                                    Context->PollIntervalMs);
+    /* One-shot self-rearming timer so MSI backoff (32 ms -> 512 ms) and
+     * DisplayOff pause actually change or stop the firing cadence. */
+    WDF_TIMER_CONFIG_INIT(&timerConfig, AppleBcmBtEvtPollTimer);
     /* The completion rings must keep being drained while the device is idle;
      * that is the entire point. A power-managed timer would stop exactly when
      * an unsolicited event is most likely to be the thing that wakes it. */
@@ -7271,6 +7317,15 @@ AppleBcmBtEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         AppleBcmBtTelemetrySetFailPhase(
             &context->Telemetry, (uint8_t)AppleBcmBtFailPhasePrepareHardware);
         AppleBcmBtPersistTelemetry(context);
+    } else if (context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kBcmBtGuidConsoleDisplayState,
+                AppleBcmBtDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
     }
     return status;
 }
@@ -7291,6 +7346,11 @@ AppleBcmBtEvtReleaseHardware(WDFDEVICE Device,
      * only ever reproduces on the machine that cannot be debugged.
      */
     context->TransportReady = FALSE;
+    InterlockedExchange(&context->PollStopping, 1);
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
     AppleBcmBtStopBthxIo(context);
     if (context->PollTimer != NULL)
         (VOID)WdfTimerStop(context->PollTimer, TRUE);

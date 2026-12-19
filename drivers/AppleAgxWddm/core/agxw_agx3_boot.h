@@ -68,10 +68,14 @@ extern "C" {
 #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
 #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
 #define AGXW_G17_CRASH_LOG_OFFSET UINT64_C(0xa0000)
-/* GPU firmware 26B123 (common26, macOS 27.2 layout), measured by the loader
- * and gated by the UEFI before it publishes these DATA sizes. */
+/* GPU firmware 26B123 (common26, macOS 27.2 layout) and 26C60/26C62 (macOS 27.3
+ * layout, where GFX1 __DATA grew by 1 page to 0xb8000 and J700 G17P GFX __DATA
+ * grew by 1 page to 0xc4000), measured by the loader and gated by UEFI. */
 #define AGXW_G17_DATA_SIZE_GFX_26B123 UINT64_C(0xc0000)
 #define AGXW_G17_DATA_SIZE_GFX1_26B123 UINT64_C(0xb4000)
+#define AGXW_G17_DATA_SIZE_GFX_26C62 UINT64_C(0xc0000)
+#define AGXW_G17_DATA_SIZE_GFX1_26C62 UINT64_C(0xb8000)
+#define AGXW_G17_DATA_SIZE_J700_GFX_26C62 UINT64_C(0xc4000)
 #define AGXW_G17_CRASH_LOG_SIZE UINT64_C(0x8000)
 
 /* Minimum region sizes (mmu.rs). */
@@ -269,7 +273,57 @@ struct agxw_g17_boot_config {
     uint32_t g17p_regs;
     uint32_t m5_graph;
     uint32_t board_j704;
+    /* Nonzero selects macOS 27.3 (26C60/26C62, RTKit-3514.60.8+) firmware InitData
+     * ABI (bumped ROOT ver_info + 4-byte forced-idle timeout slot in HwDataA).
+     * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
+     * DATA segment sizes on G17G/G17P/G18G. */
+    uint32_t fw_v27_3;
 };
+
+/* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
+ * image-info header in any Apple AGX firmware __TEXT carveout. Returns 1 for
+ * 27.3+, 0 otherwise. WDK-free and strict-alignment safe. */
+static inline uint32_t agxw_g17_fw_text_is_v27_3(const uint8_t *text, uint64_t size)
+{
+    uint32_t magic, ver, rtk_off;
+    uint64_t max_scan, i;
+
+    if (text == NULL || size < 0x210u)
+        return 0u;
+    magic = (uint32_t)text[0x204] | ((uint32_t)text[0x205] << 8) |
+            ((uint32_t)text[0x206] << 16) | ((uint32_t)text[0x207] << 24);
+    ver = (uint32_t)text[0x208] | ((uint32_t)text[0x209] << 8) |
+          ((uint32_t)text[0x20a] << 16) | ((uint32_t)text[0x20b] << 24);
+    rtk_off = (uint32_t)text[0x20c] | ((uint32_t)text[0x20d] << 8) |
+              ((uint32_t)text[0x20e] << 16) | ((uint32_t)text[0x20f] << 24);
+    if (magic != UINT32_C(0x64697575) || ver != 5u || (uint64_t)rtk_off >= size)
+        return 0u;
+
+    max_scan = size - (uint64_t)rtk_off;
+    if (max_scan > 128u)
+        max_scan = 128u;
+    for (i = 0u; i + 7u < max_scan && text[rtk_off + i] != 0u; i++) {
+        if (text[rtk_off + i] == (uint8_t)'-' &&
+            text[rtk_off + i + 1u] == (uint8_t)'3' &&
+            text[rtk_off + i + 2u] == (uint8_t)'5' &&
+            text[rtk_off + i + 3u] == (uint8_t)'1' &&
+            text[rtk_off + i + 4u] == (uint8_t)'4' &&
+            text[rtk_off + i + 5u] == (uint8_t)'.') {
+            uint32_t minor = 0u;
+            uint64_t j = i + 6u;
+            if (j >= max_scan || text[rtk_off + j] < (uint8_t)'0' ||
+                text[rtk_off + j] > (uint8_t)'9')
+                return 0u;
+            while (j < max_scan && text[rtk_off + j] >= (uint8_t)'0' &&
+                   text[rtk_off + j] <= (uint8_t)'9') {
+                minor = minor * 10u + (uint32_t)(text[rtk_off + j] - (uint8_t)'0');
+                j++;
+            }
+            return minor >= 60u ? 1u : 0u;
+        }
+    }
+    return 0u;
+}
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
  * ops.counter from each wait's own origin; the iteration backstop (100 times
@@ -560,6 +614,11 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwWaits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t default_max_power_mw;      /* RegionC default max power cap (mW) */
+    uint32_t default_pstate_cap_a;      /* RegionC default P-state cap A (x100) */
+    uint32_t default_pstate_cap_c;      /* RegionC default P-state cap C (x100) */
+    uint32_t current_max_power_mw;      /* active thermal power cap (mW) */
+    uint32_t current_pstate_cap;        /* active thermal P-state cap (x100) */
     uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
     uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
     /* Opaque G15C 26B123 boot/initdata runtime state (allocated by
@@ -639,6 +698,24 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
  * every graph/table/DMA allocation and every mapping until reboot. */
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+
+/* After a wake that may have cut the GPU's power (hibernation): whether this
+ * running session is gone, read from what a cold boot leaves behind. The
+ * caller holds every runtime user out. Never writes; reads no register of an
+ * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
+ * running, and for the firmware families with a boot of their own. */
+#define AGXW_G17_POWER_KEPT 0u
+#define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
+#define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
+uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
+/* The complete startup again, only after agxw_g17_boot_power_lost() says so
+ * (refused otherwise). Everything the old session owned is forgotten: no
+ * firmware holds it, so its memory may be used again for the new one. The
+ * contract is agxw_g17_boot_run's. */
+int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                           const struct agxw_g17_boot_config *config);
 
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
@@ -963,7 +1040,11 @@ enum agxw_g17_ddi_reason {
      * every other VM go on. Journalled once per VM; status = the failure,
      * where = vm | ctx << 8 | site << 16 (enum agxw_g17r_contain_site in
      * AppleAgxWddmUnifiedRender.c), detail = contained count << 32 | fence. */
-    AGXW_G17_REASON_CONTAINED = 53
+    AGXW_G17_REASON_CONTAINED = 53,
+    /* SERVICE: the GPU had lost its power while suspended (hibernation) and
+     * its firmware was started again; status = the result, where = what showed
+     * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
+    AGXW_G17_REASON_COLD_RESTART = 54
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {
@@ -1136,6 +1217,8 @@ uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
  * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
 #define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
 int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+int agxw_g17_boot_set_pstate_cap(struct agxw_g17_boot *boot, uint32_t cap_x100,
+                                 uint32_t power_cap_mw);
 
 /* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
 struct agxw_g17_perf_snapshot {

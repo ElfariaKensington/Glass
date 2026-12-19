@@ -406,7 +406,7 @@ static int map_user_obj_into(struct agxw_g17_job *job, struct agxw_kernel_uat_ma
             ? (const struct agxw_g14v27_boot_state *)job->boot->g14
             : NULL;
     const struct ntasi_agx_uat_params geometry = {
-        39u, (bs != NULL && bs->chip != NULL) ? bs->chip->uat_oas : 40u,
+        39u, (uint8_t)((bs != NULL && bs->chip != NULL) ? bs->chip->uat_oas : 40u),
     };
     uint32_t pages = (uint32_t)(obj->bytes / PAGE_SIZE);
     int st;

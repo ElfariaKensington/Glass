@@ -247,6 +247,8 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
     volatile LONG PollTicks;
     LONG PollLastInterruptsClaimed;
 

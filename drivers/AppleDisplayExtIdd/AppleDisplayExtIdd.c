@@ -56,6 +56,9 @@ void * __cdecl memcpy(void *dst, const void *src, size_t len)
     return dst;
 }
 
+static volatile LONG g_ForceWarpFallback = 0;
+static volatile LONG g_ConsecAccessLost = 0;
+
 static VOID IddTrace(_In_ const char *Msg)
 {
     UNREFERENCED_PARAMETER(Msg);
@@ -126,6 +129,8 @@ typedef struct _IDD_MONITOR_CTX {
     HANDLE               DispExtHandle;
     UINT8               *ScaleBuf;
     UINT32               ScaleBufBytes;
+    LUID                 RenderLuid;
+    BOOL                 UsingHardwareGpu;
 } IDD_MONITOR_CTX, *PIDD_MONITOR_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_ADAPTER_CTX, IddGetAdapterCtx)
@@ -621,6 +626,116 @@ static VOID FillSignalInfo(_Out_ DISPLAYCONFIG_VIDEO_SIGNAL_INFO *Sig, UINT32 W,
     FillSignalInfoRational(Sig, W, H, Fps, 1u, VSyncDiv);
 }
 
+typedef struct _IDD_KMT_ADAPTERINFO {
+    UINT32 hAdapter;
+    LUID   AdapterLuid;
+    UINT32 NumOfSources;
+    INT32  bPrecisePresentRegionsPreferred;
+} IDD_KMT_ADAPTERINFO;
+
+typedef struct _IDD_KMT_ENUMADAPTERS2 {
+    UINT32               NumAdapters;
+    IDD_KMT_ADAPTERINFO *pAdapters;
+} IDD_KMT_ENUMADAPTERS2;
+
+typedef struct _IDD_KMT_QUERYADAPTERINFO {
+    UINT32 hAdapter;
+    UINT32 Type;
+    VOID  *pPrivateDriverData;
+    UINT32 PrivateDriverDataSize;
+} IDD_KMT_QUERYADAPTERINFO;
+
+typedef struct _IDD_KMT_CLOSEADAPTER {
+    UINT32 hAdapter;
+} IDD_KMT_CLOSEADAPTER;
+
+typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters2)(IDD_KMT_ENUMADAPTERS2 *);
+typedef LONG (WINAPI *PFN_D3DKMTQueryAdapterInfo)(IDD_KMT_QUERYADAPTERINFO *);
+typedef LONG (WINAPI *PFN_D3DKMTCloseAdapter)(IDD_KMT_CLOSEADAPTER *);
+
+/*
+ * Discover a real hardware render GPU LUID via D3DKMTEnumAdapters2 +
+ * KMTQAITYPE_ADAPTERTYPE (15). Unlike DXGI EnumAdapters1, this explicitly
+ * excludes display-only / IndirectDisplayDevice adapters (e.g. our own
+ * IndirectKmd adapter) and software adapters (WARP).
+ */
+static BOOL FindHardwareAdapterLuid(_Out_ LUID *OutLuid)
+{
+    HMODULE hGdi;
+    PFN_D3DKMTEnumAdapters2 pEnum;
+    PFN_D3DKMTQueryAdapterInfo pQuery;
+    PFN_D3DKMTCloseAdapter pClose;
+    IDD_KMT_ENUMADAPTERS2 EnumInfo;
+    IDD_KMT_ADAPTERINFO *Infos = NULL;
+    UINT32 i;
+    BOOL Found = FALSE;
+
+    OutLuid->LowPart = 0;
+    OutLuid->HighPart = 0;
+
+    hGdi = LoadLibraryA("gdi32.dll");
+    if (hGdi == NULL) {
+        return FALSE;
+    }
+    pEnum  = (PFN_D3DKMTEnumAdapters2)(void *)GetProcAddress(hGdi, "D3DKMTEnumAdapters2");
+    pQuery = (PFN_D3DKMTQueryAdapterInfo)(void *)GetProcAddress(hGdi, "D3DKMTQueryAdapterInfo");
+    pClose = (PFN_D3DKMTCloseAdapter)(void *)GetProcAddress(hGdi, "D3DKMTCloseAdapter");
+    if (pEnum == NULL || pQuery == NULL || pClose == NULL) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    memset(&EnumInfo, 0, sizeof(EnumInfo));
+    if (pEnum(&EnumInfo) < 0 || EnumInfo.NumAdapters == 0u || EnumInfo.NumAdapters > 64u) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    Infos = (IDD_KMT_ADAPTERINFO *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(IDD_KMT_ADAPTERINFO) * EnumInfo.NumAdapters);
+    if (Infos == NULL) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    EnumInfo.pAdapters = Infos;
+    if (pEnum(&EnumInfo) >= 0) {
+        for (i = 0u; i < EnumInfo.NumAdapters; i++) {
+            UINT32 TypeVal = 0u;
+            IDD_KMT_QUERYADAPTERINFO Q;
+            LONG qst;
+
+            memset(&Q, 0, sizeof(Q));
+            Q.hAdapter = Infos[i].hAdapter;
+            Q.Type = 15u; /* KMTQAITYPE_ADAPTERTYPE */
+            Q.pPrivateDriverData = &TypeVal;
+            Q.PrivateDriverDataSize = sizeof(TypeVal);
+            qst = pQuery(&Q);
+
+            /* Require RenderSupported (bit 0) and exclude SoftwareDevice (bit 2)
+             * and IndirectDisplayDevice (bit 6). */
+            if (!Found && qst >= 0 &&
+                (TypeVal & 0x01u) != 0u &&
+                (TypeVal & 0x04u) == 0u &&
+                (TypeVal & 0x40u) == 0u) {
+                *OutLuid = Infos[i].AdapterLuid;
+                Found = TRUE;
+            }
+        }
+        for (i = 0u; i < EnumInfo.NumAdapters; i++) {
+            if (Infos[i].hAdapter != 0u) {
+                IDD_KMT_CLOSEADAPTER Ca;
+                Ca.hAdapter = Infos[i].hAdapter;
+                pClose(&Ca);
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, Infos);
+    FreeLibrary(hGdi);
+    return Found;
+}
+
 static BOOL FindWarpAdapterLuid(_Out_ LUID *OutLuid)
 {
     IDXGIFactory2 *Factory = NULL;
@@ -790,6 +905,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
 {
     PIDD_MONITOR_CTX MCtx = (PIDD_MONITOR_CTX)Param;
     HANDLE WaitHandles[2] = { MCtx->StopEvent, MCtx->AvailableEvent };
+    UINT32 ConsecMapFail = 0u;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
@@ -873,7 +989,20 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                         ID3D11Texture2D_Release(SrcTex);
                         IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
 
-                        if (MappedOk) {
+                        if (!MappedOk) {
+                            ConsecMapFail++;
+                            if (MCtx->UsingHardwareGpu && ConsecMapFail == 3u) {
+                                LUID WarpLuid;
+                                if (FindWarpAdapterLuid(&WarpLuid)) {
+                                    IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+                                    memset(&SetRender, 0, sizeof(SetRender));
+                                    SetRender.PreferredRenderAdapter = WarpLuid;
+                                    InterlockedExchange(&g_ForceWarpFallback, 1);
+                                    IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+                                }
+                            }
+                        } else {
+                            ConsecMapFail = 0u;
                             if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
                                 MCtx->DispExtHandle = CreateFileA(
                                     APPLE_DISPEXT_WIN32_DEVICE_NAME,
@@ -1081,11 +1210,20 @@ static NTSTATUS IddEvtAdapterInitFinished(
     ACtx = IddGetAdapterCtx(AdapterObject);
 
     {
-        LUID WarpLuid;
-        if (FindWarpAdapterLuid(&WarpLuid)) {
+        LUID PrefLuid;
+        BOOL HavePref = FALSE;
+        if (InterlockedCompareExchange(&g_ForceWarpFallback, 0, 0) == 0 &&
+            FindHardwareAdapterLuid(&PrefLuid)) {
+            IddTraceHex("AdapterInitFinished: prefer HW LUID.Low=", PrefLuid.LowPart);
+            HavePref = TRUE;
+        } else if (FindWarpAdapterLuid(&PrefLuid)) {
+            IddTraceHex("AdapterInitFinished: prefer WARP LUID.Low=", PrefLuid.LowPart);
+            HavePref = TRUE;
+        }
+        if (HavePref) {
             IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
             memset(&SetRender, 0, sizeof(SetRender));
-            SetRender.PreferredRenderAdapter = WarpLuid;
+            SetRender.PreferredRenderAdapter = PrefLuid;
             IddCxAdapterSetRenderAdapter(AdapterObject, &SetRender);
         }
     }
@@ -1381,21 +1519,30 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     IDXGIDevice *DxgiDev = NULL;
     IDARG_IN_SWAPCHAINSETDEVICE SetDev;
+    LUID WarpLuid;
+    BOOL IsWarp = FALSE;
     HRESULT hr;
 
     IddTraceHex("AssignSwapChain: RenderLuid.Low=", pInArgs->RenderAdapterLuid.LowPart);
     StopSwapChainLocked(MCtx);
 
+    memset(&WarpLuid, 0, sizeof(WarpLuid));
+    if (FindWarpAdapterLuid(&WarpLuid) &&
+        WarpLuid.LowPart == pInArgs->RenderAdapterLuid.LowPart &&
+        WarpLuid.HighPart == pInArgs->RenderAdapterLuid.HighPart) {
+        IsWarp = TRUE;
+    }
+    MCtx->RenderLuid = pInArgs->RenderAdapterLuid;
+    MCtx->UsingHardwareGpu = !IsWarp;
+
     hr = CreateD3dDeviceForLuid(pInArgs->RenderAdapterLuid, &MCtx->D3dDevice, &MCtx->D3dCtx);
     IddTraceHex("AssignSwapChain: CreateD3d=", (UINT32)hr);
     if (FAILED(hr)) {
-        LUID WarpLuid;
-        if (FindWarpAdapterLuid(&WarpLuid) &&
-            (WarpLuid.LowPart != pInArgs->RenderAdapterLuid.LowPart ||
-             WarpLuid.HighPart != pInArgs->RenderAdapterLuid.HighPart)) {
+        if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
             IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
             memset(&SetRender, 0, sizeof(SetRender));
             SetRender.PreferredRenderAdapter = WarpLuid;
+            InterlockedExchange(&g_ForceWarpFallback, 1);
             IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
             return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
         }
@@ -1406,6 +1553,14 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     IddTraceHex("AssignSwapChain: QI DxgiDev=", (UINT32)hr);
     if (FAILED(hr)) {
         StopSwapChainLocked(MCtx);
+        if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
+            IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+            memset(&SetRender, 0, sizeof(SetRender));
+            SetRender.PreferredRenderAdapter = WarpLuid;
+            InterlockedExchange(&g_ForceWarpFallback, 1);
+            IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+            return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -1416,9 +1571,27 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     IDXGIDevice_Release(DxgiDev);
     if (FAILED(hr)) {
         StopSwapChainLocked(MCtx);
+        /* DXGI_ERROR_ACCESS_LOST (0x887A0026) is normal when DWM replaces a
+         * transient swapchain during initial mode/topology setup. Do not abandon
+         * the hardware GPU on transient ACCESS_LOST unless it persists. */
+        BOOL ShouldFallback = (hr != (HRESULT)0x887A0026u);
+        if (!ShouldFallback && !IsWarp) {
+            if (InterlockedIncrement(&g_ConsecAccessLost) >= 16) {
+                ShouldFallback = TRUE;
+            }
+        }
+        if (ShouldFallback && !IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
+            IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+            memset(&SetRender, 0, sizeof(SetRender));
+            SetRender.PreferredRenderAdapter = WarpLuid;
+            InterlockedExchange(&g_ForceWarpFallback, 1);
+            IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+            return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
         /* Per Microsoft IddCx docs, return STATUS_SUCCESS on stale/disconnected swapchain */
         return STATUS_SUCCESS;
     }
+    InterlockedExchange(&g_ConsecAccessLost, 0);
 
     MCtx->SwapChain = pInArgs->hSwapChain;
     MCtx->AvailableEvent = pInArgs->hNextSurfaceAvailable;

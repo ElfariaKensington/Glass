@@ -6,7 +6,7 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 ## Status
 
 ✅ works on hardware · 🟡 partial · ❌ not yet (the same legend as the
-[top-level README](../../README.md#hardware-compatibility)).
+[top-level README](../../README.md#hardware-support)).
 
 | Subsystem | State |
 |---|---|
@@ -22,7 +22,7 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 | Bluetooth | ✅ `AppleBcmBluetooth` (BCM4388) |
 | Battery | ✅ `AppleSmcBattery`; it sometimes reads "no battery" for a moment |
 | Lid and sleep | 🟡 closing the lid turns the panel off and opening it turns it back on, but Windows doesn't enter standby yet |
-| SD card reader | ❌ not yet: the GL9755 controller enumerates but doesn't start |
+| SD card reader | ✅ `AppleSdHost` (Genesys Logic GL9755; 50 MHz High Speed, 64-bit ADMA2 via `dart-apcie1`, hotplug MSI) |
 
 | Path | What |
 |---|---|

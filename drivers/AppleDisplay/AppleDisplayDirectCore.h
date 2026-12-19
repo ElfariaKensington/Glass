@@ -34,7 +34,16 @@ enum asi_dcp_board_id {
 
 enum asi_dcp_proto_kind {
     ASI_DCP_PROTO_H17G_26 = 0, /* J813 (T8142, macOS 26.x) */
-    ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
+    ASI_DCP_PROTO_V27_2 = 1,   /* macOS 27.2 (26B123/26B131) */
+    ASI_DCP_PROTO_V27_3 = 2,   /* macOS 27.3 (26C60/26C62) */
+};
+
+/* Optional session-level protocol override (0 = use board->proto). */
+enum asi_dcp_proto_override {
+    ASI_DCP_PROTO_OVERRIDE_NONE = 0,
+    ASI_DCP_PROTO_OVERRIDE_H17G_26 = 1,
+    ASI_DCP_PROTO_OVERRIDE_V27_2 = 2,
+    ASI_DCP_PROTO_OVERRIDE_V27_3 = 3,
 };
 
 enum asi_direct_role {
@@ -112,7 +121,9 @@ enum asi_direct_role {
 #define ASI_J514S_DVA_BASE UINT64_C(0x10000000000)
 #define ASI_J514S_ARENA_BASE UINT64_C(0x10010000000)
 #define ASI_J514S_ARENA_LENGTH UINT64_C(0x10000000)
-#define ASI_J514S_BW_SCRATCH_BASE UINT64_C(0x3503d1208)
+/* PTD SOC-DEV-BWR[1] entry 305 in disp-4 (0x3503d0000 + 0x988), verified
+ * against live J514s ADT iop-pmp-nub ptd-range and Linux t6030-dcp.dtsi. */
+#define ASI_J514S_BW_SCRATCH_BASE UINT64_C(0x3503d0988)
 #define ASI_J514S_CLOCK0_HZ UINT64_C(712000000)
 #define ASI_J514S_PRIMARY_SLOT 0u
 #define ASI_J514S_CURSOR_SLOT 1u

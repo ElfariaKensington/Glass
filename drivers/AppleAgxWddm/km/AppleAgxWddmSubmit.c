@@ -137,6 +137,19 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
     }
     status = AgxwResolveSubmitContextLocked(
         Submit->hContext, Adapter, &view);
+    if (!NT_SUCCESS(status)) {
+        PAGXW_CONTEXT context = (PAGXW_CONTEXT)Submit->hContext;
+
+        if (Submit->Flags.ContextSwitch && context != NULL &&
+            context->Magic == AGXW_CONTEXT_MAGIC &&
+            context->Adapter == Adapter && context->InternalContext &&
+            context->Device != NULL &&
+            context->Device->Magic == AGXW_DEVICE_MAGIC &&
+            context->Device->Adapter == Adapter &&
+            !context->Device->SystemDevice) {
+            status = STATUS_SUCCESS;
+        }
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);

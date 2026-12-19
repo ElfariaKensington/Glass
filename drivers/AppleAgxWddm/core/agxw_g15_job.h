@@ -50,14 +50,18 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
 
 int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, size_t bytes,
                                 uint64_t tag);
+int agxw_g15_job_flush_doorbell(struct agxw_g17_job *job);
 
 void agxw_g15_job_set_barriers(struct agxw_g17_job *job, uint32_t submit_fence,
                                uint16_t vdm_barrier, uint16_t cdm_barrier);
 void agxw_g15_job_set_barriers_ctx(struct agxw_g17_job *job, uint32_t submit_fence,
                                    uint64_t context_key,
                                    uint16_t vdm_barrier, uint16_t cdm_barrier);
+void agxw_g15_job_set_cross_slot_barrier(struct agxw_g17_job *job);
 void agxw_g15_job_forget_vm(struct agxw_g17_job *job, uint64_t vm_ttb0);
 void agxw_g15_job_set_cluster_ta_mode(struct agxw_g17_job *job, uint32_t mode);
+void agxw_g15_job_set_barrier_mode(struct agxw_g17_job *job, uint32_t mode);
+void agxw_g15_job_set_scrub_mode(struct agxw_g17_job *job, uint32_t mode);
 
 int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag);
 int agxw_g15_job_recover(struct agxw_g17_job *job);

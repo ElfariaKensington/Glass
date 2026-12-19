@@ -379,7 +379,9 @@ struct agxw_g15_boot_state {
 };
 int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b);
 int agxw_g15_boot_poll(struct agxw_g17_boot *b);
+int agxw_g15_boot_poll_events(struct agxw_g17_boot *b);
 int agxw_g15_boot_reports_pending(struct agxw_g17_boot *b);
 int agxw_g15_boot_reports_need_wake(struct agxw_g17_boot *b);
 int agxw_g15_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t payload);
@@ -405,6 +407,9 @@ int agxw_g15_boot_map_fw(struct agxw_g17_boot *b, uint64_t va, uint64_t physical
                          uint32_t pages, uint32_t prot_class);
 int agxw_g15_boot_map_lower(struct agxw_g17_boot *b, uint64_t va, uint64_t physical,
                             uint32_t pages);
+int agxw_g15_boot_enqueue_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
+                                  uint32_t kind, uint16_t head, uint8_t event);
+int agxw_g15_boot_ring_doorbell(struct agxw_g17_boot *b, uint32_t channel);
 int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
                                  uint32_t kind, uint16_t head, uint8_t event);
 int agxw_g15_boot_channel_idle(struct agxw_g17_boot *b, uint32_t channel);

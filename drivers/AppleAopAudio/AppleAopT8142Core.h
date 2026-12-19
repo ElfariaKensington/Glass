@@ -53,9 +53,10 @@
 
 #define J813_AUDIO_EXT_MAGIC             0x5458334Au /* "J3XT" */
 #define J813_AUDIO_BOARD_ID              0x24u
+#define J815_AUDIO_BOARD_ID              0x26u
 #define J813_AUDIO_FLAG_DCBLK_VALID      (1u << 8) /* ext_amp_dcblk from the ADT */
 
-/* Base validation plus: a J813 extension, four amps, a page-aligned leap DVA. */
+/* Base validation plus: T8142 extension (J813 4-amp or J815 6-amp), page-aligned leap DVA. */
 int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
                                  uint64_t mapped_arena_size);
 
@@ -177,6 +178,12 @@ bool ntasi_t8142_nub_gpio_can_write(uint32_t pin);
 #define NTASI_T8142_SENSE_CHANNELS       8u
 #define NTASI_T8142_SENSE_FRAME_BYTES    16u /* 8 x s16 */
 
+#define NTASI_T8142_J815_AMP_COUNT       6u
+#define NTASI_T8142_J815_SPKR_SLOTS      6u
+#define NTASI_T8142_J815_SPKR_FRAME_BYTES 24u /* 6 x s32 */
+#define NTASI_T8142_J815_SENSE_CHANNELS  12u
+#define NTASI_T8142_J815_SENSE_FRAME_BYTES 24u /* 12 x s16 */
+
 uint32_t ntasi_t8142_admac_chan_base(uint32_t ch);
 /* CHAN_SRAM_CARVEOUT word for 2 KiB block @block of an SRAM of @sram_size_word. */
 int      ntasi_t8142_admac_carveout_word(uint32_t block, uint32_t sram_size_word,
@@ -200,8 +207,14 @@ uint32_t ntasi_t8142_admac_fifoctl_word(uint32_t word_bytes);
 extern const struct ntasi_tas2764_amp_desc
     ntasi_t8142_j813_amps[NTASI_T8142_AMP_COUNT];
 
+/* J815 ADT speaker-config order (Linux t8142-j815.dts / macaudio_j815_cfg):
+ * 0x38 LW1, 0x3b RW1, 0x39 LT, 0x3c RT, 0x3a LW2, 0x3d RW2; slots 0..5. */
+extern const struct ntasi_tas2764_amp_desc
+    ntasi_t8142_j815_amps[NTASI_T8142_J815_AMP_COUNT];
+
 struct ntasi_t8142_amp_init_params {
-    uint32_t amp_index;       /* 0..3 in the order above */
+    uint32_t amp_index;       /* 0..(amp_count-1) in ADT speaker-config order */
+    uint32_t amp_count;       /* 0 or 4 = J813, 6 = J815 */
     unsigned int amp_gain;    /* clamped <= 15 */
     unsigned int dvc;         /* always emitted as the 0xc8 resting value */
     const uint8_t *bop_config;/* 24 bytes, or NULL for the preset */
@@ -233,6 +246,10 @@ uint8_t ntasi_t8142_dvc_for_ceiling(int32_t ceiling_cdb, uint32_t dvc_floor);
 
 /* Host 4-channel PCM (LW, RW, LT, RT; 16/24/32-bit) -> 4 x s32 S24_LE TDM words. */
 void ntasi_t8142_convert_4ch_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,
+                                            size_t frames, uint32_t src_bits);
+
+/* Host 6-channel PCM (LW1, RW1, LT, RT, LW2, RW2; 16/24/32-bit) -> 6 x s32 S24_LE TDM words. */
+void ntasi_t8142_convert_6ch_to_spkr_frames(const uint8_t *src, int32_t *dst_6ch_s32,
                                             size_t frames, uint32_t src_bits);
 
 /* Host stereo PCM (16/24/32-bit) -> 4 x s32 slots L, R, L, R (fallback). */

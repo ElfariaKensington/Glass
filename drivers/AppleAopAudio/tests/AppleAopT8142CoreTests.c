@@ -85,6 +85,13 @@ static void test_handoff_extension(void)
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
            NTASI_AOP_ERR_UNSUPPORTED);
     make_j813_handoff(&h);
+    h.ext_board_id = J815_AUDIO_BOARD_ID;
+    h.ext_amp_count = NTASI_T8142_J815_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) == NTASI_AOP_OK);
+    h.ext_amp_count = NTASI_T8142_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
+           NTASI_AOP_ERR_UNSUPPORTED);
+    make_j813_handoff(&h);
     h.arena_size = 0u; /* Aura's failure page */
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) != NTASI_AOP_OK);
 }
@@ -294,6 +301,15 @@ static void test_spkr_frames(void)
 {
     int16_t stereo16[4] = { 0x1234, (int16_t)0xF000, 0x0001, 0x0002 };
     int32_t out[8];
+    int16_t six16[12] = {
+        0x1111, 0x2222, 0x3333, 0x4444, 0x5555, (int16_t)0xF000,
+        0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006,
+    };
+    int32_t out6[12];
+    int32_t six32[6] = {
+        0x11223300, 0x22334400, 0x33445500, 0x44556600, 0x55667700, (int32_t)0xFF102000u,
+    };
+    int32_t out6_32[6];
 
     memset(out, 0x55, sizeof(out));
     ntasi_t8142_convert_to_spkr_frames((const uint8_t *)stereo16, out, 2u, 16u);
@@ -302,6 +318,75 @@ static void test_spkr_frames(void)
     assert((uint32_t)out[1] == 0xFFF00000u && (uint32_t)out[3] == 0xFFF00000u);
     assert(out[4] == 0x00000100 && out[6] == 0x00000100);
     assert(out[5] == 0x00000200 && out[7] == 0x00000200);
+
+    memset(out6, 0x55, sizeof(out6));
+    ntasi_t8142_convert_6ch_to_spkr_frames((const uint8_t *)six16, out6, 2u, 16u);
+    assert(out6[0] == 0x00111100 && out6[1] == 0x00222200 && out6[2] == 0x00333300);
+    assert(out6[3] == 0x00444400 && out6[4] == 0x00555500 && (uint32_t)out6[5] == 0xFFF00000u);
+    assert(out6[6] == 0x00000100 && out6[7] == 0x00000200 && out6[8] == 0x00000300);
+    assert(out6[9] == 0x00000400 && out6[10] == 0x00000500 && out6[11] == 0x00000600);
+
+    memset(out6_32, 0x55, sizeof(out6_32));
+    ntasi_t8142_convert_6ch_to_spkr_frames((const uint8_t *)six32, out6_32, 1u, 32u);
+    assert(out6_32[0] == 0x00112233 && out6_32[1] == 0x00223344 && out6_32[2] == 0x00334455);
+    assert(out6_32[3] == 0x00445566 && out6_32[4] == 0x00556677 &&
+           (uint32_t)out6_32[5] == 0xFFFF1020u);
+}
+
+static void test_j815_amps(void)
+{
+    static const uint8_t addr[6] = { 0x38u, 0x3Bu, 0x39u, 0x3Cu, 0x3Au, 0x3Du };
+    static const uint8_t vmon[6] = { 0u, 4u, 8u, 12u, 16u, 20u };
+    uint8_t bop[24];
+    uint32_t i;
+
+    for (i = 0u; i < 24u; i++)
+        bop[i] = (uint8_t)(0x20u + i);
+
+    for (i = 0u; i < NTASI_T8142_J815_AMP_COUNT; i++) {
+        struct ntasi_t8142_amp_init_params p;
+        struct ntasi_tas2764_write script[NTASI_T8152_AMP_MAX_INIT_WRITES];
+        size_t count = 0u;
+        size_t j;
+        bool sawSlot = false;
+        assert(ntasi_t8142_j815_amps[i].i2c_addr == addr[i]);
+        assert(ntasi_t8142_j815_amps[i].tdm_slot == i);
+        assert(ntasi_t8142_j815_amps[i].vmon_slot == vmon[i]);
+        assert(ntasi_t8142_j815_amps[i].imon_slot == vmon[i] + 2u);
+        assert(ntasi_t8142_j815_amps[i].kind ==
+               ((i == 2u || i == 3u) ? NTASI_TAS2764_TWEETER : NTASI_TAS2764_WOOFER));
+
+        memset(&p, 0, sizeof(p));
+        p.amp_index = i;
+        p.amp_count = NTASI_T8142_J815_AMP_COUNT;
+        p.amp_gain = 15u;
+        p.dvc = 0u;
+        p.bop_config = bop;
+        p.dc_blk_valid = true;
+        p.dc_blk[0] = 0x01u;
+        p.dc_blk[1] = 0x00u;
+
+        assert(ntasi_t8142_build_amp_init_script(&p, script, NTASI_T8152_AMP_MAX_INIT_WRITES,
+                                                 &count) == NTASI_TAS2764_OK);
+        assert(ntasi_tas2764_audit_script(script, count) == NTASI_TAS2764_OK);
+        for (j = 0u; j < count; j++) {
+            if (script[j].page == 0u && script[j].reg == NTASI_TAS2764_REG_TDM_CFG3 &&
+                script[j].value == (uint8_t)((i << 4) | i))
+                sawSlot = true;
+        }
+        assert(sawSlot);
+    }
+
+    {
+        struct ntasi_t8142_amp_init_params p;
+        struct ntasi_tas2764_write script[NTASI_T8152_AMP_MAX_INIT_WRITES];
+        size_t count = 0u;
+        memset(&p, 0, sizeof(p));
+        p.amp_count = NTASI_T8142_J815_AMP_COUNT;
+        p.amp_index = NTASI_T8142_J815_AMP_COUNT;
+        assert(ntasi_t8142_build_amp_init_script(&p, script, NTASI_T8152_AMP_MAX_INIT_WRITES,
+                                                 &count) == NTASI_TAS2764_ERR_ARGUMENT);
+    }
 }
 
 int main(void)
@@ -312,6 +397,7 @@ int main(void)
     test_evolved_admac();
     test_gpio_allowlist();
     test_j813_amps();
+    test_j815_amps();
     test_spkr_frames();
     printf("apple-aop-t8142: all tests passed\n");
     return 0;

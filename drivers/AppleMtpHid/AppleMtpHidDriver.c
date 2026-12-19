@@ -35,6 +35,7 @@ static const GUID kAppleMtpControlInterfaceGuid = {
 
 #define APPLE_MTP_KBL_STEP_SIZE         16U
 #define APPLE_MTP_KBL_REPEAT_DELAY_100NS (400ULL * 10000ULL)
+#define APPLE_MTP_KBL_ACTIVITY_PERIOD_100NS (1000ULL * 10000ULL)
 
 #ifndef APPLE_MTP_HID_ENABLE_DIAGNOSTICS
 #define APPLE_MTP_HID_ENABLE_DIAGNOSTICS 1
@@ -86,6 +87,10 @@ AppleMtpLoadSettings(
     WDFSTRING firmwareString = NULL;
     WDF_OBJECT_ATTRIBUTES stringAttributes;
 
+    /* Windows Setup's WinPE turns no Precision Touchpad input into a pointer
+     * (seen on J613).  MiniNT is the key that marks a running WinPE. */
+    Context->TrackpadMouseMode = NT_SUCCESS(RtlCheckRegistryKey(
+        RTL_REGISTRY_CONTROL, (PWSTR)L"MiniNT"));
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
     Context->TapMaxTime100us =
@@ -466,6 +471,7 @@ AppleMtpFindOrCreateEndpoint(
         }
         if (kind == AppleMtpHidMultiTouch) {
             AppleTrackpadPrecisionReset(&endpoint->Precision);
+            AppleTrackpadMouseReset(&endpoint->Mouse);
             AppleTrackpadPrecisionConfigureTap(
                 &endpoint->Precision, Context->TapToClickFallback,
                 Context->TapMaxTime100us, Context->TapMaxDistanceRaw,
@@ -970,6 +976,57 @@ AppleMtpSendBootstrapCommand(
     return status;
 }
 
+/*
+ * The coprocessor booted again behind a driver that stayed loaded: the machine
+ * went through hibernation.  Enable state, trackpad firmware and actuator host
+ * mode are gone, while the INIT descriptors, the GPIO requirements and the VHF
+ * children are still right.  Send every interface back to resource acquisition
+ * and let the endpoint work item bring them up in the usual STM-first order.
+ */
+static void
+AppleMtpForgetFirmwareState(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    KIRQL oldIrql;
+    ULONG index;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    InterlockedExchange(&Context->StmReady, 0);
+    for (index = 0U; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &Context->Endpoints[index];
+
+        if (!endpoint->Present)
+            continue;
+        endpoint->BootstrapPendingCommand = AppleMtpBootstrapCommandNone;
+        endpoint->BootstrapPendingSequence = 0U;
+        endpoint->BootstrapPendingReportId = 0U;
+        endpoint->BootstrapDeadline100ns = 0U;
+        if (!endpoint->DescriptorComplete ||
+            AppleMtpBootstrapPowerLost(&endpoint->Bootstrap) !=
+                AppleMtpBootstrapSuccess)
+            continue;
+        endpoint->Ready = FALSE;
+        endpoint->FirmwarePrepared = FALSE;
+        endpoint->FirmwareLength = 0U;
+        endpoint->CreatePending = endpoint->Vhf == NULL;
+    }
+    for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
+        Context->GpioInterfaces[index].EventPending = FALSE;
+        Context->GpioInterfaces[index].PendingWireLength = 0U;
+    }
+    RtlZeroMemory(Context->TxSequence, sizeof(Context->TxSequence));
+    Context->Haptics.HostModeActive = 0U;
+    Context->ActuatorInitStage = AppleMtpActuatorInitIdle;
+    Context->ActuatorInitPending = FALSE;
+    Context->ActuatorInitDeadline100ns = 0ULL;
+    Context->PowerLossCount++;
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+    MTP_LOG(DPFLTR_INFO_LEVEL,
+            "coprocessor lost power (count %lu), interfaces start over\n",
+            Context->PowerLossCount);
+}
+
 static void
 AppleMtpHandleInitEvent(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
@@ -985,6 +1042,18 @@ AppleMtpHandleInitEvent(
     int usesReportIds;
 
     gpioInterface = AppleMtpFindOrCreateGpioInterface(Context, Init);
+    if (gpioInterface != NULL && gpioInterface->InitComplete &&
+        InterlockedCompareExchange(&Context->PrebootReplaying, 0, 0) == 0 &&
+        InterlockedExchange(&Context->PowerLossPossible, 0) != 0) {
+        /*
+         * An interface only introduces itself after its coprocessor boots.  The
+         * first repeat after hibernation stands for the whole batch; no loader
+         * left a handoff, so nothing is enabled yet.
+         */
+        AppleMtpForgetFirmwareState(Context);
+        WdfWorkItemEnqueue(Context->EndpointWorkItem);
+        return;
+    }
     if (gpioInterface == NULL || gpioInterface->Invalid ||
         gpioInterface->InitComplete)
         return;
@@ -1445,8 +1514,11 @@ AppleMtpHandleInputReport(
     APPLE_KBD_FN_OUTPUT fnOut;
     UCHAR precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
     UCHAR tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    UCHAR mouseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH];
+    UCHAR mouseReleaseReport[APPLE_TRACKPAD_MOUSE_REPORT_LENGTH];
     BOOLEAN submitTapRelease = FALSE;
     BOOLEAN submitConsumer = FALSE;
+    BOOLEAN submitGlobe = FALSE;
     BOOLEAN queueKbl = FALSE;
     APPLE_MTP_STATUS mtpStatus;
     NTSTATUS status;
@@ -1556,14 +1628,32 @@ AppleMtpHandleInputReport(
                     Context->Haptics.DeepClicksPlayed++;
             }
         }
+        if (NT_SUCCESS(status) && Context->TrackpadMouseMode) {
+            (void)AppleTrackpadMouseFromContacts(
+                &endpoint->Mouse, endpoint->Precision.LastConfidentSlots,
+                endpoint->Precision.LastConfidentX,
+                endpoint->Precision.LastConfidentY,
+                endpoint->Precision.LastConfidentCount,
+                precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U],
+                mouseReport);
+            /* The same report with no button and no motion. */
+            RtlZeroMemory(mouseReleaseReport, sizeof(mouseReleaseReport));
+            mouseReleaseReport[0] = APPLE_TRACKPAD_MOUSE_REPORT_ID;
+        }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
         if (!NT_SUCCESS(status)) {
             Context->ReportsDropped++;
             return;
         }
-        transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
-        transfer.reportBuffer = precisionReport;
-        transfer.reportBufferLen = sizeof(precisionReport);
+        if (Context->TrackpadMouseMode) {
+            transfer.reportId = APPLE_TRACKPAD_MOUSE_REPORT_ID;
+            transfer.reportBuffer = mouseReport;
+            transfer.reportBufferLen = sizeof(mouseReport);
+        } else {
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+            transfer.reportBuffer = precisionReport;
+            transfer.reportBufferLen = sizeof(precisionReport);
+        }
     } else if (endpoint->Kind == AppleMtpHidKeyboard &&
                endpoint->UsesReportIds) {
         BOOLEAN translated;
@@ -1611,6 +1701,9 @@ AppleMtpHandleInputReport(
                     (ULONG)sizeof(fnOut.ConsumerReport);
                 submitConsumer = TRUE;
             }
+            if (fnOut.EmitGlobe) {
+                submitGlobe = TRUE;
+            }
         } else {
             transfer.reportId = report.ReportId;
             transfer.reportBuffer = (PUCHAR)report.WireReport;
@@ -1634,10 +1727,36 @@ AppleMtpHandleInputReport(
         else
             Context->ReportsDropped++;
     }
+    if (submitGlobe) {
+        HID_XFER_PACKET globeTransfer;
+        NTSTATUS globeStatus;
+
+        RtlZeroMemory(&globeTransfer, sizeof(globeTransfer));
+        globeTransfer.reportId = APPLE_KBD_FN_REPORT_ID_GLOBE;
+        globeTransfer.reportBuffer = fnOut.GlobeReport;
+        globeTransfer.reportBufferLen = (ULONG)sizeof(fnOut.GlobeReport);
+        globeStatus = VhfReadReportSubmit(endpoint->Vhf, &globeTransfer);
+        if (NT_SUCCESS(globeStatus))
+            Context->ReportsSubmitted++;
+        else
+            Context->ReportsDropped++;
+    }
+    {
+        /* Any key or trackpad report is user activity for the keyboard
+         * backlight's idle-off timer; tell it at most once a second. */
+        ULONGLONG now = KeQueryInterruptTime();
+
+        if (now - Context->KblLastActivity100ns >= APPLE_MTP_KBL_ACTIVITY_PERIOD_100NS) {
+            Context->KblLastActivity100ns = now;
+            (void)InterlockedExchange(&Context->KblActivityPending, 1);
+            queueKbl = TRUE;
+        }
+    }
     if (queueKbl && Context->KblWorkItem != NULL)
         WdfWorkItemEnqueue(Context->KblWorkItem);
     if (submitTapRelease && NT_SUCCESS(status)) {
-        transfer.reportBuffer = tapReleaseReport;
+        transfer.reportBuffer = Context->TrackpadMouseMode ?
+            mouseReleaseReport : tapReleaseReport;
         status = VhfReadReportSubmit(endpoint->Vhf, &transfer);
         if (NT_SUCCESS(status))
             Context->ReportsSubmitted++;
@@ -2272,6 +2391,7 @@ AppleMtpEvtKblWorkItem(
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     LONG delta = InterlockedExchange(&context->KblPendingDelta, 0);
+    LONG activity = InterlockedExchange(&context->KblActivityPending, 0);
     APPLE_KBL_BRIGHTNESS kbl;
     WDF_MEMORY_DESCRIPTOR descriptor;
     WDF_REQUEST_SEND_OPTIONS options;
@@ -2280,13 +2400,28 @@ AppleMtpEvtKblWorkItem(
     NTSTATUS status;
     ULONG attempt;
 
-    if (delta == 0 || InterlockedCompareExchange(&context->Active, 1, 1) == 0)
+    if ((delta == 0 && activity == 0) ||
+        InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
 
     WDF_REQUEST_SEND_OPTIONS_INIT(
         &options, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(1));
+
+    if (activity != 0) {
+        /* Best effort: an older backlight driver refuses the code. */
+        if (NT_SUCCESS(AppleMtpEnsureKblTarget(context))) {
+            status = WdfIoTargetSendIoctlSynchronously(
+                context->KblTarget, NULL, IOCTL_APPLE_KBL_ACTIVITY,
+                NULL, NULL, &options, NULL);
+            if (status == STATUS_INVALID_HANDLE ||
+                status == STATUS_DEVICE_REMOVED)
+                AppleMtpCloseKblTarget(context);
+        }
+        if (delta == 0)
+            return;
+    }
 
     status = STATUS_DEVICE_NOT_READY;
     for (attempt = 0U; attempt < 2U; attempt++) {
@@ -2840,7 +2975,8 @@ AppleMtpStepActuatorInit(
         return;
     }
     actuator = AppleMtpFindEndpointByKind(Context, AppleMtpHidActuator);
-    if (actuator == NULL || actuator->Vhf == NULL) {
+    if (actuator == NULL || actuator->Vhf == NULL ||
+        actuator->Bootstrap.State != AppleMtpBootstrapReady) {
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
         return;
     }
@@ -3059,6 +3195,9 @@ AppleMtpPublishTelemetry(
             WDF_NO_OBJECT_ATTRIBUTES, &statusKey))) {
         AppleMtpWriteStatusUlong(
             statusKey, L"DriverVersion", APPLE_MTP_HID_TELEMETRY_VERSION);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"TrackpadMouseMode",
+            Context->TrackpadMouseMode ? 1U : 0U);
         AppleMtpWriteStatusUlong(
             statusKey, L"PalmRejectionEnabled",
             Context->PalmRejectionEnabled ? 1U : 0U);
@@ -3337,7 +3476,15 @@ AppleMtpEvtEndpointWorkItem(
                     endpoint->Interface, status);
         }
 
-        if (endpoint->Kind == AppleMtpHidMultiTouch) {
+        if (endpoint->Kind == AppleMtpHidMultiTouch &&
+            context->TrackpadMouseMode) {
+            NT_ASSERT(AppleTrackpadMouseDescriptorLength <=
+                      sizeof(endpoint->Descriptor));
+            RtlCopyMemory(endpoint->Descriptor, AppleTrackpadMouseDescriptor,
+                          AppleTrackpadMouseDescriptorLength);
+            endpoint->DescriptorLength =
+                (USHORT)AppleTrackpadMouseDescriptorLength;
+        } else if (endpoint->Kind == AppleMtpHidMultiTouch) {
             size_t precisionDescriptorLength;
 
             if (AppleTrackpadPrecisionBuildDescriptor(
@@ -3632,6 +3779,66 @@ AppleMtpEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kMtpGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleMtpDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_MTP_DEVICE_CONTEXT context = (PAPPLE_MTP_DEVICE_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kMtpGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (context->OperationTimer == NULL)
+        return STATUS_SUCCESS;
+
+    /* Pause the 100 ms periodic watchdog while display is off while keeping
+     * HID keyboard/trackpad interrupts active so input wakes cleanly. */
+    if (off != 0) {
+        (void)WdfTimerStop(context->OperationTimer, FALSE);
+    } else if (prev != 0 &&
+               InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        WdfTimerStart(
+            context->OperationTimer,
+            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AppleMtpRegisterDisplayStateCallback(
+    WDFDEVICE Device,
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->DisplayStateHandle != NULL)
+        return;
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kMtpGuidConsoleDisplayState,
+            AppleMtpDisplayStateCallback,
+            Context,
+            &Context->DisplayStateHandle))) {
+        Context->DisplayStateHandle = NULL;
+    }
+}
+
 NTSTATUS
 AppleMtpEvtPrepareHardware(
     WDFDEVICE Device,
@@ -3730,6 +3937,7 @@ AppleMtpEvtPrepareHardware(
         MTP_LOG(DPFLTR_INFO_LEVEL,
                 "prepared T8152 SCM-over-RTKit transport mboxOff=0x%lx tx=%lu rx=%lu\n",
                 mboxOff, context->ScmTxRingMmio.Length, context->ScmRxRingMmio.Length);
+        AppleMtpRegisterDisplayStateCallback(Device, context);
         return STATUS_SUCCESS;
     }
     if ((memoryIndex != 3U && memoryIndex != 4U) ||
@@ -3747,6 +3955,7 @@ AppleMtpEvtPrepareHardware(
     context->Data = mapped[2];
     if (memoryIndex == 4U)
         context->FirmwareStaging = mapped[3];
+    AppleMtpRegisterDisplayStateCallback(Device, context);
     return STATUS_SUCCESS;
 
 Exit:
@@ -3782,6 +3991,10 @@ AppleMtpEvtReleaseHardware(
     ULONG index;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     context->KblRepeatDir = 0;
@@ -3862,7 +4075,8 @@ AppleMtpEvtReleaseHardware(
 
 static void
 AppleMtpApplyPrebootHandoff(
-    PAPPLE_MTP_DEVICE_CONTEXT Context
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    WDF_POWER_DEVICE_STATE PreviousState
     )
 {
     APPLE_MTP_PREBOOT_HANDOFF *handoff;
@@ -3899,6 +4113,16 @@ AppleMtpApplyPrebootHandoff(
 
     InterlockedExchange(&Context->PrebootReplaying, 1);
     WdfWorkItemFlush(Context->EndpointWorkItem);
+
+    /*
+     * The loader leaves one handoff per boot and the first start consumes it.
+     * A new one on the way out of D3 means this is a later boot: the interfaces
+     * it does not list as ready have to be brought up again, whatever state the
+     * hibernation image remembers for them.
+     */
+    if (PreviousState == WdfPowerDeviceD3)
+        AppleMtpForgetFirmwareState(Context);
+    InterlockedExchange(&Context->PowerLossPossible, 0);
 
     KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
     RtlCopyMemory(Context->TxSequence, handoff->TxSeq,
@@ -3952,10 +4176,9 @@ AppleMtpEvtD0Entry(
     uint32_t rxBit;
     uint32_t mask;
 
-    UNREFERENCED_PARAMETER(PreviousState);
     AppleMtpStreamReset(&context->Stream);
     if (context->TransportKind == AppleMtpTransportScmRtkit) {
-        AppleMtpApplyPrebootHandoff(context);
+        AppleMtpApplyPrebootHandoff(context, PreviousState);
         return STATUS_SUCCESS;
     }
     if (AppleDockChannelIrqBits(
@@ -3981,7 +4204,7 @@ AppleMtpEvtD0Entry(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
-    AppleMtpApplyPrebootHandoff(context);
+    AppleMtpApplyPrebootHandoff(context, PreviousState);
     return STATUS_SUCCESS;
 }
 
@@ -4001,9 +4224,11 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
         AppleMtpDrainRx(context);
         InterlockedExchange(&context->Active, 1);
         AppleMtpDrainRx(context);
-        WdfTimerStart(
-            context->OperationTimer,
-            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+            WdfTimerStart(
+                context->OperationTimer,
+                WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        }
         WdfWorkItemEnqueue(context->EndpointWorkItem);
         return STATUS_SUCCESS;
     }
@@ -4029,9 +4254,11 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
-    WdfTimerStart(
-        context->OperationTimer,
-        WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+        WdfTimerStart(
+            context->OperationTimer,
+            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    }
     WdfWorkItemEnqueue(context->EndpointWorkItem);
     return STATUS_SUCCESS;
 }
@@ -4080,8 +4307,11 @@ AppleMtpEvtD0Exit(
     KIRQL oldIrql;
     ULONG index;
 
-    UNREFERENCED_PARAMETER(TargetState);
     InterlockedExchange(&context->Active, 0);
+    InterlockedExchange(
+        &context->PowerLossPossible,
+        TargetState == WdfPowerDeviceD3 &&
+        WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     if (context->TransportKind == AppleMtpTransportDockChannel) {

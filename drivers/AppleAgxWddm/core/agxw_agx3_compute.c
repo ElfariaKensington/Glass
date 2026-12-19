@@ -887,8 +887,16 @@ static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *des
     d.submission_index = generation;
     d.status[0] = SIGNALS + (uint64_t)sig_off + 0xc0u;
     d.status[1] = SIGNALS + (uint64_t)sig_off + 0xc8u;
-    d.timestamps[0] = 0u;
-    d.timestamps[1] = 0u;
+    if (signals != NULL)
+    {
+        d.timestamps[0] = SIGNALS + (uint64_t)sig_off + COMPUTE_TIMESTAMPS_OFF;
+        d.timestamps[1] = SIGNALS + (uint64_t)sig_off + COMPUTE_TIMESTAMPS_OFF + 8u;
+    }
+    else
+    {
+        d.timestamps[0] = 0u;
+        d.timestamps[1] = 0u;
+    }
     d.shared_control = owner->usc_control;
     d.shared_control_enabled = 1u;
     d.zero_page = ZERO;
@@ -911,11 +919,12 @@ int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
                                                generation, 0u);
 }
 
-int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
-                                           uint8_t g17p_regs,
-                                           struct agxw_g17_sksm_prepared *out)
+int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                             uint8_t g17p_regs, uint32_t wait_frag_gen,
+                                             struct agxw_g17_sksm_prepared *out)
 {
     struct agxw_g17_sksm_queue queue;
+    struct agxw_g17_sksm_dependency barrier_dep;
     struct agxw_g17_sksm_operands o;
     const uint64_t desc_va = agxw_g17_compute_slot_desc_va(slot);
     const uint64_t desc_low_va = agxw_g17_compute_slot_desc_low_va(slot);
@@ -930,8 +939,20 @@ int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, u
     queue.has_previous_stamp = generation != 1u;
     queue.previous_stamp = generation != 1u ? (uint64_t)generation - 1u : 0u;
     memset(&o, 0, sizeof(o));
-    o.barriers = NULL;
-    o.barrier_count = 0u;
+    memset(&barrier_dep, 0, sizeof(barrier_dep));
+    if (wait_frag_gen != 0u)
+    {
+        barrier_dep.queue_id = 11u; /* AGXW_G17 graphics fragment queue */
+        barrier_dep.stamp = wait_frag_gen;
+        barrier_dep.kind = 1u;
+        o.barriers = &barrier_dep;
+        o.barrier_count = 1u;
+    }
+    else
+    {
+        o.barriers = NULL;
+        o.barrier_count = 0u;
+    }
     o.first_predecessor = 0u;
     o.implicit_dependency_type = 1u;
     o.has_mcache = 0u;
@@ -948,6 +969,14 @@ int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, u
     o.rce[1].tag = 4u;
     o.auxiliary = UINT64_C(0x3fffffffffffff);
     return agxw_g17_prepare_sksm_entry(&queue, &o, out) != 0 ? AGXW_G17_COMPUTE_EINVAL : 0;
+}
+
+int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                           uint8_t g17p_regs,
+                                           struct agxw_g17_sksm_prepared *out)
+{
+    return agxw_g17_compute_prepare_entry_slot_wait(generation, slot, matrix_ops, g17p_regs, 0u,
+                                                    out);
 }
 
 int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
@@ -1102,12 +1131,13 @@ static int counters_at(const uint8_t *graph, uint32_t head)
     return c[0] == head && c[1] == head && c[2] == head;
 }
 
-int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
-                                const struct agxw_g17_compute_owner *owner,
-                                const struct agxw_g17_translated_compute *command,
-                                uint32_t generation, uint32_t slot, int pipelined,
-                                const struct agxw_g17_compute_registration *registration,
-                                uint8_t *desc_staging)
+int agxw_g17_compute_stage_slot_wait(const struct agxw_g17_compute_objects *objects,
+                                     const struct agxw_g17_compute_owner *owner,
+                                     const struct agxw_g17_translated_compute *command,
+                                     uint32_t generation, uint32_t slot, int pipelined,
+                                     uint32_t wait_frag_gen,
+                                     const struct agxw_g17_compute_registration *registration,
+                                     uint8_t *desc_staging)
 {
     const uint64_t desc_va = agxw_g17_compute_slot_desc_va(slot);
     const size_t kick_off = agxw_g17_compute_slot_kick_offset(slot);
@@ -1127,9 +1157,9 @@ int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
                                                  objects->signals, desc_staging, owner, command,
                                                  generation, slot)) != 0)
         return e;
-    if ((e = agxw_g17_compute_prepare_entry_slot_ex(generation, slot, command->matrix_ops,
-                                                    owner->g17p_regs != 0u ? 1u : 0u,
-                                                    &prepared)) != 0)
+    if ((e = agxw_g17_compute_prepare_entry_slot_wait(generation, slot, command->matrix_ops,
+                                                      owner->g17p_regs != 0u ? 1u : 0u,
+                                                      wait_frag_gen, &prepared)) != 0)
         return e;
     /* Every preceding user of this 256-entry SKSM slot has retired (inflight <= 8).
      * Preserve the first-use check. */
@@ -1149,6 +1179,17 @@ int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
         put64(objects->graph, offset, addresses[i]);
     }
     return 0;
+}
+
+int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
+                                const struct agxw_g17_compute_owner *owner,
+                                const struct agxw_g17_translated_compute *command,
+                                uint32_t generation, uint32_t slot, int pipelined,
+                                const struct agxw_g17_compute_registration *registration,
+                                uint8_t *desc_staging)
+{
+    return agxw_g17_compute_stage_slot_wait(objects, owner, command, generation, slot, pipelined,
+                                            0u, registration, desc_staging);
 }
 
 int agxw_g17_compute_stage_next_staged(const struct agxw_g17_compute_objects *objects,

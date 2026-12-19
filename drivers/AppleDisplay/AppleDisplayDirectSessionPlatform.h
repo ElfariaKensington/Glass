@@ -76,6 +76,11 @@ NTSTATUS AppleDisplayDirectCrashlogDumpEx(
     _In_ const struct asi_dcp_board_config *Board,
     _In_ const struct asi_direct_probe_result *Probe);
 
+/* Optional DCP firmware protocol override set by unified GPU startup once it
+ * classifies the booted macOS stub (enum asi_dcp_proto_override: 0 = board
+ * default, 2 = v27.2, 3 = v27.3). */
+VOID AppleDisplayDirectSetFirmwareProtoOverride(_In_ uint32_t ProtoOverride);
+
 NTSTATUS AppleDisplayDirectOwnerStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
     _In_ const struct asi_direct_probe_result *Probe);
@@ -155,6 +160,13 @@ NTSTATUS AppleDisplayDirectOwnerFlipBegin(_In_opt_ const LONG *Damage,
                                         _Out_ ULONG *Index, _Out_ LONG *Copy,
                                         _Out_ BOOLEAN *CopyValid);
 VOID AppleDisplayDirectOwnerFlipCommit(_In_ BOOLEAN Drawn);
+/* Adapter power (PASSIVE, no AppleDisplay lock held). Suspend holds the
+ * service thread off the session from adapter D3. Resume, at adapter D0,
+ * reads the DART roots again: a warm DCP runs on; one iBoot cold-booted
+ * (S4) is restarted on its new roots and the panel given back to whoever
+ * owned it; anything else stops the run without touching the DCP. */
+VOID AppleDisplayDirectOwnerSuspend(VOID);
+NTSTATUS AppleDisplayDirectOwnerResume(VOID);
 /* PASSIVE_LEVEL. Stops the service thread and writes the final records. */
 VOID AppleDisplayDirectOwnerStop(VOID);
 /* Graceful normal lifecycle: exact POST restore plus all external token

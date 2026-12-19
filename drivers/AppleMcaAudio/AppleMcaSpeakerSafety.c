@@ -303,13 +303,25 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
     PNTASI_MCA_SAFETY_TIMER_CONTEXT tc = AppleMcaSafetyTimerContext(Timer);
     PNTASI_MCA_ADAPTER adapter = (tc != NULL) ? tc->Adapter : NULL;
     BOOLEAN was_tripped;
+    BOOLEAN audio_active;
 
-    if (adapter == NULL) {
+    if (adapter == NULL ||
+        InterlockedCompareExchange(&adapter->SafetyStopping, 0, 0) != 0) {
         return;
     }
 
     WdfSpinLockAcquire(adapter->HwLock);
     if (!adapter->HardwareReady) {
+        WdfSpinLockRelease(adapter->HwLock);
+        return;
+    }
+    audio_active = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
+                             adapter->Render.Running ||
+                             adapter->Safety.output_active);
+    if (!audio_active &&
+        InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) != 0) {
+        /* Silent and display off: pause the watchdog without re-arming so
+         * Modern Standby takes zero I2C/timer wakeups while speakers are mute. */
         WdfSpinLockRelease(adapter->HwLock);
         return;
     }
@@ -353,7 +365,30 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
         adapter->RenderPermitted = FALSE;
         adapter->Telemetry.RenderPermitted = FALSE;
     }
+    audio_active = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
+                             adapter->Render.Running ||
+                             adapter->Safety.output_active);
     WdfSpinLockRelease(adapter->HwLock);
+
+    if (InterlockedCompareExchange(&adapter->SafetyStopping, 0, 0) == 0) {
+        if (audio_active) {
+            (VOID)WdfTimerStart(Timer,
+                                WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
+        } else if (InterlockedCompareExchange(&adapter->DisplayOff, 0, 0) == 0) {
+            (VOID)WdfTimerStart(Timer,
+                                WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_IDLE_TIMER_MS));
+        }
+    }
+}
+
+VOID AppleMcaSafetyKickTimer(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->SafetyTimer == NULL)
+        return;
+    if (InterlockedCompareExchange(&Adapter->SafetyStopping, 0, 0) != 0)
+        return;
+    (VOID)WdfTimerStart(Adapter->SafetyTimer,
+                        WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
 }
 
 NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
@@ -380,15 +415,19 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
     Adapter->Telemetry.RenderPermitted = FALSE;
     WdfSpinLockRelease(Adapter->HwLock);
 
+    InterlockedExchange(&Adapter->SafetyStopping, 0);
     if (Adapter->SafetyTimer != NULL) {
         /* ReleaseHardware stops the watchdog without freeing the timer. */
-        (VOID)WdfTimerStart(Adapter->SafetyTimer,
-                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
+        if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0) {
+            (VOID)WdfTimerStart(Adapter->SafetyTimer,
+                                WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
+        }
         return STATUS_SUCCESS;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&config, AppleMcaSafetyTimerFunc,
-                                   NTASI_MCA_SAFETY_TIMER_MS);
+    /* One-shot self-rearming timer: 50 ms while audio plays, 500 ms idle with
+     * display on, and paused (0 Hz) while silent with display off. */
+    WDF_TIMER_CONFIG_INIT(&config, AppleMcaSafetyTimerFunc);
     config.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             NTASI_MCA_SAFETY_TIMER_CONTEXT);
@@ -409,13 +448,16 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
     }
     tc->Adapter = Adapter;
 
-    (VOID)WdfTimerStart(Adapter->SafetyTimer,
-                        WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
+    if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0) {
+        (VOID)WdfTimerStart(Adapter->SafetyTimer,
+                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_TIMER_MS));
+    }
     return STATUS_SUCCESS;
 }
 
 VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter)
 {
+    InterlockedExchange(&Adapter->SafetyStopping, 1);
     if (Adapter->SafetyTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->SafetyTimer, TRUE);
     }
@@ -471,6 +513,9 @@ VOID AppleMcaSafetySetOutputActive(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Active)
                                                AppleMcaSafetyNow());
     AppleMcaSafetyApplyLocked(Adapter);
     WdfSpinLockRelease(Adapter->HwLock);
+    if (Active) {
+        AppleMcaSafetyKickTimer(Adapter);
+    }
 }
 
 BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter)

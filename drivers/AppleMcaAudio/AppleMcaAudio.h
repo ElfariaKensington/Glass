@@ -139,6 +139,9 @@
 #define NTASI_MCA_PMGR_TARGET_PS_MASK  0x0000000Fu
 #define NTASI_MCA_PMGR_ACTUAL_PS_MASK  0x000000F0u
 #define NTASI_MCA_PMGR_ACTUAL_PS_SHIFT 4u
+#define NTASI_MCA_PMGR_WAS_PWRGATED    (1u << 8)
+#define NTASI_MCA_PMGR_WAS_CLKGATED    (1u << 9)
+#define NTASI_MCA_PMGR_AUTO_ENABLE     (1u << 28)
 #define NTASI_MCA_PMGR_PS_ACTIVE       0xFu
 #define NTASI_MCA_PMGR_PS_PWRGATE      0x0u
 /* m1n1 pmgr.c polls for the state change with a generous timeout. */
@@ -203,8 +206,9 @@
 #define NTASI_MCA_MIC_PERIODS       4u
 
 /* How often the capture rings are drained.  There is no interrupt: see
- * README.md, "No interrupt by design". */
-#define NTASI_MCA_CAPTURE_TIMER_MS 4u
+ * README.md, "No interrupt by design".  2 ms divides the 10 ms (480-frame)
+ * render period evenly, eliminating the 8/12 ms notification beat. */
+#define NTASI_MCA_CAPTURE_TIMER_MS 2u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -385,6 +389,14 @@ typedef struct _NTASI_MCA_RENDER {
     ULONG64 PeriodsQueued;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
 
+#define NTASI_MCA_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_MCA_PACKET_NOTIFY {
+    PVOID     Stream;     /* ACXSTREAM, referenced while queued */
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_MCA_PACKET_NOTIFY;
+
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
 typedef struct _NTASI_MCA_ADAPTER {
     WDFDEVICE           Device;
@@ -440,6 +452,10 @@ typedef struct _NTASI_MCA_ADAPTER {
     struct ntasi_spksafe_supervisor Safety;
     UCHAR               SafetyProgrammedDvc[NTASI_SPKSAFE_SPEAKER_COUNT];
     WDFTIMER            SafetyTimer;
+    volatile LONG       SafetyStopping;
+    volatile LONG       CaptureStopping;
+    volatile LONG       DisplayOff;
+    PVOID               DisplayStateHandle;
 
     /*
      * ---- capture ------------------------------------------------------
@@ -524,6 +540,10 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               AcxRenderStreamContext;
     BOOLEAN             AcxRenderStreamRunning;
 
+    /* Deferred WaveRT packet-complete notifications flushed after CaptureLock release. */
+    NTASI_MCA_PACKET_NOTIFY PendingNotifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG                   PendingNotifyCount;
+
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
 } NTASI_MCA_ADAPTER, *PNTASI_MCA_ADAPTER;
@@ -534,6 +554,7 @@ ULONG    AppleMcaRead32(PVOID Base, ULONG Offset);
 VOID     AppleMcaWrite32(PVOID Base, ULONG Offset, ULONG Value);
 VOID     AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value);
 
+BOOLEAN  AppleMcaPmgrIsActive(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter);
@@ -652,6 +673,7 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
 /* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */

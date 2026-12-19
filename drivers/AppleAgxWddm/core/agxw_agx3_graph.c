@@ -37,6 +37,18 @@ static const struct g17_plan g17_plans[] = {
      COUNT(g17_j716c_words), g17_j716c_objects, g17_j716c_words, g17_j716c_mappings},
     {AGXW_G17_PROFILE_J775D_26B123, COUNT(g17_j775d_objects), COUNT(g17_j775d_mappings),
      COUNT(g17_j775d_words), g17_j775d_objects, g17_j775d_words, g17_j775d_mappings},
+    {AGXW_G17_PROFILE_26C62, COUNT(g17c_objects), COUNT(g17c_mappings), COUNT(g17c_words),
+     g17c_objects, g17c_words, g17c_mappings},
+    {AGXW_G17_PROFILE_J700_26C62, COUNT(g17_j700_objects), COUNT(g17_j700_mappings),
+     COUNT(g17_j700_words), g17_j700_objects, g17_j700_words, g17_j700_mappings},
+    {AGXW_G17_PROFILE_J704_26C62, COUNT(g17_j704_objects), COUNT(g17_j704_mappings),
+     COUNT(g17_j704_words), g17_j704_objects, g17_j704_words, g17_j704_mappings},
+    {AGXW_G17_PROFILE_J714_26C62, COUNT(g17_j714_objects), COUNT(g17_j714_mappings),
+     COUNT(g17_j714_words), g17_j714_objects, g17_j714_words, g17_j714_mappings},
+    {AGXW_G17_PROFILE_J716C_26C62, COUNT(g17_j716c_objects), COUNT(g17_j716c_mappings),
+     COUNT(g17_j716c_words), g17_j716c_objects, g17_j716c_words, g17_j716c_mappings},
+    {AGXW_G17_PROFILE_J775D_26C62, COUNT(g17_j775d_objects), COUNT(g17_j775d_mappings),
+     COUNT(g17_j775d_words), g17_j775d_objects, g17_j775d_words, g17_j775d_mappings},
 };
 static const struct g17_plan *plan_for(uint32_t profile)
 {
@@ -192,11 +204,24 @@ int agxw_g17_graph_build(struct agxw_g17_graph *g, const struct agxw_g17_ops *op
         }
         memset(b->cpu, 0, objs[i].bytes);
     }
+    const int is_26c62 = agxw_g17_profile_is_26c62(profile);
+    const int is_m5g = agxw_g17_profile_is_m5_graph(profile);
+    const uint32_t hw_shift_lo = is_m5g ? 0x2720u : 0x2718u;
+    const uint32_t root_ver_delta = is_m5g ? UINT32_C(0x00060000) : UINT32_C(0x00040000);
     for (size_t i = 0; i < plan->word_count; i++)
     {
         const struct g17_word_run *w = &plan->words[i];
+        size_t off = w->offset;
+        uint32_t val = w->value;
+        if (is_26c62)
+        {
+            if (w->object <= 1u && off == 0u)
+                val += root_ver_delta;
+            else if (w->object == 3u && off >= hw_shift_lo && off < 0x2880u)
+                off += 4u;
+        }
         for (uint32_t n = 0; n < w->count; n++)
-            put32(g->buffers[w->object].cpu, w->offset + (size_t)n * 4, w->value);
+            put32(g->buffers[w->object].cpu, off + (size_t)n * 4, val);
     }
     /* Public M5PolicyBindings.boot_timestamp, not a captured boot's value.
      * common26 encodes boot_timestamp 0, as the Linux m5 encoder does. */

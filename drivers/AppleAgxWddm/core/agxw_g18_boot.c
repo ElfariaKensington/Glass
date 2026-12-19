@@ -698,6 +698,12 @@ static int build_and_map_graph(struct agxw_g17_boot *b, struct agxw_g18_boot_sta
     uint8_t *shared_cpu, *priv_cpu, *rc_cpu;
 
     s->is_26a428 = b->config.g18_26a428 ? 1u : 0u;
+    s->is_26c62 =
+        (!s->is_26a428 &&
+         (b->config.fw_v27_3 != 0u ||
+          b->config.regions[AGXW_G17_REGION_DATA_GFX].size == AGXW_G18_DATA_SIZE_GFX_26C62))
+            ? 1u
+            : 0u;
     s->layout = s->is_26a428 ? &g18_layout_26a428 : &g18_layout_26b123;
     runs = s->is_26a428 ? g18_26a428_words : g18_26b123_words;
     run_count = s->is_26a428 ? (sizeof(g18_26a428_words) / sizeof(g18_26a428_words[0]))
@@ -713,13 +719,21 @@ static int build_and_map_graph(struct agxw_g17_boot *b, struct agxw_g18_boot_sta
         memset(s->objects[i].cpu, 0, (size_t)pages * PAGE_BYTES);
     }
 
-    /* Apply generated InitData word runs. */
+    /* Apply generated InitData word runs. For macOS 27.3 (26C60/26C62,
+     * RTKit-3514.60.8), bump ROOT ver_info (+0x40000: 0x83a004c0 -> 0x83a404c0)
+     * and shift HwDataA fields >= 0x2718 by +4 bytes for the forced-idle timeout slot. */
     for (size_t i = 0; i < run_count; i++) {
         uint32_t obj = runs[i].object;
         uint32_t off = runs[i].offset;
         uint32_t cnt = runs[i].count;
         uint32_t val = runs[i].value;
         uint8_t *dst;
+        if (s->is_26c62 != 0u) {
+            if (obj <= 1u && off == 0u)
+                val += UINT32_C(0x00040000);
+            else if (obj == AGXW_G18_OBJ_SHARED && off >= 0x2718u && off < 0x2880u)
+                off += 4u;
+        }
         if (obj >= AGXW_G18_OBJECT_COUNT ||
             (uint64_t)off + (uint64_t)cnt * 4u > g18_objects[obj].size)
             return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 0x10000u | (uint64_t)i);
@@ -737,10 +751,13 @@ static int build_and_map_graph(struct agxw_g17_boot *b, struct agxw_g18_boot_sta
     b->trace.timestamp = now_ticks(b);
     st64(shared_cpu, s->layout->shared_boot_ts, b->trace.timestamp);
 
-    /* 2. Firmware owns KSMFE queue setup (hwdata +0x2724: 1 -> 0). */
-    if (ld32(shared_cpu, 0x2724u) != 1u)
-        return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 0x2724u);
-    st32(shared_cpu, 0x2724u, 0u);
+    /* 2. Firmware owns KSMFE queue setup (hwdata +0x2724 on 27.2, +0x2728 on 27.3: 1 -> 0). */
+    {
+        const size_t ksmfe_off = s->is_26c62 != 0u ? 0x2728u : 0x2724u;
+        if (ld32(shared_cpu, ksmfe_off) != 1u)
+            return fail(b, AGXW_G17_BOOT_ERR_GRAPH, ksmfe_off);
+        st32(shared_cpu, ksmfe_off, 0u);
+    }
 
     /* 3. GFX status_a[0] trace mask: 3 (or 0x203 with recovery stall trace). */
     st32(priv_cpu, s->layout->priv_status_a[0],

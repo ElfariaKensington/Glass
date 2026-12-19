@@ -4422,6 +4422,10 @@ typedef struct _AGXW_ADAPTER {
     /* Unified ACPI HWID-selected profile ID (AGXW_PROFILE_*, appended at tail;
      * 0 when non-unified or legacy J813 fallback; all earlier offsets frozen). */
     uint32_t UnifiedProfileId;
+    /* DeviceLock-owned count of live shadow/primary UAT leaf PTEs mapped in
+     * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
+     * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
+    ULONG UnattributedShadowUatLeaves;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -4513,6 +4517,8 @@ BOOLEAN AgxwPrimaryWritesIsPublished(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set);
+VOID AgxwPrimaryWritesReleaseAfterDrainedRecoveryLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -4989,6 +4995,22 @@ typedef struct _AGXW_DEVICE {
     BOOLEAN SystemDevice;
     BOOLEAN GdiDevice;
     PAGXW_USER_UAT_STATE UserUatState;
+    /* Per-VM direct-only read/write-range 512-set x 2-way hash cache for
+     * AgxwPrimaryWritesAcquireLocked (DeviceLock held). Keyed on
+     * (UatMutationGeneration, VmUatGen, AllocationShadowLookupGeneration) with
+     * O(1) DirectReadRangeCacheEpoch invalidation. Each valid entry proves
+     * [StartVa, EndVa) contains zero shadow, primary, or DirectScanout leaves
+     * under the current UAT and shadow generations. */
+    uint64_t DirectReadRangeCacheUatGen;
+    uint64_t DirectReadRangeCacheShadowGen;
+    uint32_t DirectReadRangeCacheEpoch;
+    uint32_t DirectReadRangeCacheVictim;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+        uint32_t Epoch;
+        BOOLEAN Writable;
+    } DirectReadRangeCache[512][2];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -5083,6 +5105,13 @@ typedef struct _AGXW_PROCESS {
      * changed after its first accepted G17 submit (walked); its submits are
      * refused by the mark, and each refusal counted. */
     BOOLEAN WalkedChangeMarked;
+    /* DeviceLock-owned counts of live shadow/primary UAT leaf PTEs mapped in
+     * this process's hardware page-table twins. When UnattributedShadowUatLeaves
+     * is 0, NonPrimaryShadowUatLeafCount == 0 proves this process has zero
+     * non-primary UMA shadow slabs mapped, and ShadowUatLeafCount == 0 proves
+     * it has neither shadow slabs nor primary/DirectScanout leaves mapped. */
+    ULONG ShadowUatLeafCount;
+    ULONG NonPrimaryShadowUatLeafCount;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -5300,6 +5329,12 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+#if APPLE_DISPLAY_DIRECT_SESSION
+/* After a successful AgxwG17BootSession: returns enum asi_dcp_proto_override
+ * corresponding to the booted macOS GPU firmware (V27_3 on 26C60/26C62, V27_2
+ * on T8142 26B123, or NONE to keep the board default). */
+uint32_t AgxwG17GetDetectedDcpProtoOverride(PAGXW_ADAPTER Adapter);
+#endif
 /* After a successful AgxwG17BootSession: build GET_PARAMS from the measured
  * identity and publish the matching adapter identity. A refusal leaves
  * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */
@@ -5411,6 +5446,10 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
+ * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
@@ -5614,8 +5653,10 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
  * timeout or urgent journal/persist flush) is actually due. */
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderIsDisplayOff(_In_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderSetDisplayOff(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN DisplayOff);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5736,6 +5777,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
+VOID AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -6031,11 +6073,18 @@ ULONG AgxwFramesSortUnique(
     _In_ ULONG Count);
 VOID AgxwShadowUatLeafRefIncLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE OwnerProcess,
     _In_ uint64_t Pte);
 VOID AgxwShadowUatLeafRefDecDeferredLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE OwnerProcess,
     _In_ uint64_t Pte,
     _Inout_ PVOID *DeferredHead);
+VOID AgxwShadowUatLeafTransferOwnerLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE OldOwner,
+    _In_opt_ HANDLE NewOwner,
+    _In_ const AGXW_PAGE_TABLE_SHADOW *Shadow);
 VOID AgxwShadowReleaseDeferredListLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ PVOID DeferredHead,

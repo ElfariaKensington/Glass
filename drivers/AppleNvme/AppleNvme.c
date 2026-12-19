@@ -3664,6 +3664,89 @@ StopHardware(
 }
 
 static BOOLEAN
+QuiesceForHibernate(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    int status;
+
+    if (!Adapter->HardwareReady)
+        return TRUE;
+
+    DrainAsyncIo(Adapter, TRUE);
+    if (!Adapter->ScsiPolicy.read_only)
+        (void)ntasi_ans_block_flush(&Adapter->BlockDevice);
+
+    if (Adapter->Controller.enabled) {
+        status = ntasi_ans_controller_stop(&Adapter->Controller);
+        if (status != NTASI_ANS_CONTROLLER_OK) {
+            ANS_LOG("hibernate quiesce: ANS stop failed (%d)\n", status);
+            return FALSE;
+        }
+    }
+
+    /* Leave RTKit, ASC run bit, and SART grants live so StorPort's HIBER dump
+     * copy can warm-adopt the coprocessor and write hiberfil.sys. */
+    Adapter->HardwareReady = FALSE;
+    Adapter->HibernateQuiesced = TRUE;
+    Adapter->HibernateQuiesceCount++;
+    Adapter->Stopping = FALSE;
+    KeMemoryBarrier();
+    ANS_LOG("hibernate quiesce: NVMe front-end stopped; RTKit/ASC/SART kept live\n");
+    return TRUE;
+}
+
+static BOOLEAN
+RestartAfterPowerDown(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    BOOLEAN cpuRunning = (Adapter->Asc.ops.cpu_read32 != NULL &&
+                          ntasi_asc_cpu_running(&Adapter->Asc)) ? TRUE : FALSE;
+    BOOLEAN bootOk = (NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS) ==
+                          NTASI_ANS_BOOT_STATUS_OK) ? TRUE : FALSE;
+    BOOLEAN ownGrantArmed = FALSE;
+    enum ntasi_apple_nvme_power_up_action action;
+
+    if (Adapter->Sart.ops.read32 != NULL && Adapter->Pool.PhysicalBase != 0 &&
+        Adapter->Pool.Size != 0) {
+        ownGrantArmed = DumpRegionAlreadyPermitted(Adapter);
+    }
+
+    action = ntasi_apple_nvme_power_up_action(
+        Adapter->HibernateQuiesced != FALSE,
+        cpuRunning != FALSE, bootOk != FALSE, ownGrantArmed != FALSE);
+
+    Adapter->HibernateQuiesced = FALSE;
+    Adapter->Stopping = FALSE;
+    Adapter->Fatal = FALSE;
+
+    if (action == NTASI_APPLE_NVME_POWER_UP_RESTART_IN_PLACE &&
+        Adapter->NvmeHw != NULL && Adapter->Controller.ops.read32 != NULL) {
+        int status;
+        ANS_LOG("D0 resume: aborted hibernate detected; restarting NVMe in place\n");
+        status = ntasi_ans_controller_start_variant(
+            &Adapter->Controller, &Adapter->Controller.ops, Adapter->NvmeHw,
+            Adapter, Adapter->NvmeHw->max_queue_depth, APPLE_NVME_POLL_LIMIT,
+            &Adapter->AdminMemory, &Adapter->IoMemory);
+        if (status == NTASI_ANS_CONTROLLER_OK) {
+            Adapter->HardwareReady = TRUE;
+            Adapter->HibernateRestartInPlaceCount++;
+            if (!Adapter->CrashDumpMode && Adapter->AsyncSlotCount > 0) {
+                KeMemoryBarrier();
+                InterlockedExchange(&Adapter->AsyncIoActive, 1);
+            }
+            return TRUE;
+        }
+        ANS_LOG("D0 resume: in-place restart failed (%d); falling back to StartHardware\n",
+                status);
+    }
+
+    Adapter->HibernateFullStartCount++;
+    return StartHardware(Adapter);
+}
+
+static BOOLEAN
 MapResources(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _Inout_ PPORT_CONFIGURATION_INFORMATION ConfigInfo
@@ -3904,11 +3987,13 @@ MapResources(
     } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6030_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                   NTASI_ANS_T8122_ASC_BASE ||
+               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6031_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T8103_ASC_BASE) {
         Adapter->NvmeHw = &ntasi_ans_hw_t603x;
-        ANS_LOG("_CRS: T8103/T6030/T6031/T6034 ANS base detected; selected "
+        ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
                 "no-+0x24008 UNKNOWN_CTRL register contract\n");
     }
     if (!Adapter->CrashDumpMode) {
@@ -4431,8 +4516,10 @@ AppleNvmeHwFindAdapter(
     STOR_PHYSICAL_ADDRESS physical;
     ULONG contiguousLength;
     UCHAR dumpMode;
+    enum ntasi_apple_nvme_dump_class dumpClass;
     BOOLEAN crashDumpMode;
     BOOLEAN markDumpMemoryMode;
+    BOOLEAN argumentHiberOptIn;
     int policyStatus;
 
     UNREFERENCED_PARAMETER(HwContext);
@@ -4441,12 +4528,22 @@ AppleNvmeHwFindAdapter(
     if (ConfigInfo == NULL)
         return SP_RETURN_BAD_CONFIG;
     dumpMode = ConfigInfo->DumpMode;
-    crashDumpMode = (BOOLEAN)(dumpMode == DUMP_MODE_CRASH ||
+    dumpClass = ntasi_apple_nvme_dump_classify(dumpMode);
+    /*
+     * CrashDumpMode means "polled dump-port I/O": the crash copy, and with the
+     * hiber=1 opt-in the hibernate (HIBER) and resume (RESUME) copies, which
+     * StorPort runs under the same rules.  DumpMode keeps the real mode so the
+     * logs and the hibernate gates below can tell them apart.
+     */
+    crashDumpMode = (BOOLEAN)(dumpClass == NTASI_APPLE_NVME_DUMP_CLASS_IO ||
         (dumpMode == 0 && ArgumentContains(ArgumentString, "dump=1")));
     markDumpMemoryMode = (BOOLEAN)(dumpMode == DUMP_MODE_MARK_MEMORY);
+    argumentHiberOptIn = ntasi_apple_nvme_hiber_opt_in(ArgumentString) ?
+                         TRUE : FALSE;
     RtlZeroMemory(adapter, sizeof(*adapter));
     adapter->CrashDumpMode = crashDumpMode;
-    adapter->DumpMode = crashDumpMode ? DUMP_MODE_CRASH : dumpMode;
+    adapter->DumpMode = (dumpMode == 0 && crashDumpMode) ? DUMP_MODE_CRASH :
+                                                           dumpMode;
     InitStartTelemetry(adapter);
     /*
      * Recorded before the first gate, so a HwFindAdapter refusal still says
@@ -4458,14 +4555,15 @@ AppleNvmeHwFindAdapter(
     adapter->StartTelemetry.access_range_count =
         ConfigInfo->NumberOfAccessRanges;
     ANS_LOG("HwFindAdapter: entry DriverParameter=\"%s\" ranges=%lu "
-            "dump-mode=%u\n",
+            "dump-mode=%u(%s) dump-data=%p\n",
             ArgumentString != NULL ? ArgumentString : "(null)",
-            ConfigInfo->NumberOfAccessRanges, adapter->DumpMode);
-    if (dumpMode != 0 && dumpMode != DUMP_MODE_CRASH &&
-        dumpMode != DUMP_MODE_MARK_MEMORY) {
-        ANS_LOG("FATAL unsupported StorPort dump mode %u (crash mode %u and "
-                "its memory-marking pass are supported)\n", dumpMode,
-                (UCHAR)DUMP_MODE_CRASH);
+            ConfigInfo->NumberOfAccessRanges, adapter->DumpMode,
+            ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
+            ConfigInfo->MiniportDumpData);
+    if (dumpClass == NTASI_APPLE_NVME_DUMP_CLASS_UNSUPPORTED) {
+        ANS_LOG("FATAL unsupported StorPort dump mode %u (crash, hiber, "
+                "resume and the memory-marking pass are supported)\n",
+                dumpMode);
         return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
     }
     if (markDumpMemoryMode) {
@@ -4502,6 +4600,48 @@ AppleNvmeHwFindAdapter(
         ANS_LOG("FATAL read-only policy rejected DriverParameter: %d\n",
                 policyStatus);
         return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+    }
+    if (crashDumpMode) {
+        const struct ntasi_apple_nvme_dump_context *context =
+            (const struct ntasi_apple_nvme_dump_context *)
+                ConfigInfo->MiniportDumpData;
+        struct ntasi_apple_nvme_scsi_policy argumentPolicy = adapter->ScsiPolicy;
+        enum ntasi_apple_nvme_dump_fence_source fenceSource;
+        bool hiberOptIn = false;
+
+        if (context != NULL && !ntasi_apple_nvme_dump_context_valid(context)) {
+            ANS_LOG("dump data at %p is not an AppleNvme dump context; "
+                    "ignored\n", (PVOID)context);
+            context = NULL;
+        }
+        policyStatus = ntasi_apple_nvme_dump_policy_select(
+            adapter->DumpMode, &argumentPolicy, argumentHiberOptIn != FALSE,
+            context, &adapter->ScsiPolicy, &fenceSource, &hiberOptIn);
+        adapter->HiberOptIn = hiberOptIn ? TRUE : FALSE;
+        adapter->DumpFenceSource = (UCHAR)fenceSource;
+        ANS_LOG("dump %s: fence-source=%s write-ranges=%lu read-ranges=%lu "
+                "readonly=%u hiber-opt-in=%u status=%d\n",
+                ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
+                fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_ARGUMENTS ?
+                    "arguments" :
+                    (fenceSource == NTASI_APPLE_NVME_DUMP_FENCE_CONTEXT ?
+                         "live-context" : "none"),
+                (ULONG)adapter->ScsiPolicy.write_range_count,
+                (ULONG)adapter->ScsiPolicy.read_range_count,
+                adapter->ScsiPolicy.read_only ? 1u : 0u,
+                adapter->HiberOptIn ? 1u : 0u, policyStatus);
+        if (policyStatus != NTASI_APPLE_NVME_DUMP_POLICY_OK) {
+            ANS_LOG("FATAL %s dump copy refused: %s\n",
+                    ntasi_apple_nvme_dump_mode_name(adapter->DumpMode),
+                    policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NOT_OPTED_IN ?
+                        "hibernation is not opted in (DriverParameter hiber=1)" :
+                        (policyStatus == NTASI_APPLE_NVME_DUMP_POLICY_ERR_NO_FENCE ?
+                             "no write_ranges fence reached the dump copy" :
+                             "bad arguments"));
+            return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+        }
+    } else {
+        adapter->HiberOptIn = argumentHiberOptIn;
     }
     adapter->Profile = ParseProfile(ArgumentString);
     if (adapter->Profile == AppleNvmeProfileInvalid && crashDumpMode)
@@ -4593,6 +4733,24 @@ AppleNvmeHwFindAdapter(
     } else {
         /* Reserve this now; crash StorPort returns it as DumpRegion later. */
         ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;
+        /*
+         * Hand the LBA fence and the opt-in to the hiber/resume copies.  They
+         * run above PASSIVE_LEVEL and cannot read the registry, and nothing
+         * guarantees StorPort gives them this DriverParameter.  The context
+         * lives in the device extension, which outlives every dump copy.
+         * Without the opt-in nothing is published and crash dumps stay
+         * exactly as before.
+         */
+        if (adapter->HiberOptIn) {
+            ntasi_apple_nvme_dump_context_seal(&adapter->DumpContext,
+                                               &adapter->ScsiPolicy, true);
+            ConfigInfo->MiniportDumpData = &adapter->DumpContext;
+            ANS_LOG("hibernate opt-in: dump context published at %p "
+                    "(write-ranges=%lu read-ranges=%lu)\n",
+                    (PVOID)&adapter->DumpContext,
+                    (ULONG)adapter->ScsiPolicy.write_range_count,
+                    (ULONG)adapter->ScsiPolicy.read_range_count);
+        }
         adapter->Pool.Base = StorPortGetUncachedExtension(
             adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE);
         adapter->Pool.Size = APPLE_NVME_DMA_POOL_SIZE;
@@ -5236,6 +5394,14 @@ ExecuteOrSubmitIo(
         return TRUE;
     }
 
+    /*
+     * In CrashDumpMode (CRASH / HIBER / RESUME), host SG pages are arbitrary
+     * physical RAM outside SART's allow-list. Always bounce through the
+     * SART-admitted DumpRegion DMA buffer in Adapter->Pool.
+     */
+    if (Adapter->CrashDumpMode)
+        goto Bounce;
+
     sg = StorPortGetScatterGatherList(Adapter, Srb);
     if (sg == NULL || sg->NumberOfElements == 0 ||
         sg->NumberOfElements > APPLE_NVME_MAX_BREAKS)
@@ -5385,6 +5551,13 @@ ProcessScsi(
     }
 
     if (ParseReadWrite(Srb->Cdb, &lba, &blocks, &write, &fua)) {
+        if (!ntasi_apple_nvme_scsi_policy_io_allowed(
+                &Adapter->ScsiPolicy, write ? true : false, lba, blocks,
+                Adapter->BlockDevice.media.block_count)) {
+            SetSense(Srb, APPLE_NVME_SENSE_DATA_PROTECT,
+                     APPLE_NVME_ASC_WRITE_PROTECTED);
+            return TRUE;
+        }
         return ExecuteOrSubmitIo(Adapter, Srb, lba, blocks, write, fua);
     }
 
@@ -5734,16 +5907,29 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
         if (power->DevicePowerState == StorPowerDeviceD0) {
             if (!adapter->HardwareReady && adapter->DumpMode == 0)
-                adapter->HardwareReady = StartHardware(adapter);
+                adapter->HardwareReady = RestartAfterPowerDown(adapter);
             power->SrbStatus = adapter->HardwareReady ? SRB_STATUS_SUCCESS :
                                                         SRB_STATUS_ERROR;
         } else if (power->DevicePowerState == StorPowerDeviceD1 ||
                    power->DevicePowerState == StorPowerDeviceD2 ||
                    power->DevicePowerState == StorPowerDeviceD3) {
-            power->SrbStatus = adapter->CrashDumpMode ||
-                               !adapter->HardwareReady ||
-                               StopHardware(adapter) ? SRB_STATUS_SUCCESS :
-                                                       SRB_STATUS_ERROR;
+            enum ntasi_apple_nvme_power_down_action downAction =
+                ntasi_apple_nvme_power_down_action(
+                    adapter->HiberOptIn != FALSE,
+                    power->PowerAction == StorPowerActionHibernate,
+                    adapter->CrashDumpMode != FALSE,
+                    adapter->HardwareReady != FALSE);
+            if (downAction == NTASI_APPLE_NVME_POWER_DOWN_NONE) {
+                power->SrbStatus = SRB_STATUS_SUCCESS;
+            } else if (downAction == NTASI_APPLE_NVME_POWER_DOWN_HIBERNATE_QUIESCE) {
+                power->SrbStatus = QuiesceForHibernate(adapter)
+                                       ? SRB_STATUS_SUCCESS
+                                       : SRB_STATUS_ERROR;
+            } else {
+                power->SrbStatus = StopHardware(adapter)
+                                       ? SRB_STATUS_SUCCESS
+                                       : SRB_STATUS_ERROR;
+            }
         } else {
             power->SrbStatus = SRB_STATUS_SUCCESS;
         }
@@ -5786,6 +5972,13 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 pausedAsync = TRUE;
             }
             status = ntasi_ans_block_flush(&adapter->BlockDevice);
+            if (adapter->CrashDumpMode &&
+                adapter->DumpMode == NTASI_APPLE_NVME_DUMP_MODE_HIBER &&
+                adapter->Controller.enabled) {
+                /* Commit hiberfil.sys and stop NVMe front-end cleanly before power-off. */
+                (void)ntasi_ans_controller_stop(&adapter->Controller);
+                adapter->HardwareReady = FALSE;
+            }
             if (pausedAsync && !adapter->Stopping && !adapter->Fatal &&
                 adapter->HardwareReady) {
                 KeMemoryBarrier();
@@ -5910,8 +6103,8 @@ AppleNvmeHwAdapterControl(
     case ScsiRestartAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
-        return StartHardware(adapter) ? ScsiAdapterControlSuccess :
-                                        ScsiAdapterControlUnsuccessful;
+        return RestartAfterPowerDown(adapter) ? ScsiAdapterControlSuccess :
+                                                ScsiAdapterControlUnsuccessful;
     default:
         return ScsiAdapterControlUnsuccessful;
     }

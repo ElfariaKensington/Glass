@@ -176,9 +176,12 @@ struct g15_iomap_desc {
     uint64_t tag;
 };
 
-/* 22 verified T6031 G15C 26B123 IO-map slots. */
+/* 25 verified T6031 G15C 26B123 IO-map slots (matches Linux G15C_LOADERS / MMIO_G15C_WINS,
+ * including Slot 1 TempSensors, Slot 3 8-bank MCC +0x2000000, and Slot 44 Metrology). */
 static const struct g15_iomap_desc g15_iomaps[] = {
     {0u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x292414000), 0u},        /* GPCAICSWInt */
+    {1u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x290444000), 0u},        /* TempSensors */
+    {3u,  2u, 0xc0000u, 0x18000u, UINT64_C(0x2201c4000), 0u},        /* 8-bank MCC (+0x2000000) */
     {4u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x29244c000), 0u},        /* AICBankedRegisters */
     {9u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x2903d0000), 0u},        /* PushTelemetryDashboard */
     {10u, 0u, 0x4000u,  0x4000u,  UINT64_C(0x2903c0000), 0u},        /* PushTelemetryDashboardRead */
@@ -198,6 +201,7 @@ static const struct g15_iomap_desc g15_iomaps[] = {
     {39u, 2u, 0x4000u,  0x200u,   UINT64_C(0x408d4c000), 0xd4c000u}, /* FenderRegsPRC */
     {40u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e00000), 0xe00000u}, /* FenderRegsDFenderMGPUCfg RW */
     {42u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e40000), 0xe40000u}, /* FenderRegsDFenderCSCfg */
+    {44u, 2u, 0x8000u,  0x8000u,  UINT64_C(0x408e08000), 0u},        /* MetrologySensors */
     {45u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x408e1c000), 0xe1c000u}, /* GFXCLKGENMGPU */
     {48u, 2u, 0x4000u,  0x50u,    UINT64_C(0x408e60000), 0xe60000u}, /* FenderRegsAFRNIA */
 };
@@ -307,13 +311,17 @@ static const struct agxw_g15_chip_spec g15_spec_t6031 = {
     .min_text_size = AGXW_G15C_TEXT_SIZE,
     .min_data_size = AGXW_G15C_DATA_SIZE,
     .root_magic = ROOT_MAGIC_G15C_26B123,
-    .empty_loader_modes = 0u,
+    .empty_loader_modes = (UINT64_C(1) << 2) | (UINT64_C(0xf) << 5) |
+                          (UINT64_C(1) << 20) | (UINT64_C(7) << 25) |
+                          (UINT64_C(1) << 32) | (UINT64_C(1) << 35) |
+                          (UINT64_C(1) << 43) | (UINT64_C(3) << 46) |
+                          (UINT64_C(0xf) << 52) | (UINT64_C(1) << 58),
     .globals_size = 0x1260u,
     .main_size = 0x2790u,
     .power_perf_size = 0x9c68u,
     .globals_soft_fault_off = 0x1235u,
     .globals_cmd_sub_off = 0x74u,
-    .globals_extra_off = 0u,
+    .globals_extra_off = 0x1239u,
     .power_temp_ptr_off = 0x4bb0u,
     .power_state_bound_off = 0u,
     .main_core_slots = 0u,
@@ -401,7 +409,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .power_perf_size = 0x9c68u,
     .globals_soft_fault_off = 0x0e2du,
     .globals_cmd_sub_off = 0x74u,
-    .globals_extra_off = 0u,
+    .globals_extra_off = 0x0e31u,
     .power_temp_ptr_off = 0x3b98u,
     .power_state_bound_off = 0u,
     .main_core_slots = 0u,
@@ -1429,11 +1437,25 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
                            const uint64_t *iomap_vas)
 {
     const struct agxw_g15_chip_spec *chip = s->chip;
+    const uint32_t is_27_3 =
+        (b->config.fw_v27_3 != 0u) ||
+        (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu, b->config.g15c_text.size) != 0u);
+    const size_t s273 = is_27_3 != 0u ? 4u : 0u;
 
     /* 1. ROOT (0xc8 bytes) */
     {
         uint8_t *root = (uint8_t *)s->init[AGXW_G15_ID_ROOT].buf.cpu;
-        put64u(root, 0x00u, chip->root_magic);
+        uint64_t root_magic = chip->root_magic;
+        if (is_27_3 != 0u)
+        {
+            /* macOS 27.3 (26C60/26C62, RTKit-3514.60.8):
+             * G16G (0x0c8a836f039204b8) -> 0x0c8a836f039804b8 (+0x60000);
+             * G15C/G15S/G15G -> +0x40000 (0x049a / 0x0398). */
+            root_magic += (root_magic == UINT64_C(0x0c8a836f039204b8))
+                              ? UINT64_C(0x0000000000060000)
+                              : UINT64_C(0x0000000000040000);
+        }
+        put64u(root, 0x00u, root_magic);
         put64u(root, 0x08u, s->init[AGXW_G15_ID_BRN].va);
         put64u(root, 0x18u, s->init[AGXW_G15_ID_RUNTIME].va);
         put64u(root, 0x20u, s->init[AGXW_G15_ID_GLOBALS].va);
@@ -1534,14 +1556,15 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x09cu, top100);
             s->pstate_cap = top100;
             put32u(g, 0x7f0u, 1u);
-            /* Raise 3D (DM1, 0x99c) and TA (DM0, 0x9a0) progress_check_interval on G15S
-             * (14-core GPU) from 40 ms / 10 ms (80 ms / 20 ms 2-tick kill) to 1500 ms /
-             * 1000 ms (3.0 s / 2.0 s 2-tick kill) so heavy CAD / SolidWorks assemblies
-             * are not prematurely killed by TimeoutMsg (0x70/0x71) while genuine hangs
-             * still trigger Phase 1 in-place recovery well inside 17.6 s 0x9d0/0x9dc
-             * and 30 s NEXT_RENDER_TIMEOUT_US. */
-            put32u(g, 0x99cu, is_g15s ? 1500u : 40u);
-            put32u(g, 0x9a0u, is_g15s ? 1000u : 10u);
+            /* Raise 3D (DM1, 0x99c) and TA (DM0, 0x9a0) progress_check_interval on both
+             * G15C and G15S from 40 ms / 10 ms (80 ms / 20 ms 2-tick kill) to 1500 ms /
+             * 1000 ms (3.0 s / 2.0 s 2-tick kill) so heavy ray-traced / CAD frames
+             * (e.g. GTA VI 640x368 RT/volumetric passes ~81-87 ms and 768x768 shadow TA
+             * passes ~22 ms) are not prematurely killed by TimeoutMsg (0x70/0x71) while
+             * genuine hangs still trigger Phase 1 in-place recovery well inside 17.6 s
+             * 0x9d0/0x9dc and 30 s NEXT_RENDER_TIMEOUT_US. */
+            put32u(g, 0x99cu, 1500u);
+            put32u(g, 0x9a0u, 1000u);
             /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
              * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
              * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
@@ -1562,8 +1585,11 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x9d0u, 4400u);
             put32u(g, 0x9dcu, 4400u);
             /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
-            /* Unaligned soft-fault word: G15C at +0x1235, G15S at +0x0e2d. */
-            put32u(g, is_g15s ? 0x0e2du : 0x1235u, 3u);
+            /* Unaligned soft-fault word (+0x1235 / +0x0e2d = 3) and companion policy word
+             * (+0x1239 / +0x0e31 = 1), matching Linux g16/fw/initdata.rs:499,535. */
+            put32u(g, chip->globals_soft_fault_off, 3u);
+            if (chip->globals_extra_off != 0u)
+                put32u(g, chip->globals_extra_off, 1u);
         }
 
         /* 5. MAIN (0x2790 bytes; HwData + 60-slot IO map + J516c/J514s DVFS/CS/AFR) */
@@ -1571,7 +1597,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             uint8_t *m = (uint8_t *)s->init[AGXW_G15_ID_MAIN].buf.cpu;
             put64u(m, 0x028u, HOST_END); /* timestamp arena / upper bound */
 
-            /* Verified T6031 (22) / T6030 (22 + slot 20 AFR) IO-map slots at +0x640 (stride 0x28). */
+            /* Verified T6031 (25) / T6030 (22 + slot 20 AFR) IO-map slots at +0x640 (stride 0x28). */
             for (size_t i = 0; i < iomap_count; i++)
             {
                 size_t at = 0x640u + (size_t)iomaps[i].slot * 0x28u;
@@ -1581,6 +1607,15 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
                 put32u(m, at + 0x14u, iomaps[i].requested);
                 put64u(m, at + 0x18u, iomaps[i].tag);
                 put32u(m, at + 0x20u, iomaps[i].mode);
+            }
+            for (uint32_t slot = 0u; slot < 60u; slot++)
+            {
+                if ((chip->empty_loader_modes & (UINT64_C(1) << slot)) != 0u)
+                {
+                    size_t at = 0x640u + (size_t)slot * 0x28u;
+                    if (ld64(m, at) == 0u)
+                        put32u(m, at + 0x20u, 2u);
+                }
             }
 
             /* +0xfa0 = 0 (use slot 37 + 0x14000 fallback retention), +0xfa8 = 0x8000 coredump size. */
@@ -1595,8 +1630,20 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(m, 0xff0u, 1u);
             put32u(m, 0xff4u, 8u);     /* power sample period ms */
             put32u(m, 0xffcu, 1u);
-            put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
-            put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+            if (!is_g15s)
+            {
+                /* T6031 G15C power-up topology (Linux G15C_26B123 0xf24/0xf88/0xfc0 + 0x11c):
+                 * 40 cores + 8-MCC bitmask (0xff) matching slot 3's 8 MCC banks. */
+                put64u(m, 0x1040u, UINT64_C(4));
+                put32u(m, 0x10a4u, 40u);
+                put64u(m, 0x10a8u, UINT64_C(0xff));
+                put32u(m, 0x10dcu, 40u);
+            }
+            else
+            {
+                put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
+                put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+            }
             put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
 
             /* Primary DVFS Table A (+0x10e4..+0x1b64, 16 states x 16 lanes). */
@@ -1635,19 +1682,18 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
 
             /* Tail scalars (+0x2660..+0x2786); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
-            put32u(m, 0x2660u, 4u);
+            put32u(m, 0x2660u, is_g15s ? 4u : 5u);
             put32u(m, 0x2664u, 6u);
             put32u(m, 0x2668u, 3u);
             put32u(m, 0x266cu, 7u);
             put32u(m, 0x2670u, 7u);
-            put32u(m, 0x268cu, 1u);
+            put32u(m, 0x268cu, is_g15s ? 1u : 40u);
             put32u(m, 0x26b8u, 1u);
-            /* 26B123 G15C/G15S policy flags (matching Linux g16/fw/initdata.rs G15S_26B123
-             * main_policy: +0x275c=1, +0x2786=1, +0x278a=1). +0x2786 enables hardware
-             * shader-progress sampling during DM2 stall checks; +0x275c copied at 0x32f40. */
-            put32u(m, 0x275cu, 1u);
-            put32u(m, 0x2786u, 1u);
-            put32u(m, 0x278au, 1u);
+            /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
+             * at +0x2720). */
+            put32u(m, 0x275cu + s273, 1u);
+            put32u(m, 0x2786u + s273, 1u);
+            put32u(m, 0x278au + s273, 1u);
         }
 
         /* 6. POWER_PERFORMANCE (0x9c68 bytes; G15C/G15S 26B123 verified layout) */
@@ -1757,8 +1803,8 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x090u, top100);
             put32u(g, 0x09cu, top100);
             s->pstate_cap = top100;
-            put32u(g, 0x99cu, 40u);
-            put32u(g, 0x9a0u, 10u);
+            put32u(g, 0x99cu, 1500u);
+            put32u(g, 0x9a0u, 1000u);
             put32u(g, 0x9a4u, 1500u);
             put32u(g, 0x9bcu, 40u);
             put32u(g, 0x9c0u, 2u);
@@ -1829,13 +1875,13 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
 
             if (chip->is_g15s_main_policy != 0u)
             {
-                put32u(m, 0x275cu, 1u);
-                put32u(m, 0x2786u, 1u);
-                put32u(m, 0x278au, 1u);
+                put32u(m, 0x275cu + s273, 1u);
+                put32u(m, 0x2786u + s273, 1u);
+                put32u(m, 0x278au + s273, 1u);
             }
             else
             {
-                put32u(m, 0x277eu, 1u);
+                put32u(m, 0x277eu + s273, 1u);
             }
         }
 
@@ -2055,9 +2101,14 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     if (iomaps == NULL || iomap_count > 32u)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
 
-    b->attempted = 1u;
-    b->ops = *ops;
-    b->config = *config;
+    {
+        struct agxw_g17_boot_ops saved_ops = *ops;
+        struct agxw_g17_boot_config saved_cfg = *config;
+        memset(b, 0, sizeof(*b));
+        b->attempted = 1u;
+        b->ops = saved_ops;
+        b->config = saved_cfg;
+    }
     b->roles[0].window = AGXW_G17_WINDOW_GFX;
     b->trace.magic = AGXW_G17_TRACE_MAGIC;
     b->trace.version = AGXW_G17_TRACE_VERSION;
@@ -2065,25 +2116,25 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
     /* 1. Admit config, regions, and counter rate. */
     enter(b, AGXW_G17_STAGE_ADMIT);
-    if (ops->read32 == NULL || ops->write32 == NULL || ops->read64 == NULL ||
-        ops->write64 == NULL || ops->sleep_us == NULL || ops->stall_us == NULL ||
-        ops->barrier == NULL || ops->tlbi_all == NULL ||
-        config->graph_ops.allocate == NULL || config->graph_ops.sync == NULL ||
-        config->uat_ops.allocate_page == NULL || config->uat_ops.read64 == NULL ||
-        config->uat_ops.write64 == NULL || config->uat_ops.resolve_page == NULL ||
-        config->lower_root.physical_address == 0u || config->lower_root.cpu_cookie == 0u)
+    if (b->ops.read32 == NULL || b->ops.write32 == NULL || b->ops.read64 == NULL ||
+        b->ops.write64 == NULL || b->ops.sleep_us == NULL || b->ops.stall_us == NULL ||
+        b->ops.barrier == NULL || b->ops.tlbi_all == NULL ||
+        b->config.graph_ops.allocate == NULL || b->config.graph_ops.sync == NULL ||
+        b->config.uat_ops.allocate_page == NULL || b->config.uat_ops.read64 == NULL ||
+        b->config.uat_ops.write64 == NULL || b->config.uat_ops.resolve_page == NULL ||
+        b->config.lower_root.physical_address == 0u || b->config.lower_root.cpu_cookie == 0u)
         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 1u);
 
-    if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_HANDOFF].size < AGXW_G15C_HANDOFF_MIN ||
-        config->regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
-        config->regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
-        config->regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
-        config->regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
-        config->regions[AGXW_G17_REGION_DATA_GFX].size < chip->min_data_size ||
-        config->g15c_text.size < chip->min_text_size)
+    if (b->config.regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_HANDOFF].size < AGXW_G15C_HANDOFF_MIN ||
+        b->config.regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
+        b->config.regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
+        b->config.regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
+        b->config.regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
+        b->config.regions[AGXW_G17_REGION_DATA_GFX].size < chip->min_data_size ||
+        b->config.g15c_text.size < chip->min_text_size)
         return fail(b, AGXW_G17_BOOT_ERR_REGION, 2u);
 
     if ((status = admit_clock(b)) != 0)
@@ -2092,7 +2143,7 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     /* Allocate single-ASC runtime state via graph_ops (zero WDK dependency). */
     memset(&state_buf, 0, sizeof(state_buf));
     uint32_t state_pages = (uint32_t)((sizeof(*s) + PAGE - 1u) / PAGE);
-    if (config->graph_ops.allocate(config->graph_ops.context, 0x100u, state_pages, &state_buf) != 0 ||
+    if (b->config.graph_ops.allocate(b->config.graph_ops.context, 0x100u, state_pages, &state_buf) != 0 ||
         state_buf.cpu == NULL)
         return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 3u);
     s = (struct agxw_g15_boot_state *)state_buf.cpu;
@@ -2232,7 +2283,12 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
         if (i == AGXW_G15_ID_GLOBALS)
             obj_sz = chip->globals_size;
         else if (i == AGXW_G15_ID_MAIN)
-            obj_sz = chip->main_size;
+            obj_sz = chip->main_size +
+                     (((b->config.fw_v27_3 != 0u) ||
+                       (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu,
+                                                  b->config.g15c_text.size) != 0u))
+                          ? 4u
+                          : 0u);
         else if (i == AGXW_G15_ID_POWER_PERFORMANCE)
             obj_sz = chip->power_perf_size;
         if (i == AGXW_G15_ID_UMA)
@@ -2273,23 +2329,27 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     if (status != 0)
         return fail(b, status, 0x81u);
 
-    /* Map all chip IO-map slots into SHARED_L2 (supports 2-bank discontiguous MCC slot 3). */
+    /* Map all chip IO-map slots into SHARED_L2 (supports N-bank discontiguous MCC slot 3:
+     * 2 banks on M3/M4, 8 banks on T6031 M3 Max). */
     enter(b, AGXW_G17_STAGE_GRAPH_BIND);
     for (size_t i = 0; i < iomap_count; i++)
     {
         uint64_t pa_base = iomaps[i].pa & ~(PAGE - 1u);
         uint64_t pa_off = iomaps[i].pa & (PAGE - 1u);
         uint32_t pcls = iomaps[i].mode == 2u ? AGXW_G15_PROT_MMIO_RW : AGXW_G15_PROT_MMIO_RO;
-        if (iomaps[i].length == iomaps[i].requested * 2u &&
+        if (iomaps[i].requested != 0u &&
+            iomaps[i].length > iomaps[i].requested &&
+            (iomaps[i].length % iomaps[i].requested) == 0u &&
             (iomaps[i].requested & (PAGE - 1u)) == 0u)
         {
-            /* 2-bank loader entry (e.g. slot 3 MCC): adjacent VAs, PA stride +0x2000000. */
+            /* Multi-bank loader entry (e.g. slot 3 MCC): adjacent VAs, PA stride +0x2000000. */
+            uint32_t nbanks = iomaps[i].length / iomaps[i].requested;
             uint64_t bank_span = (pa_off + iomaps[i].requested + PAGE - 1u) & ~(PAGE - 1u);
             uint32_t bank_pages = (uint32_t)(bank_span / PAGE);
-            uint64_t va = agxw_g15_boot_reserve_fw_va(s, bank_span * 2u);
+            uint64_t va = agxw_g15_boot_reserve_fw_va(s, bank_span * (uint64_t)nbanks);
             if (va == 0u)
                 return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x100u + i);
-            for (uint32_t bank = 0u; bank < 2u; bank++)
+            for (uint32_t bank = 0u; bank < nbanks; bank++)
             {
                 status = agxw_g15_boot_map_fw(b, va + (uint64_t)bank * iomaps[i].requested,
                                               pa_base + (uint64_t)bank * UINT64_C(0x2000000),
@@ -2667,6 +2727,58 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     return AGXW_G17_BOOT_OK;
 }
 
+/*
+ * Detect cold power loss (S4 hibernate / full GPU power gate) on single-ASC
+ * G15C/G15S/G15G/G16G SoCs (T6031, T6030, T8122, T8132).
+ *
+ * CRITICAL: Must NOT dereference b->g15 because AgxwG17SessionColdRestartLocked
+ * releases held allocations (including b->g15) before agxw_g17_boot_run_cold()
+ * calls agxw_g17_boot_power_lost() a second time. Derive chip PMGR offsets
+ * directly from b->config.chip_id.
+ */
+uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b)
+{
+    const struct agxw_g17_memory_region *g;
+    const struct agxw_g15_chip_spec *chip;
+    uint32_t chip_id;
+    uint32_t ps;
+    uint32_t asc_ctrl;
+
+    if (b == NULL || b->config.is_g15c == 0u)
+        return AGXW_G17_POWER_KEPT;
+    if (!b->attempted || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_POWER_KEPT;
+    g = b->config.regions;
+    if (g[AGXW_G17_REGION_HANDOFF].cpu == NULL || g[AGXW_G17_REGION_TTBS].cpu == NULL)
+        return AGXW_G17_POWER_KEPT;
+
+    /* Memory checks first (zero MMIO reads on cold S4 image restore). */
+    if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, HANDOFF_MAGIC_AP) != PPL_MAGIC_27_2 ||
+        ld64(g[AGXW_G17_REGION_HANDOFF].cpu, HANDOFF_MAGIC_FW) != PPL_MAGIC_27_2)
+        return AGXW_G17_POWER_LOST_HANDOFF;
+    if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0x00u) != ((b->trace.lower_root & PA_MASK) | TTB_VALID) ||
+        ld64(g[AGXW_G17_REGION_TTBS].cpu, 0x08u) != ((b->trace.upper_root & PA_MASK) | TTB_VALID))
+        return AGXW_G17_POWER_LOST_ROOT;
+
+    chip_id = b->config.chip_id;
+    if (chip_id == 0u && b->config.is_g15c == 2u)
+        chip_id = 0x6030u;
+    chip = agxw_g15_chip_lookup(chip_id);
+    if (chip == NULL || b->ops.read32 == NULL)
+        return AGXW_G17_POWER_KEPT;
+
+    /* Check PMGR GFX power state before touching ASC registers. */
+    ps = hw_r32(b, AGXW_G17_WINDOW_SGX, chip->pmgr_gfx);
+    if (((ps >> PMGR_ACTUAL_SHIFT) & PMGR_TARGET_MASK) != PMGR_PS_ACTIVE)
+        return AGXW_G17_POWER_LOST_DOMAIN;
+
+    asc_ctrl = hw_r32(b, AGXW_G17_WINDOW_GFX, ASC_CPU_CONTROL);
+    if ((asc_ctrl & ASC_RUN_BIT) == 0u)
+        return AGXW_G17_POWER_LOST_CPU;
+
+    return AGXW_G17_POWER_KEPT;
+}
+
 /* ---- Runtime Polling, Submit Channels, Contexts, Effort, Telemetry ----------------- */
 
 int agxw_g15_boot_halted(struct agxw_g17_boot *b)
@@ -2877,6 +2989,23 @@ int agxw_g15_boot_recover(struct agxw_g17_boot *b, int has_inflight,
     }
 }
 
+int agxw_g15_boot_poll_events(struct agxw_g17_boot *b)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    int st;
+    if (b == NULL || s == NULL || !b->running || b->faulted)
+        return AGXW_G17_BOOT_ERR_STATE;
+    st = pump_mailbox(b, s, 0);
+    if (st != 0)
+        return st;
+    st = drain_event_ring(b, s);
+    if (st != 0)
+        return st;
+    if (agxw_g15_boot_halted(b))
+        return AGXW_G17_BOOT_ERR_REPORT;
+    return 0;
+}
+
 int agxw_g15_boot_poll(struct agxw_g17_boot *b)
 {
     struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
@@ -2977,8 +3106,8 @@ int agxw_g15_boot_channel_passed(const struct agxw_g17_boot *b, uint32_t channel
     return dh <= dc && dc <= dt;
 }
 
-int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
-                                 uint32_t kind, uint16_t head, uint8_t event)
+int agxw_g15_boot_enqueue_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
+                                  uint32_t kind, uint16_t head, uint8_t event)
 {
     struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
     if (b == NULL || s == NULL || !b->running || b->faulted || channel >= 3u)
@@ -3021,8 +3150,24 @@ int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint
         st32(st, STATE_WRITE, next);
     barrier(b);
     s->ch_producer[channel] = next;
+    return 0;
+}
 
+int agxw_g15_boot_ring_doorbell(struct agxw_g17_boot *b, uint32_t channel)
+{
+    struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (b == NULL || s == NULL || !b->running || b->faulted || channel >= 3u)
+        return AGXW_G17_BOOT_ERR_STATE;
     return tx_send(b, EP_DOORBELL, AGXW_G15_DOORBELL_BASE | (uint64_t)channel, WAIT_TX_RUN_US);
+}
+
+int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
+                                 uint32_t kind, uint16_t head, uint8_t event)
+{
+    int st = agxw_g15_boot_enqueue_channel(b, channel, qinfo_va, kind, head, event);
+    if (st != 0)
+        return st;
+    return agxw_g15_boot_ring_doorbell(b, channel);
 }
 
 static int valid_context_ttbs(uint32_t ctx, uint64_t ttb0, uint64_t ttb1, int allow_zero)

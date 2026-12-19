@@ -1548,33 +1548,65 @@ Fail:
 }
 
 static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
-    uint64_t *Physical, PVOID *Cpu, ULONG *First)
+    uint64_t *Physical, PVOID *Cpu, ULONG *First, ULONG **IndicesOut)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     ULONG first;
     if (Adapter == NULL || !Adapter->G17PrimaryWriteContract ||
-        Physical == NULL || Cpu == NULL || First == NULL || Pages == 0 ||
-        Pages > AGXW_G17_PRIMARY_PAGES_MAX || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        Physical == NULL || Cpu == NULL || First == NULL || IndicesOut == NULL ||
+        Pages == 0 || Pages > AGXW_G17_PRIMARY_PAGES_MAX ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
+    *IndicesOut = NULL;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool == NULL || Adapter->Stopping) {
         AgxwMemoryUnlock(Adapter); return STATUS_DEVICE_NOT_READY;
     }
-    if (Pages > pool->TotalPages) {
+    if (Pages > pool->TotalPages || pool->Leased > pool->TotalPages - Pages) {
         AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
     }
     first = RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
-    if (first == MAXULONG) {
-        AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
+    if (first != MAXULONG) {
+        for (ULONG i = 0; i < Pages; i++) {
+            Physical[i] = pool->Physical[first + i];
+            Cpu[i] = pool->Cpu[first + i];
+        }
+        pool->Leased += Pages;
+        *First = first;
+        AgxwMemoryUnlock(Adapter);
+    } else {
+        /* Contiguous bitmap run unavailable due to mixed-size primary
+         * fragmentation, but total free pages >= Pages. Gather non-contiguous
+         * pool pages; every page is already tracked independently in Physical
+         * and Cpu arrays. */
+        ULONG *indices = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+            (SIZE_T)Pages * sizeof(*indices), AGXW_ALLOCATION_SHADOW_POOL_TAG);
+        if (indices == NULL) {
+            AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        ULONG gathered = 0;
+        ULONG hint = 0;
+        while (gathered < Pages) {
+            ULONG idx = RtlFindClearBitsAndSet(&pool->Used, 1u, hint);
+            if (idx == MAXULONG) {
+                for (ULONG j = 0; j < gathered; j++)
+                    RtlClearBits(&pool->Used, indices[j], 1u);
+                AgxwMemoryUnlock(Adapter);
+                ExFreePoolWithTag(indices, AGXW_ALLOCATION_SHADOW_POOL_TAG);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            indices[gathered] = idx;
+            Physical[gathered] = pool->Physical[idx];
+            Cpu[gathered] = pool->Cpu[idx];
+            gathered++;
+            hint = (idx + 1u < pool->TotalPages) ? (idx + 1u) : 0u;
+        }
+        pool->Leased += Pages;
+        *First = MAXULONG;
+        *IndicesOut = indices;
+        AgxwMemoryUnlock(Adapter);
     }
-    for (ULONG i = 0; i < Pages; i++) {
-        Physical[i] = pool->Physical[first + i];
-        Cpu[i] = pool->Cpu[first + i];
-    }
-    pool->Leased += Pages;
-    *First = first;
-    AgxwMemoryUnlock(Adapter);
     /* Pages are exclusively reserved in pool->Used; zero MmNonCached backing
      * outside DeviceLock so primary creation never stalls DWM submits. */
     for (ULONG i = 0; i < Pages; i++) {
@@ -1584,13 +1616,32 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
     return STATUS_SUCCESS;
 }
 
-static VOID AgxwG17PrimaryPoolRelease(PAGXW_ADAPTER Adapter, ULONG First, ULONG Pages)
+static VOID AgxwG17PrimaryPoolRelease(PAGXW_ADAPTER Adapter, ULONG First,
+    ULONG Pages, ULONG *Indices)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool == NULL || Pages == 0 || Pages > pool->TotalPages ||
-        First > pool->TotalPages - Pages || pool->Leased < Pages ||
+        pool->Leased < Pages) {
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x41575839u, (ULONG_PTR)Adapter, First, Pages);
+    }
+    if (Indices != NULL) {
+        for (ULONG i = 0; i < Pages; i++) {
+            ULONG idx = Indices[i];
+            if (idx >= pool->TotalPages || !RtlAreBitsSet(&pool->Used, idx, 1u)) {
+                KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                    0x41575839u, (ULONG_PTR)Adapter, idx, Pages);
+            }
+            RtlClearBits(&pool->Used, idx, 1u);
+        }
+        pool->Leased -= Pages;
+        AgxwMemoryUnlock(Adapter);
+        ExFreePoolWithTag(Indices, AGXW_ALLOCATION_SHADOW_POOL_TAG);
+        return;
+    }
+    if (First > pool->TotalPages - Pages ||
         !RtlAreBitsSet(&pool->Used, First, Pages)) {
         KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
             0x41575839u, (ULONG_PTR)Adapter, First, Pages);
@@ -2687,7 +2738,8 @@ NTSTATUS AgxwMemoryFallbackRecordsProvision(
                 RecordCount * sizeof(*block->ElasticCpuPages), AGXW_ALLOCATION_SHADOW_POOL_TAG);
             if (block->ElasticCpuPages == NULL) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
             status = AgxwG17PrimaryPoolLease(Adapter, (ULONG)RecordCount,
-                block->PhysicalPages, block->ElasticCpuPages, &block->PoolFirstPage);
+                block->PhysicalPages, block->ElasticCpuPages, &block->PoolFirstPage,
+                &block->G17PrimaryIndices);
             if (!NT_SUCCESS(status)) goto fail;
             block->G17PrimaryLease = TRUE;
             block->PoolPageCount = (ULONG)RecordCount;
@@ -2779,8 +2831,11 @@ fail:
         records = block->Records;
         for (index = 0u; index < RecordCount; index++)
             AgxwMemorySourceAliasRelease(&records[index].Alias);
-        if (block->G17PrimaryLease)
-            AgxwG17PrimaryPoolRelease(Adapter, block->PoolFirstPage, block->PoolPageCount);
+        if (block->G17PrimaryLease) {
+            AgxwG17PrimaryPoolRelease(Adapter, block->PoolFirstPage, block->PoolPageCount,
+                block->G17PrimaryIndices);
+            block->G17PrimaryIndices = NULL;
+        }
         if (block->PoolLeaseActive)
             AgxwBackingPoolRelease(
                 Adapter, block->PoolFirstPage, block->PoolPageCount,
@@ -3139,7 +3194,9 @@ VOID AgxwMemoryFallbackRecordsDestroy(
                       sizeof(Records[index].Backing));
     }
     if (block->G17PrimaryLease) {
-        AgxwG17PrimaryPoolRelease(block->Adapter, block->PoolFirstPage, block->PoolPageCount);
+        AgxwG17PrimaryPoolRelease(block->Adapter, block->PoolFirstPage, block->PoolPageCount,
+            block->G17PrimaryIndices);
+        block->G17PrimaryIndices = NULL;
         block->G17PrimaryLease = FALSE;
     }
     if (block->PoolLeaseActive) {

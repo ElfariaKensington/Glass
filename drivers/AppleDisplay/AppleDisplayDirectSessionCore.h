@@ -231,8 +231,13 @@ struct asi_direct_session_config {
     uint32_t last_step;
     /* Optional board descriptor; NULL defaults to &asi_dcp_board_j813. */
     const struct asi_dcp_board_config *board;
-    /* Optional iBoot DFB region size for v27.2 A533 registration (0 = default). */
+    /* Optional iBoot DFB region size for v27.2 A533 / v27.3 A534 registration (0 = default). */
     uint64_t dfb_region_size;
+    /* Optional enum asi_dcp_proto_override (0 = use board->proto). */
+    uint32_t proto_override;
+    /* 1: S2R stops after Step 2 A534(0)/D572(0) panel-off, keeping DCP firmware
+     * and DISP PMGR domains alive (T6031 Linux hw.s2r=false / pmp_report_disp). */
+    uint8_t s2r_panel_off_only;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -325,6 +330,7 @@ struct asi_direct_session {
     void *opaque;
     struct asi_direct_session_config config;
     const struct asi_dcp_board_config *board;
+    uint32_t proto; /* effective enum asi_dcp_proto_kind */
     struct asi_direct_stream_context streams[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_dart_handoff_runtime dart[ASI_DIRECT_STREAM_COUNT];
     struct ntasi_asc_transport asc;
@@ -354,6 +360,7 @@ struct asi_direct_session {
         ASI_DIRECT_S2R_IDLE_OR_STOPPED,   /* RTKit idle/stopped, domains may still be on */
         ASI_DIRECT_S2R_DOMAINS_OFF,       /* Display domains powered off */
         ASI_DIRECT_S2R_FAULTED,           /* Unrecoverable error, needs power cycle */
+        ASI_DIRECT_S2R_REFUSED_OFF,       /* Panel off, idle refused: firmware left running */
     } s2r_state;
     uint8_t s2r_d572_seen;
     uint32_t s2r_d572_on;
@@ -431,8 +438,8 @@ struct asi_direct_session {
     uint32_t buffers_mapped;
     uint32_t buffer_failures;
     int32_t last_buffer_failure;
-    /* One swap submit record at a time (0xe9c on H17G, 0xff4 on v27.2). */
-    uint8_t swap_record[ASI_DCP_V27_SWAP_SIZE];
+    /* One swap submit record at a time (0xe9c H17G, 0xff4 v27.2, 0x1144 v27.3). */
+    uint8_t swap_record[ASI_DCP_V27_3_SWAP_SIZE];
     /* Items 88-95: notes for the crash capture. The RTKit runtime acks a
      * syslog line without reading it; the ASC receive wrapper notes
      * SYSLOG_INIT's geometry (DCP's values) and each SYSLOG_LOG index, the
@@ -483,6 +490,7 @@ struct asi_direct_session {
     uint8_t cursor_clear_pending;
     uint8_t scaling_mode; /* enum asi_disp_scaling; 0 = IDENTITY default */
     struct asi_dcp_h17g_plane cursor_plane;
+    uint32_t restarts_cold;    /* asi_direct_session_restart_cold attempts */
 };
 
 /* Range build: fill `snap` from the platform (kind and batch as given). */
@@ -525,6 +533,31 @@ int asi_direct_session_blank(struct asi_direct_session *session,
  * dcp_s2r_display_on). Requires ops.s2r_power_down / ops.s2r_power_up. */
 int asi_direct_session_s2r_suspend(struct asi_direct_session *session);
 int asi_direct_session_s2r_resume(struct asi_direct_session *session);
+
+/* Hibernation (S4) resume, F16. iBoot cold-booted DCP and rebuilt the DART
+ * roots; Windows RAM, with our leaf tables and buffers, came back as it was.
+ * dart_resume_state reads, through the roots the platform probed now, the
+ * root slot of every table the session owns: LIVE when each still names its
+ * table (a warm resume: nothing to do), COLD when every one is empty, MIXED
+ * otherwise (a foreign entry, or no tables of ours: not ours to decide). */
+enum {
+    ASI_DIRECT_DART_RESUME_LIVE = 0,
+    ASI_DIRECT_DART_RESUME_COLD = 1,
+    ASI_DIRECT_DART_RESUME_MIXED = 2,
+};
+int asi_direct_session_dart_resume_state(
+    const struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
+
+/* Only on COLD (ERR_STATE and no write otherwise): adopt the new roots, put
+ * every owned table back under them, release what the old firmware held and
+ * start again from RTKit WAKE to A412. On a failure after the roots are
+ * adopted the session stays stopped with step/status saying where; tables
+ * and buffers stay mapped. The panel is not touched: see
+ * asi_direct_owner_cold_restarted. */
+int asi_direct_session_restart_cold(
+    struct asi_direct_session *session,
+    uint64_t *const roots[ASI_DIRECT_STREAM_COUNT]);
 
 /* The first present after a clear: iBoot's scanout as L10R on the primary
  * slot, slots 0..2 updated, black background, and a brightness update to
@@ -800,6 +833,17 @@ int asi_direct_owner_init(struct asi_direct_owner *owner,
 int asi_direct_owner_panel_power(struct asi_direct_owner *owner,
                                struct asi_direct_session *session,
                                struct asi_direct_gate *gate, int on);
+
+/* After asi_direct_session_restart_cold: the owner's view of the panel made
+ * true again. The cold panel shows nothing of ours, so the owner counts it
+ * off; a flip in flight before the image is taken as landed (its buffer
+ * holds the newest frame); `boot`, if given, is the scanout iBoot put up
+ * this time (C18). Returns 1 when the panel was on before, and the caller
+ * turns it on again through whichever path owns scanout (owner or
+ * external), 0 when it was off, or an error. Sends nothing. */
+int asi_direct_owner_cold_restarted(struct asi_direct_owner *owner,
+                                    struct asi_direct_session *session,
+                                    const struct asi_direct_scanout *boot);
 
 /* Gate 7: map Windows' framebuffer (the POST framebuffer dxgkrnl handed
  * over) into sid 0 and show it, BGRA8, in place of iBoot's scanout. While

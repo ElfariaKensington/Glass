@@ -35,8 +35,9 @@ extern "C" {
 #define AGXW_G18_PSD_GFX1_BASE UINT64_C(0x303a15200)
 #define AGXW_G18_PSD_SIZE UINT64_C(0x100)
 
-/* G18G firmware segment sizes (public 26A428/26B123 T8152). */
+/* G18G firmware segment sizes (public 26A428/26B123 & 26C60/26C62 T8152). */
 #define AGXW_G18_DATA_SIZE_GFX UINT64_C(0xbc000)
+#define AGXW_G18_DATA_SIZE_GFX_26C62 UINT64_C(0xc0000)
 #define AGXW_G18_DATA_SIZE_GFX1 UINT64_C(0xbc000)
 
 /* G18G fixed kernel VA map (g18/address_map.rs). */
@@ -85,6 +86,7 @@ struct agxw_g18_boot_state {
     struct agxw_g17_buffer objects[AGXW_G18_OBJECT_COUNT];
     const struct agxw_g18_profile_layout *layout;
     uint32_t is_26a428;
+    uint32_t is_26c62;
     uint32_t psd_before[3];
     uint32_t psd_after[3];
     uint32_t control_published;

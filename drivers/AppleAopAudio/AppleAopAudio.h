@@ -210,6 +210,7 @@ typedef struct _NTASI_AOP_ADAPTER {
     ULONG      StreamPacketSize;
 
     BOOLEAN HardwareReady;
+    BOOLEAN HibernateExit; /* the last D0 exit went into hibernation */
     NTASI_AOP_TELEMETRY_REPORT Telemetry;
 } NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
@@ -223,6 +224,7 @@ VOID     AppleAopWrite32(PVOID Base, ULONG Offset, ULONG Value);
 NTSTATUS AppleAopProbeBoot(PNTASI_AOP_ADAPTER Adapter);
 NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter);
 VOID     AppleAopTearDown(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopResume(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernated);
 
 NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter);
 

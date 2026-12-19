@@ -184,6 +184,8 @@ def main():
             "256M",
             "-display",
             "none",
+            "-nic",
+            "none",
             "-monitor",
             "none",
             "-serial",

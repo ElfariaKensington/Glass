@@ -1093,7 +1093,12 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
 {
     const struct agxw_g14v27_chip_spec *chip = s->chip;
     int is_x = g14_is_x(s);
-    uint32_t hw_bytes = is_x ? G14V27_HARDWARE_BYTES_G14X : G14V27_HARDWARE_BYTES;
+    uint32_t is_27_3 = (b->config.fw_v27_3 != 0u) ||
+                       (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu,
+                                                  b->config.g15c_text.size) != 0u);
+    size_t s273 = is_27_3 != 0u ? 4u : 0u;
+    uint32_t hw_bytes = (is_x ? G14V27_HARDWARE_BYTES_G14X : G14V27_HARDWARE_BYTES) +
+                        (uint32_t)s273;
     uint8_t *hw;
     uint32_t slot, i, lane;
     uint32_t sram_lanes;
@@ -1260,8 +1265,8 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         st32(hw, 0x26b8u, 0u);
         st32(hw, 0x26c0u, 1u);
         st32(hw, 0x26c4u, 1u);
-        st32(hw, 0x277cu, 0x10000u);
-        st32(hw, 0x2780u, 0x10000u);
+        st32(hw, 0x277cu + s273, 0x10000u);
+        st32(hw, 0x2780u + s273, 0x10000u);
         memset(hw + 0x26d0u, 0xff, 0x30u);
         sram_lanes = 1u;
     }
@@ -1313,10 +1318,10 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         }
         st32(hw, g14_hw_at(is_x, 0x2684u), s->total_active_cores);
         st32(hw, g14_hw_at(is_x, 0x26b8u), 1u); /* CRE enabled */
-        st32(hw, g14_hw_at(is_x, 0x2724u), 1u);
-        st32(hw, g14_hw_at(is_x, 0x2728u), 0u);
-        st32(hw, g14_hw_at(is_x, 0x2754u), 1u);
-        st32(hw, g14_hw_at(is_x, 0x277eu), 1u);
+        st32(hw, g14_hw_at(is_x, 0x2724u) + s273, 1u);
+        st32(hw, g14_hw_at(is_x, 0x2728u) + s273, 0u);
+        st32(hw, g14_hw_at(is_x, 0x2754u) + s273, 1u);
+        st32(hw, g14_hw_at(is_x, 0x277eu) + s273, 1u);
         sram_lanes = G14V27_HW_PERF_LANES;
     }
 
@@ -2042,7 +2047,15 @@ static int build_root_graph(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
         return st;
     r = s->root.buf.cpu;
 
-    st64(r, 0x00u, is_x ? G14V27_FIRMWARE_WORD_G14X : G14V27_FIRMWARE_WORD);
+    {
+        uint32_t is_27_3 = (b->config.fw_v27_3 != 0u) ||
+                           (agxw_g17_fw_text_is_v27_3(b->config.g15c_text.cpu,
+                                                      b->config.g15c_text.size) != 0u);
+        uint64_t fw_word = is_27_3 != 0u
+                               ? (is_x ? G14V27_FIRMWARE_WORD_G14X_27_3 : G14V27_FIRMWARE_WORD_27_3)
+                               : (is_x ? G14V27_FIRMWARE_WORD_G14X : G14V27_FIRMWARE_WORD);
+        st64(r, 0x00u, fw_word);
+    }
     st64(r, 0x08u, s->boot_page.va);
     st64(r, 0x18u, s->directory.va);
     st64(r, 0x20u, s->globals.va);
@@ -2556,7 +2569,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     s->shadow_upper = shadow_upper;
 
     {
-        const struct ntasi_agx_uat_params geom = {G14V27_UAT_IAS, s->chip->uat_oas};
+        const struct ntasi_agx_uat_params geom = {G14V27_UAT_IAS, (uint8_t)s->chip->uat_oas};
         int32_t urc;
         agxw_kernel_uat_init(&b->mapper, &config->uat_ops);
         urc = agxw_kernel_uat_configure_geometry(&b->mapper, &config->lower_root, &shadow_upper,

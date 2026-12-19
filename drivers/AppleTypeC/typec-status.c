@@ -133,6 +133,35 @@ static void PrintStatus(HANDLE h)
                   p->RegPipeMux, p->RegPipeAon, p->RegPipeNso,
                   p->RegUsb2UsbCtl, p->RegUsb2Ctl, p->RegUsb2Sig);
     }
+
+    APPLE_TYPEC_MAGSAFE_STATUS ms;
+    mem_zero(&ms, sizeof(ms));
+    returned = 0;
+    if (DeviceIoControl(h, IOCTL_APPLE_TYPEC_GET_MAGSAFE, NULL, 0,
+                        &ms, sizeof(ms), &returned, NULL) && ms.Present) {
+        char cc[5] = {
+            (char)(ms.ModeFourCc & 0xFF), (char)((ms.ModeFourCc >> 8) & 0xFF),
+            (char)((ms.ModeFourCc >> 16) & 0xFF), (char)((ms.ModeFourCc >> 24) & 0xFF), 0
+        };
+        char preCc[5] = {
+            (char)(ms.PreWakeMode & 0xFF), (char)((ms.PreWakeMode >> 8) & 0xFF),
+            (char)((ms.PreWakeMode >> 16) & 0xFF), (char)((ms.PreWakeMode >> 24) & 0xFF), 0
+        };
+        uint32_t pdoMv = ((ms.ActivePdo >> 10) & 0x3FFu) * 50u;
+        uint32_t pdoMa = (ms.ActivePdo & 0x3FFu) * 10u;
+        print_fmt("  MagSafe 3 (hpm5 bus=%u USID=0x%02x MODE='%s' pstate=0x%02x polls=%u):\n",
+                  ms.SpmiBus, ms.HpmUsid, cc, ms.PowerState, ms.PollCount);
+        print_fmt("    PreWake: wakeSt=0x%08x sspsSt=0x%08x mode='%s' pstate=0x%02x STATUS=0x%08x\n",
+                  ms.WakeStatus, ms.SspsStatus, preCc, ms.PreWakePowerState, ms.PreWakeStatus);
+        print_fmt("    Ace3   : STATUS=0x%08x PWR=0x%04x PD=0x%08x BOOT=0x%08x plug=%u\n",
+                  ms.AceStatus, ms.AcePowerStatus, ms.PdStatus, ms.BootStatus, ms.PlugPresent);
+        print_fmt("    Contract: PDO=0x%08x (%u mV / %u mA) RDO=0x%08x\n",
+                  ms.ActivePdo, pdoMv, pdoMa, ms.ActiveRdo);
+        print_fmt("    Int    : EV=0x%08x_%08x MASK=0x%08x_%08x\n",
+                  ms.IntEventHi, ms.IntEventLo, ms.IntMaskHi, ms.IntMaskLo);
+    } else {
+        print_fmt("  MagSafe 3: [not present]\n");
+    }
 }
 
 static int run_cli(int argc, char **argv)

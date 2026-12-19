@@ -2984,38 +2984,48 @@ NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     if (SyncExplicit && Adapter->NonPrimaryCpuVisibleShadowCount != 0u &&
         Adapter->AllocationShadowLookupBuckets != NULL &&
         Adapter->AllocationShadowLookupCapacity != 0u) {
-        ULONG bucket;
+        ULONG pass;
 
-        for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
-             bucket++) {
-            PAGXW_SHADOW_LOOKUP_ENTRY entry;
+        /* Group by source alias cache type (MmCached first, then WC/other) so
+         * the gather queue coalesces into 512-page (8 MiB) batches instead of
+         * flushing on every WB<->WC transition across physical-address hash
+         * buckets. */
+        for (pass = 0u; pass < 2u; pass++) {
+            BOOLEAN want_cached = (pass == 0u);
+            ULONG bucket;
 
-            for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
-                 entry != NULL; entry = entry->Next) {
-                PAGXW_ALLOCATION_FALLBACK_RECORD r =
-                    (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
-                PAGXW_ALLOCATION a = entry->Allocation;
-                NTSTATUS status;
+            for (bucket = 0u; bucket < Adapter->AllocationShadowLookupCapacity;
+                 bucket++) {
+                PAGXW_SHADOW_LOOKUP_ENTRY entry;
 
-                if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
-                    InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
-                    r->State != 2u || r->Page.bound == 0u ||
-                    r->Page.cpu_authoritative != 0u ||
-                    !AgxwCpuAuthShadowEligible(a))
-                    continue;
-                if (VmId != 0u && a->Plan.shareable == 0u) {
-                    if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
-                        a->OwnerVmId != VmId)
+                for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+                     entry != NULL; entry = entry->Next) {
+                    PAGXW_ALLOCATION_FALLBACK_RECORD r =
+                        (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+                    PAGXW_ALLOCATION a = entry->Allocation;
+                    NTSTATUS status;
+
+                    if (r == NULL || a == NULL || !AgxwAllocationValid(a, Adapter) ||
+                        InterlockedCompareExchange(&a->DestroyPending, 0, 0) != 0 ||
+                        r->State != 2u || r->Page.bound == 0u ||
+                        r->Page.cpu_authoritative != 0u ||
+                        !AgxwCpuAuthShadowEligible(a) ||
+                        (r->Alias.CacheType == MmCached) != want_cached)
                         continue;
-                    if (submit_kmd_process != NULL &&
-                        a->OwnerKmdProcess != NULL &&
-                        a->OwnerKmdProcess != submit_kmd_process)
-                        continue;
+                    if (VmId != 0u && a->Plan.shareable == 0u) {
+                        if (a->Plan.vm_private != 0u && a->OwnerVmId != 0u &&
+                            a->OwnerVmId != VmId)
+                            continue;
+                        if (submit_kmd_process != NULL &&
+                            a->OwnerKmdProcess != NULL &&
+                            a->OwnerKmdProcess != submit_kmd_process)
+                            continue;
+                    }
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, a, r->PageIndex, 1u);
+                    if (!NT_SUCCESS(status))
+                        return status;
                 }
-                status = AgxwSyncAllocationShadowRunForGpuLocked(
-                    Adapter, a, r->PageIndex, 1u);
-                if (!NT_SUCCESS(status))
-                    return status;
             }
         }
     }
@@ -3092,13 +3102,53 @@ static VOID AgxwReleaseOneShadowRecordLocked(
     AgxwMemoryFallbackReleaseCommittedLocked(Adapter, Record);
 }
 
+static PAGXW_PROCESS AgxwShadowLeafOwnerProcessLocked(
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess)
+{
+    PAGXW_PROCESS proc = (PAGXW_PROCESS)OwnerProcess;
+    if (proc != NULL && proc->Magic == AGXW_PROCESS_MAGIC &&
+        proc->Adapter == Adapter)
+        return proc;
+    return NULL;
+}
+
+static VOID AgxwShadowLeafOwnerAccountLocked(
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess,
+    BOOLEAN MatchedNonPrimary, BOOLEAN Increment)
+{
+    PAGXW_PROCESS proc = AgxwShadowLeafOwnerProcessLocked(Adapter, OwnerProcess);
+    if (proc != NULL) {
+        if (Increment) {
+            if (proc->ShadowUatLeafCount < MAXULONG)
+                proc->ShadowUatLeafCount++;
+            if (MatchedNonPrimary && proc->NonPrimaryShadowUatLeafCount < MAXULONG)
+                proc->NonPrimaryShadowUatLeafCount++;
+        } else {
+            if (proc->ShadowUatLeafCount > 0u)
+                proc->ShadowUatLeafCount--;
+            if (MatchedNonPrimary && proc->NonPrimaryShadowUatLeafCount > 0u)
+                proc->NonPrimaryShadowUatLeafCount--;
+        }
+    } else {
+        if (Increment) {
+            if (Adapter->UnattributedShadowUatLeaves < MAXULONG)
+                Adapter->UnattributedShadowUatLeaves++;
+        } else {
+            if (Adapter->UnattributedShadowUatLeaves > 0u)
+                Adapter->UnattributedShadowUatLeaves--;
+        }
+    }
+}
+
 _Use_decl_annotations_
 VOID AgxwShadowUatLeafRefIncLocked(
-    PAGXW_ADAPTER Adapter, uint64_t Pte)
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte)
 {
     uint64_t pa;
     ULONG bucket;
     PAGXW_SHADOW_LOOKUP_ENTRY entry;
+    BOOLEAN matched_any = FALSE;
+    BOOLEAN matched_non_primary = FALSE;
 
     if (Adapter == NULL || Adapter->AllocationShadowLookupCount == 0u ||
         Adapter->AllocationShadowLookupBuckets == NULL ||
@@ -3112,9 +3162,19 @@ VOID AgxwShadowUatLeafRefIncLocked(
         if (entry->PhysicalAddress == pa && entry->Record != NULL) {
             PAGXW_ALLOCATION_FALLBACK_RECORD rec =
                 (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
-            if (rec->State == 2u && rec->UatLeafRefCount < MAXULONG)
-                rec->UatLeafRefCount++;
+            if (rec->State == 2u) {
+                if (rec->UatLeafRefCount < MAXULONG)
+                    rec->UatLeafRefCount++;
+                matched_any = TRUE;
+                if (entry->Allocation == NULL ||
+                    !AgxwAllocationOwnsCanonicalBacking(entry->Allocation))
+                    matched_non_primary = TRUE;
+            }
         }
+    }
+    if (matched_any) {
+        AgxwShadowLeafOwnerAccountLocked(
+            Adapter, OwnerProcess, matched_non_primary, TRUE);
     }
 }
 
@@ -3130,11 +3190,14 @@ static VOID AgxwShadowDeferReleaseRecordLocked(
 
 _Use_decl_annotations_
 VOID AgxwShadowUatLeafRefDecDeferredLocked(
-    PAGXW_ADAPTER Adapter, uint64_t Pte, PVOID *DeferredHead)
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t Pte,
+    PVOID *DeferredHead)
 {
     uint64_t pa;
     ULONG bucket;
     PAGXW_SHADOW_LOOKUP_ENTRY entry;
+    BOOLEAN matched_any = FALSE;
+    BOOLEAN matched_non_primary = FALSE;
 
     if (Adapter == NULL || Adapter->AllocationShadowLookupCount == 0u ||
         Adapter->AllocationShadowLookupBuckets == NULL ||
@@ -3153,6 +3216,10 @@ VOID AgxwShadowUatLeafRefDecDeferredLocked(
             if (rec->State == 2u) {
                 if (rec->UatLeafRefCount > 0u)
                     rec->UatLeafRefCount--;
+                matched_any = TRUE;
+                if (entry->Allocation == NULL ||
+                    !AgxwAllocationOwnsCanonicalBacking(entry->Allocation))
+                    matched_non_primary = TRUE;
                 if (rec->UatLeafRefCount == 0u &&
                     entry->Allocation != NULL &&
                     !AgxwAllocationOwnsCanonicalBacking(entry->Allocation)) {
@@ -3161,6 +3228,60 @@ VOID AgxwShadowUatLeafRefDecDeferredLocked(
             }
         }
         entry = next;
+    }
+    if (matched_any) {
+        AgxwShadowLeafOwnerAccountLocked(
+            Adapter, OwnerProcess, matched_non_primary, FALSE);
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwShadowUatLeafTransferOwnerLocked(
+    PAGXW_ADAPTER Adapter, HANDLE OldOwner, HANDLE NewOwner,
+    const AGXW_PAGE_TABLE_SHADOW *Shadow)
+{
+    const volatile LONG64 *entries;
+    ULONG e;
+
+    if (Adapter == NULL || Shadow == NULL || OldOwner == NewOwner ||
+        Adapter->AllocationShadowLookupCount == 0u ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u ||
+        Shadow->HardwareCpuAddress == NULL ||
+        (Shadow->LevelRecorded && Shadow->TableLevel != 0u))
+        return;
+    entries = (const volatile LONG64 *)Shadow->HardwareCpuAddress;
+    for (e = 0u; e < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); e++) {
+        uint64_t val = (uint64_t)entries[e];
+        uint64_t pa;
+        ULONG bucket;
+        PAGXW_SHADOW_LOOKUP_ENTRY entry;
+        BOOLEAN matched_any = FALSE;
+        BOOLEAN matched_non_primary = FALSE;
+
+        if ((val & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            continue;
+        pa = AgxwUatEntryFrame(val) << NTASI_AGX_UAT_PAGE_BITS;
+        bucket = AgxwMemoryShadowLookupBucket(Adapter, pa);
+        for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+             entry != NULL; entry = entry->Next) {
+            if (entry->PhysicalAddress == pa && entry->Record != NULL) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+                    (PAGXW_ALLOCATION_FALLBACK_RECORD)entry->Record;
+                if (rec->State == 2u) {
+                    matched_any = TRUE;
+                    if (entry->Allocation == NULL ||
+                        !AgxwAllocationOwnsCanonicalBacking(entry->Allocation))
+                        matched_non_primary = TRUE;
+                }
+            }
+        }
+        if (matched_any) {
+            AgxwShadowLeafOwnerAccountLocked(
+                Adapter, OldOwner, matched_non_primary, FALSE);
+            AgxwShadowLeafOwnerAccountLocked(
+                Adapter, NewOwner, matched_non_primary, TRUE);
+        }
     }
 }
 

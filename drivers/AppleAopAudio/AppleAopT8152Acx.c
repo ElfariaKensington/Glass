@@ -228,6 +228,9 @@ ULONG AppleAopT8152AcxFetchRenderLocked(PNTASI_T8152_ACX_STREAM_HOOK Hook,
         if (silence) {
             RtlZeroMemory(dst, (SIZE_T)chunkFrames * slots * sizeof(int32_t));
             Hook->UnderrunFrames += chunkFrames;
+        } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_J815_SPKR_SLOTS &&
+                   Hook->Channels == NTASI_T8142_J815_SPKR_SLOTS) {
+            ntasi_t8142_convert_6ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
         } else if (Kind == NtasiT8152StreamSpkr && Hook->SpkrSlots == NTASI_T8142_SPKR_SLOTS) {
             if (Hook->Channels == NTASI_T8142_SPKR_SLOTS)
                 ntasi_t8142_convert_4ch_to_spkr_frames(src, dst, chunkFrames, Hook->BitsPerSample);
@@ -328,6 +331,9 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
     const DWORD maskStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     const DWORD maskQuad = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
                            SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+    const DWORD mask51 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
+                         SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY |
+                         SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
     const DWORD maskTri = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
 
     switch (Kind) {
@@ -356,14 +362,16 @@ static NTSTATUS T8152PopulateFormatList(PNTASI_AOP_T8152_STATE State,
 
     case NtasiT8152StreamSpkr:
         if (State->Prof.Board == NtasiAopBoardJ813) {
-            /* J813: 4 distinct speaker lanes (LW, RW, LT, RT) fed by sgv2_apo.dll. */
-            status = T8152AddFormat(Device, List, 4u, 32u, 24u, maskQuad, FALSE, TRUE);
+            /* T8142: 4 (J813) or 6 (J815) distinct speaker lanes fed by sgv2_apo.dll. */
+            ULONG spkrCh = State->Prof.SpkrSlots;
+            DWORD spkrMask = (spkrCh == NTASI_T8142_J815_SPKR_SLOTS) ? mask51 : maskQuad;
+            status = T8152AddFormat(Device, List, spkrCh, 32u, 24u, spkrMask, FALSE, TRUE);
             if (NT_SUCCESS(status))
-                status = T8152AddFormat(Device, List, 4u, 32u, 32u, maskQuad, FALSE, FALSE);
+                status = T8152AddFormat(Device, List, spkrCh, 32u, 32u, spkrMask, FALSE, FALSE);
             if (NT_SUCCESS(status))
-                status = T8152AddFormat(Device, List, 4u, 24u, 24u, maskQuad, FALSE, FALSE);
+                status = T8152AddFormat(Device, List, spkrCh, 24u, 24u, spkrMask, FALSE, FALSE);
             if (NT_SUCCESS(status))
-                status = T8152AddFormat(Device, List, 4u, 16u, 16u, maskQuad, FALSE, FALSE);
+                status = T8152AddFormat(Device, List, spkrCh, 16u, 16u, spkrMask, FALSE, FALSE);
         } else {
             /* J804: Stereo 48 kHz: 32-bit (24 valid) default, 32/32, 24/24, 16/16. */
             status = T8152AddFormat(Device, List, 2u, 32u, 24u, maskStereo, FALSE, TRUE);
@@ -815,7 +823,7 @@ static NTSTATUS T8152EvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit
             return STATUS_NOT_SUPPORTED;
         }
     } else if (kind == NtasiT8152StreamSpkr) {
-        ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? NTASI_T8142_SPKR_SLOTS : 2u;
+        ULONG wantCh = (st->Prof.Board == NtasiAopBoardJ813) ? st->Prof.SpkrSlots : 2u;
         if (isFloat || channels != wantCh || (bits != 16u && bits != 24u && bits != 32u)) {
             AppleAopT8152RecordStreamDiag(st, (ULONG)kind, 12u, STATUS_NOT_SUPPORTED,
                                           (channels << 16) | (bits << 8) | (isFloat ? 1u : 0u));

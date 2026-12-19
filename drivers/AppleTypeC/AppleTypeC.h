@@ -50,6 +50,17 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ModeRetryCooldown;
     uint32_t        LastFailedDesiredMode;
 
+    /* Proxy-port USB2 UFP role enforcement (Aura owns DWC3 device gadget) */
+    uint32_t        ProxyPlugSettleTicks;
+    uint32_t        ProxyUfpSwapAttempts;
+    uint32_t        ProxyUfpSwapCooldown;
+    uint32_t        ProxyUnplugStreakTicks;
+    uint32_t        ProxyGaidWaitTicks;
+    uint32_t        ProxyGaidWakeRetries;
+    BOOLEAN         ProxyGaidAttempted;
+    BOOLEAN         ProxyGaidNeedsWake;
+    uint8_t         ProxyUsb2State;
+
     /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
     BOOLEAN         DpXbarRouted;
@@ -101,6 +112,10 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];
+    /* Power-only MagSafe 3 HPM (hpm5, port-type 0x11), discovered from live ADT */
+    BOOLEAN     HasMagSafeHpm;
+    uint8_t     MagSafeHpmBus;
+    uint8_t     MagSafeHpmUsid;
 } APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
@@ -112,6 +127,9 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
     BOOLEAN         Stopping;
+    PVOID           DisplayStateHandle;
+    volatile LONG   DisplayOff;
+    BOOLEAN         HibernateExit; /* last D0Exit was for S4: hardware is cold on the next D0Entry */
 
     /* Shared MMIO windows from ACPI (\_SB.TYPC) */
     volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
@@ -124,6 +142,8 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     ULONG             HandoffLen;
 
     BOOLEAN         HandoffValid;
+    BOOLEAN         AuraUsbProxyCtlSupported;
+    APPLE_TYPEC_SOC_PROFILE        RuntimeProfile;
     const APPLE_TYPEC_SOC_PROFILE *Profile;
     uint32_t        ChipId;
     uint32_t        BoardId;
@@ -131,7 +151,9 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     uint32_t        ProxyUsb4PortMask;
     uint32_t        HandoffSections;
 
-    APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     Ports[APPLE_TYPEC_MAX_PORTS];
+    APPLE_TYPEC_PORT_STATE     MagSafePort;
+    APPLE_TYPEC_MAGSAFE_STATUS MagSafeStatus;
 
     volatile LONG   InterruptCount;
     uint32_t        PollTicks;

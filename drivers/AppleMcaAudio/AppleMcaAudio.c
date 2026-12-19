@@ -604,6 +604,9 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+    NTASI_MCA_PACKET_NOTIFY notifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG notifyCount = 0u;
+    ULONG ni;
 
     if (adapter == NULL) {
         return;
@@ -619,7 +622,81 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
      */
     AppleMcaRenderRefillLocked(adapter);
     AppleMcaJackDrainLocked(adapter);
+    notifyCount = adapter->PendingNotifyCount;
+    if (notifyCount > NTASI_MCA_MAX_PENDING_NOTIFIES) {
+        notifyCount = NTASI_MCA_MAX_PENDING_NOTIFIES;
+    }
+    if (notifyCount > 0u) {
+        RtlCopyMemory(notifies, adapter->PendingNotifies,
+                      notifyCount * sizeof(notifies[0]));
+        adapter->PendingNotifyCount = 0u;
+    }
     WdfSpinLockRelease(adapter->CaptureLock);
+
+    for (ni = 0u; ni < notifyCount; ni++) {
+        (VOID)AcxRtStreamNotifyPacketComplete((ACXSTREAM)notifies[ni].Stream,
+                                              notifies[ni].Packet,
+                                              notifies[ni].Qpc);
+        WdfObjectDereference((WDFOBJECT)notifies[ni].Stream);
+    }
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kMcaGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleMcaDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PNTASI_MCA_ADAPTER adapter = (PNTASI_MCA_ADAPTER)Context;
+    LONG off;
+    LONG prev;
+    BOOLEAN audioActive;
+
+    if (adapter == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kMcaGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&adapter->DisplayOff, off);
+    if (off != 0) {
+        WdfSpinLockAcquire(adapter->HwLock);
+        audioActive = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
+                                adapter->Render.Running ||
+                                adapter->Safety.output_active);
+        WdfSpinLockRelease(adapter->HwLock);
+        if (!audioActive) {
+            if (adapter->SafetyTimer != NULL)
+                (VOID)WdfTimerStop(adapter->SafetyTimer, FALSE);
+            if (adapter->CaptureTimer != NULL)
+                (VOID)WdfTimerStop(adapter->CaptureTimer, FALSE);
+        }
+    } else if (prev != 0) {
+        if (adapter->HardwareReady) {
+            AppleMcaWakeCaptureTimer(adapter);
+            AppleMcaSafetyKickTimer(adapter);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->CaptureTimer == NULL)
+        return;
+    if (InterlockedCompareExchange(&Adapter->CaptureStopping, 0, 0) != 0)
+        return;
+    (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                        WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
 }
 
 static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
@@ -628,9 +705,13 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     WDF_OBJECT_ATTRIBUTES attributes;
     NTSTATUS status;
 
+    InterlockedExchange(&Adapter->CaptureStopping, 0);
     if (Adapter->CaptureTimer != NULL) {
-        (VOID)WdfTimerStart(Adapter->CaptureTimer,
-                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+        if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
+            Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+            (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                                WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+        }
         return STATUS_SUCCESS;
     }
 
@@ -648,8 +729,11 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
         return status;
     }
 
-    (VOID)WdfTimerStart(Adapter->CaptureTimer,
-                        WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+    if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
+        Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+        (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+    }
     return STATUS_SUCCESS;
 }
 
@@ -724,6 +808,7 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
 
 static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
 {
+    InterlockedExchange(&Adapter->CaptureStopping, 1);
     if (Adapter->CaptureTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->CaptureTimer, TRUE);
     }
@@ -842,6 +927,16 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      * stays true whether or not any of the following succeeds.
      */
     AppleMcaStartCapture(adapter);
+    if (adapter->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kMcaGuidConsoleDisplayState,
+                AppleMcaDisplayStateCallback,
+                adapter,
+                &adapter->DisplayStateHandle))) {
+            adapter->DisplayStateHandle = NULL;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -960,6 +1055,11 @@ NTSTATUS AppleMcaEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (adapter->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(adapter->DisplayStateHandle);
+        adapter->DisplayStateHandle = NULL;
+    }
+
     /* Capture first: the DART domain must come down before the windows it was
      * programmed through are unmapped, and no ADMAC channel may still be
      * running when the arena is freed. */
@@ -1036,6 +1136,16 @@ NTSTATUS AppleMcaEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     }
 
     AppleMcaStartCapture(adapter);
+    if (adapter->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kMcaGuidConsoleDisplayState,
+                AppleMcaDisplayStateCallback,
+                adapter,
+                &adapter->DisplayStateHandle))) {
+            adapter->DisplayStateHandle = NULL;
+        }
+    }
     return STATUS_SUCCESS;
 }
 

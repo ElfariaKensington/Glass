@@ -603,6 +603,15 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapRestart(&keyboard) ==
            AppleMtpBootstrapSuccess);
     assert(keyboard.State == AppleMtpBootstrapReady);
+    assert(AppleMtpBootstrapObserveReady(&keyboard, keyboard.Interface) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapPowerLost(NULL) ==
+           AppleMtpBootstrapInvalidArgument);
+    assert(AppleMtpBootstrapPowerLost(&keyboard) ==
+           AppleMtpBootstrapSuccess);
+    assert(keyboard.State == AppleMtpBootstrapNeedResources &&
+           keyboard.InterfaceKind == AppleMtpInterfaceKeyboard &&
+           !keyboard.ReadyObserved);
 
     assert(AppleMtpBootstrapInitialize(
                &stm, AppleMtpInterfaceStm, 3U) ==
@@ -654,6 +663,16 @@ TestBootstrapStateAndGpio(void)
            touch.Gpio.Present && touch.Gpio.Id == 0xa7U);
     assert(AppleMtpBootstrapRecordGpio(&touch, &block) ==
            AppleMtpBootstrapInvalidGpio);
+    /* A coprocessor that lost power has to be given its firmware again, but
+     * keeps the reset line its INIT asked for. */
+    touch.State = AppleMtpBootstrapReady;
+    touch.ReadyObserved = 1;
+    assert(AppleMtpBootstrapPowerLost(&touch) ==
+           AppleMtpBootstrapSuccess);
+    assert(touch.State == AppleMtpBootstrapNeedResources &&
+           touch.RequiresFirmware && !touch.ReadyObserved &&
+           touch.Interface == 3U && touch.Gpio.Present &&
+           touch.Gpio.Id == 0xa7U);
 
     assert(AppleMtpBootstrapInitialize(
                &touch, AppleMtpInterfaceMultiTouch, 3U) ==
@@ -1249,12 +1268,44 @@ TestKeyboardFnTranslation(void)
     assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
            APPLE_KBD_CONS_VOL_DEC);
 
-    /* Rollover error report passes through verbatim. */
+    /* Rollover error report passes through verbatim while tracking Fn/Globe edges. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
     memset(r, 0, sizeof(r));
     r[0] = 0x01U;
     memset(&r[3], 0x01U, 6U);
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
     assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 1U);
+
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
+
+    /* Releasing a previously held Fn during rollover emits Globe release immediately. */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[1] == 1U);
+    memset(&r[3], 0x01U, 6U);
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
 }
 
 static void

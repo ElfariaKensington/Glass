@@ -154,7 +154,8 @@ struct asi_dcp_h17g_client {
     uint64_t clock_hz;
     uint64_t clocks_hz[2];
     uint32_t clock_count;
-    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2 (27.2) */
+    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2/V27.3 (27.x) */
+    uint8_t proto_v27_3; /* 1 = V27.3 (26C60/26C62: A521..A542 shifted +1) */
     uint8_t dfb_compression_valid;
     uint8_t dfb_format_valid;
     uint32_t dfb_compression;
@@ -239,6 +240,16 @@ int asi_dcp_h17g_client_init_v27_2(
     const uint64_t *clocks_hz, uint32_t clock_count,
     uint64_t dfb_region_size);
 
+/* Firmware 27.3 (26C60/26C62): same v27 callback numbering as 27.2, with
+ * A521..A542 shifted +1 (A526/A529/A534/A535/A536/A538/A540). */
+int asi_dcp_h17g_client_init_v27_3(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size);
+
 /* Callback numbers (0..999) handled on firmware 27.2. */
 bool asi_dcp_v27_callback_handled(unsigned int number);
 
@@ -277,9 +288,14 @@ struct asi_dcp_s2r_layout {
     uint32_t disp_streams;
     uint8_t pmc_dcp;
     uint8_t no_secure_port;
+    uint8_t fe_first;       /* 1 on T6031 (DISP_FE is child of DISP_CPU) */
+    uint8_t has_ps_wr_dis;  /* 1 on T8142 (shared ps-wr-dis bit 6), 0 on T6030/T6031 */
+    uint8_t panel_off_only; /* 1 on T6030/T6031: A534(0)/D572(0) panel-off S2R only (Linux hw.s2r=false) */
 };
 
 extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t8142;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6030;
+extern const struct asi_dcp_s2r_layout asi_dcp_s2r_layout_t6031;
 
 /*
  * Firmware-driven DCP S2R power transition (Linux PR 1941 dcp_s2r_run).

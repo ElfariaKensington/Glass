@@ -273,6 +273,14 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST     UINT64_C(0x568)
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS UINT64_C(0x5b0)
 
+/* Verified from the live macOS 27.3 J613 ADT (MacBook Air 13-inch, M3, Mac15,12,
+ * T8122).  ANS and APCIE_ST are in pmgr@2d0700000.  There is no system-storage
+ * domain: APCIE_ST's parents are ANS and APCIE.  sart-version is 3. */
+#define NTASI_ANS_T8122_ASC_BASE                 UINT64_C(0x309400000)
+#define NTASI_ANS_PMGR_T8122_BASE                UINT64_C(0x2d0700000)
+#define NTASI_ANS_PMGR_T8122_OFFSET_ANS          UINT64_C(0x3f8)
+#define NTASI_ANS_PMGR_T8122_OFFSET_APCIE_ST     UINT64_C(0x448)
+
 /* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
  * and live 27.2 J516c ADT (M3 Max). */
 #define NTASI_ANS_T6031_ASC_BASE                 UINT64_C(0x349400000)

@@ -1036,6 +1036,42 @@ static void test_pmgr_new_soc_layouts(void)
     check(model.touch_count == 2 && model.begin_count == 2,
           "M5 sequence touches only APCIE_ST and ANS");
 
+    {
+        const struct ntasi_ans_pmgr_soc_layout *t8122 =
+            ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8122_ASC_BASE);
+
+        check(t8122 != NULL &&
+                  ntasi_ans_pmgr_domain_address(
+                      t8122, NTASI_ANS_PMGR_DOMAIN_ANS2) ==
+                      UINT64_C(0x2d07003f8) &&
+                  ntasi_ans_pmgr_domain_address(
+                      t8122, NTASI_ANS_PMGR_DOMAIN_APCIE_ST) ==
+                      UINT64_C(0x2d0700448),
+              "M3 ASC fingerprint selects the J613 ADT's ANS and APCIE_ST words");
+        check(t8122->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] ==
+                      NTASI_ANS_PMGR_POLICY_ABSENT &&
+                  t8122->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] ==
+                      NTASI_ANS_PMGR_POLICY_ABSENT,
+              "M3 has neither system-storage domain");
+        for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+            addresses[index] =
+                t8122->policy[index] == NTASI_ANS_PMGR_POLICY_ABSENT ? 0 :
+                    t8122->block_base + t8122->offset[index];
+        check(ntasi_ans_pmgr_validate_layout(
+                  addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t8122, &failed) ==
+                  NTASI_ANS_PMGR_LAYOUT_OK,
+              "M3 layout accepts two absent domains");
+        init_sequence_model(&model,
+                            NTASI_ANS_PMGR_ACTUAL_ACTIVE |
+                                NTASI_ANS_PMGR_TARGET_ACTIVE,
+                            -1);
+        check(ntasi_ans_pmgr_power_on_sequence(
+                  &sequence_ops, &sequence_seq_ops, t8122, &model, 4,
+                  &failed) == NTASI_ANS_PMGR_POWER_OK &&
+                  model.touch_count == 2 && model.begin_count == 2,
+              "M3 power sequence touches only APCIE_ST and ANS");
+    }
+
     check(ntasi_ans_pmgr_domain_is_active(UINT32_C(0x1000030f)),
           "Linux auto-PM predicate accepts the measured M5 advisory word");
     check(!ntasi_ans_pmgr_domain_is_active(UINT32_C(0x0000030f)),

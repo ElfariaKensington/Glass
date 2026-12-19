@@ -13,11 +13,85 @@
  */
 
 #include "AppleTypeC.h"
+#include "../../common/adt/AppleAdtCore.h"
 #include "AppleTypeCDpT8142.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 
 #define TYPEC_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleTypeC: " _fmt, ##__VA_ARGS__)
+
+/* Aura hypervisor capability query + proxy USB2 hotplug HVC ABI (hv.h) */
+#define AURA_FB_SHADOW_CTL_MAGIC            0x4155524146424354ULL /* "AURAFBCT" */
+#define AURA_FB_SHADOW_CTL_QUERY_CAPS       3ULL
+#define AURA_CAP_VALID                      (1ULL << 63)
+#define AURA_CAP_USB_PROXY_CTL              (1ULL << 3)
+
+#define AURA_USB_PROXY_CTL_MAGIC            0x4155524155534250ULL /* "AURAUSBP" */
+#define AURA_USB_PROXY_CTL_REATTACH         1ULL
+#define AURA_USB_PROXY_CTL_REATTACH_UNSEEN  2ULL
+#define AURA_USB_PROXY_CTL_DETACH           3ULL
+#define AURA_USB_PROXY_CTL_PAUSE            4ULL
+
+static BOOLEAN QueryAuraUsbProxyCtlCap(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    register ULONG64 x0 __asm__("x0") = AURA_FB_SHADOW_CTL_MAGIC;
+    register ULONG64 x1 __asm__("x1") = AURA_FB_SHADOW_CTL_QUERY_CAPS;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    return ((x0 & (AURA_CAP_VALID | AURA_CAP_USB_PROXY_CTL)) ==
+            (AURA_CAP_VALID | AURA_CAP_USB_PROXY_CTL)) ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+static void NotifyAuraUsbProxyCtl(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, ULONG64 Action) {
+    if (!Ctx->AuraUsbProxyCtlSupported) {
+        return;
+    }
+#if defined(_M_ARM64) || defined(__aarch64__)
+    register ULONG64 x0 __asm__("x0") = AURA_USB_PROXY_CTL_MAGIC;
+    register ULONG64 x1 __asm__("x1") = Action;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+#else
+    UNREFERENCED_PARAMETER(Action);
+#endif
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kTypecGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+AppleTypeCDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = (PAPPLE_TYPEC_DEVICE_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kTypecGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+    if (off != 0) {
+        if (ctx->PollTimer != NULL)
+            WdfTimerStop(ctx->PollTimer, FALSE);
+    } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(250));
+    }
+    return STATUS_SUCCESS;
+}
 
 /* Synchronously quiesce AppleUsb4 (\Device\AppleUsb4) before powering off ATCPHY.
  * Matches Linux tipd/core.c:819-822: ACIO must be shut down before ATCPHY power-off
@@ -86,8 +160,11 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define ACE3_REG_INT_CLEAR1         0x18u
 #define ACE3_REG_STATUS             0x1Au
 #define ACE3_REG_POWER_STATE        0x20u
+#define ACE3_REG_BOOT_STATUS        0x2Du
 #define ACE3_REG_ACTIVE_PDO         0x34u
+#define ACE3_REG_ACTIVE_RDO         0x35u
 #define ACE3_REG_POWER_STATUS       0x3Fu
+#define ACE3_REG_PD_STATUS          0x40u
 #define ACE3_REG_RX_ID_SOP          0x48u
 #define ACE3_REG_DATA_STATUS        0x5Fu
 #define ACE3_CMD_INVALID            0x444D4321u /* "!CMD" */
@@ -361,10 +438,11 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8152 = {
 };
 
 static const APPLE_TYPEC_SOC_PROFILE *
-AppleTypeCSelectProfile(uint32_t ChipId)
+AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
     case 0x8142u:
+    case 0x6050u:
         return &kTypecProfileT8142;
     case 0x8122u:
         return &kTypecProfileT8122;
@@ -374,10 +452,95 @@ AppleTypeCSelectProfile(uint32_t ChipId)
         return &kTypecProfileT6030;
     case 0x6031u:
     case 0x6034u:
+    case 0x8132u:
+    case 0x6040u:
+    case 0x6041u:
         return &kTypecProfileT6031;
     default:
+        if (HwDesc != NULL && HwDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+            return ((HwDesc->Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u)
+                       ? &kTypecProfileT8142
+                       : &kTypecProfileT6031;
+        }
         return NULL;
     }
+}
+
+static BOOLEAN
+FindHandoffHwDesc(
+    const uint8_t *HandoffBase,
+    const AURA_USBC_HANDOFF_HEADER *Hdr,
+    AURA_USBC_ADT_HW_DESC *OutDesc
+    )
+{
+    ULONG secEnd = sizeof(AURA_USBC_HANDOFF_HEADER) +
+                   Hdr->SectionCount * sizeof(AURA_USBC_HANDOFF_SECTION);
+    if (secEnd > Hdr->UsedBytes) {
+        return FALSE;
+    }
+    const AURA_USBC_HANDOFF_SECTION *secs =
+        (const AURA_USBC_HANDOFF_SECTION *)(HandoffBase + sizeof(*Hdr));
+    for (uint32_t i = 0; i < Hdr->SectionCount; i++) {
+        if (secs[i].SectionId == AURA_USBC_SEC_HW_DESC &&
+            (secs[i].Flags & AURA_USBC_SEC_FLAG_RAW) != 0u &&
+            secs[i].DataSize >= sizeof(*OutDesc) &&
+            secs[i].DataOffset <= Hdr->UsedBytes &&
+            secs[i].DataSize <= Hdr->UsedBytes - secs[i].DataOffset) {
+            RtlCopyMemory(OutDesc, HandoffBase + secs[i].DataOffset, sizeof(*OutDesc));
+            if (OutDesc->Version == AURA_USBC_HW_DESC_VERSION) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static void
+ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    APPLE_ADT_USB_TOPOLOGY topo;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL) {
+        return;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u) {
+        return;
+    }
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL) {
+        return;
+    }
+    if (AppleAdtQueryUsbTopology(full, mapBytes, &topo)) {
+        if (OverlayUsbPorts) {
+            if (topo.SpmiBusCount == 1u || topo.SpmiBusCount == 2u) {
+                Prof->SpmiBusCount = (uint8_t)topo.SpmiBusCount;
+            }
+            for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+                if ((topo.HpmValidMask & (1u << p)) != 0u) {
+                    Prof->HpmBus[p]  = topo.HpmBus[p];
+                    Prof->HpmUsid[p] = topo.HpmUsid[p];
+                }
+            }
+        }
+        if (topo.MagSafeValid) {
+            Prof->HasMagSafeHpm  = TRUE;
+            Prof->MagSafeHpmBus  = topo.MagSafeHpmBus;
+            Prof->MagSafeHpmUsid = topo.MagSafeHpmUsid;
+        }
+    }
+    MmUnmapIoSpace((PVOID)full, mapBytes);
 }
 
 static __forceinline volatile uint8_t *
@@ -539,11 +702,46 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         return;
     }
 
-    Ctx->Profile = AppleTypeCSelectProfile(hdr->ChipId);
-    if (Ctx->Profile == NULL) {
+    AURA_USBC_ADT_HW_DESC hwDesc;
+    BOOLEAN hasHwDesc = FindHandoffHwDesc(Ctx->HandoffBase, hdr, &hwDesc);
+    const APPLE_TYPEC_SOC_PROFILE *baseProf =
+        AppleTypeCSelectProfile(hdr->ChipId, hasHwDesc ? &hwDesc : NULL);
+    if (baseProf == NULL) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "AUCT handoff has unsupported chip=0x%x\n", hdr->ChipId);
         return;
     }
+
+    Ctx->RuntimeProfile = *baseProf;
+    Ctx->RuntimeProfile.ChipId = hdr->ChipId;
+    if (hasHwDesc) {
+        if (hwDesc.SpmiBusCount == 1u || hwDesc.SpmiBusCount == 2u) {
+            Ctx->RuntimeProfile.SpmiBusCount = hwDesc.SpmiBusCount;
+        }
+        Ctx->RuntimeProfile.HasLioaAperture =
+            ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_HAS_LIOA) != 0u) ? TRUE : FALSE;
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (hwDesc.HpmUsid[p] != 0xFFu && hwDesc.HpmUsid[p] != 0u) {
+                Ctx->RuntimeProfile.HpmBus[p]  = hwDesc.HpmBus[p];
+                Ctx->RuntimeProfile.HpmUsid[p] = hwDesc.HpmUsid[p];
+            }
+        }
+        if ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_DP_ALT_MODE) != 0u &&
+            (hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT6030 ||
+             hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT8142)) {
+            Ctx->RuntimeProfile.SupportsDpAltMode = TRUE;
+            Ctx->RuntimeProfile.DpXbarKind = (APPLE_TYPEC_DPXBAR_KIND)hwDesc.DpXbarKind;
+            if (hwDesc.DpXbarOffset != 0u) {
+                Ctx->RuntimeProfile.DpXbarOffset = hwDesc.DpXbarOffset;
+            }
+            for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+                Ctx->RuntimeProfile.DpXbarState[p] = hwDesc.DpXbarState[p];
+            }
+        }
+        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile, FALSE);
+    } else {
+        ApplyLiveAdtOverlayTypec(&Ctx->RuntimeProfile, TRUE);
+    }
+    Ctx->Profile = &Ctx->RuntimeProfile;
 
     Ctx->HandoffValid = TRUE;
     Ctx->ChipId = hdr->ChipId;
@@ -1378,6 +1576,47 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         return;
     }
 
+    /*
+     * After a bounded HPM cold reset ("Gaid") on a proxy-shared port, pause SPMI
+     * polling while Ace3 reloads APP firmware in S5/Rd-only sink state so the peer
+     * host attaches as SRC/DFP, then wake HPM0 back to S0 ("SSPS 0").
+     */
+    if (Port->ProxyUsb4Only && Port->ProxyGaidNeedsWake) {
+        if (Port->ProxyGaidWaitTicks > 0u) {
+            Port->ProxyGaidWaitTicks--;
+            return;
+        }
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+        }
+        uint32_t wakeMode = 0;
+        NTSTATUS modeSt = Ace3ReadReg(Ctx, Port, ACE3_REG_MODE, (uint8_t *)&wakeMode, 4);
+        if (NT_SUCCESS(modeSt) && wakeMode == 0x20505041u /* 'APP ' */) {
+            uint8_t pstate = 0xFF;
+            if (NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_POWER_STATE, &pstate, 1)) && pstate != 0u) {
+                uint8_t s0 = 0u;
+                NTSTATUS sspsSt = Ace3Exec4cc(Ctx, Port, "SSPS", &s0, 1, NULL, 0);
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): post-Gaid SSPS 0 wake (prev pstate=0x%02x) st=0x%08x\n",
+                          Port->PortIndex, pstate, sspsSt);
+            }
+            Port->ProxyGaidNeedsWake   = FALSE;
+            Port->ProxyGaidWakeRetries = 0u;
+            /* Force proxy state re-evaluation so Aura receives REATTACH on the new link. */
+            Port->ProxyUsb2State       = 0u;
+        } else if (Port->ProxyGaidWakeRetries < 12u) {
+            Port->ProxyGaidWakeRetries++;
+            return;
+        } else {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                      "port%u (proxy-usb4): post-Gaid APP wait timed out (st=0x%08x mode=0x%08x)\n",
+                      Port->PortIndex, modeSt, wakeMode);
+            Port->ProxyGaidNeedsWake   = FALSE;
+            Port->ProxyGaidWakeRetries = 0u;
+            Port->ProxyUsb2State       = 0u;
+        }
+    }
+
     uint32_t modeCc = 0, status = 0, dataStatus = 0, pwrStatus = 0, activePdo = 0;
     uint32_t vid = 0, pid = 0;
     uint8_t  evBuf[11] = { 0 };
@@ -1414,6 +1653,158 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
 
     BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
     BOOLEAN flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+
+    /*
+     * On a proxy-shared port, Aura runs a USB2 DWC3 device gadget (CDC serial)
+     * rather than a guest xHCI host. When two awake DRP hosts connect after an
+     * untethered boot or cable replug, Ace3 may negotiate DFP (host) data role,
+     * leaving the attached host in UFP so it never enumerates Aura's CDC device.
+     * Request a bounded USB-PD data-role swap to UFP ("SWUF") -- and if rejected
+     * while sourcing power, a power-role swap to sink ("SWSk") -- only when an
+     * actual USB2 connection is active (never on charge-only or USB4/TBT links).
+     * If a sinking peer (SNK/DFP, e.g. an awake macOS host) rejects SWUF, fall
+     * back once per physical attach to a bounded HPM cold reset ("Gaid") so the
+     * peer re-attaches as SRC/DFP while Ace3 reloads in Rd-only sink state, then
+     * wake HPM0 back to S0 ("SSPS 0").
+     */
+    if (Port->ProxyUsb4Only) {
+        if (!plugPresent) {
+            Port->ProxyPlugSettleTicks = 0u;
+            Port->ProxyUfpSwapAttempts = 0u;
+            Port->ProxyUfpSwapCooldown = 0u;
+            if (Port->ProxyUnplugStreakTicks < 100u) {
+                Port->ProxyUnplugStreakTicks++;
+            }
+            if (Port->ProxyUnplugStreakTicks >= 2u) {
+                Port->ProxyGaidAttempted = FALSE;
+            }
+        } else {
+            Port->ProxyUnplugStreakTicks = 0u;
+            BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
+            BOOLEAN isSrc     = ((status & ACE3_STATUS_PORT_ROLE_SRC) != 0u);
+            BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            if (!isDfp || !usb2Conn) {
+                Port->ProxyUfpSwapAttempts = 0u;
+                Port->ProxyUfpSwapCooldown = 0u;
+            } else if (!usb4OrTbt) {
+                if (Port->ProxyPlugSettleTicks < 2u) {
+                    Port->ProxyPlugSettleTicks++;
+                } else if (Port->ProxyUfpSwapCooldown > 0u) {
+                    Port->ProxyUfpSwapCooldown--;
+                } else if (Port->ProxyUfpSwapAttempts < 3u) {
+                    BOOLEAN swappedToSinkThisTick = FALSE;
+                    uint8_t swOut[16] = { 0 };
+                    NTSTATUS swSt = Ace3Exec4cc(Ctx, Port, "SWUF", NULL, 0, swOut, sizeof(swOut));
+                    Port->ProxyUfpSwapAttempts++;
+                    Port->ProxyUfpSwapCooldown = 4u; /* ~1 s between bounded retries */
+                    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                              "port%u (proxy-usb4): DFP negotiated (STATUS=0x%08x DS=0x%08x); issued SWUF attempt=%u st=0x%08x rc=0x%02x\n",
+                              Port->PortIndex, status, dataStatus, Port->ProxyUfpSwapAttempts, swSt, swOut[0] & 0x0Fu);
+                    /* Refresh STATUS/DATA_STATUS so snapshot reflects any immediate swap. */
+                    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
+                    (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+                    plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
+                    flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+                    isDfp       = (status & ACE3_STATUS_DATA_ROLE_DFP) != 0;
+                    isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
+                    usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
+                    usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
+
+                    if (plugPresent && isDfp && isSrc &&
+                        (!NT_SUCCESS(swSt) || (swOut[0] & 0x0Fu) != 0u)) {
+                        uint8_t prOut[16] = { 0 };
+                        NTSTATUS prSt = Ace3Exec4cc(Ctx, Port, "SWSk", NULL, 0, prOut, sizeof(prOut));
+                        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                                  "port%u (proxy-usb4): SWUF did not flip SRC/DFP; issued SWSk st=0x%08x rc=0x%02x\n",
+                                  Port->PortIndex, prSt, prOut[0] & 0x0Fu);
+                        if (NT_SUCCESS(prSt) && (prOut[0] & 0x0Fu) == 0u) {
+                            swappedToSinkThisTick = TRUE;
+                            Port->ProxyUfpSwapCooldown = 1u; /* follow up with SWUF on next tick */
+                        }
+                        (void)Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
+                        (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
+                        plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
+                        flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+                        isDfp       = (status & ACE3_STATUS_DATA_ROLE_DFP) != 0;
+                        isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
+                        usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
+                        usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
+                    }
+
+                    /*
+                     * If SWUF was rejected in SNK/DFP (partner is sourcing VBUS, such as
+                     * an awake peer Mac) after at least two SWUF attempts without a fresh
+                     * SWSk transition on this tick, issue one bounded HPM cold reset
+                     * ("Gaid") for this physical attach. Bus-powered peripherals (SRC/DFP)
+                     * never enter this path.
+                     */
+                    if (!swappedToSinkThisTick && Port->ProxyUfpSwapAttempts >= 2u &&
+                        plugPresent && isDfp && !isSrc && usb2Conn && !usb4OrTbt &&
+                        !Port->ProxyGaidAttempted && Ctx->AuraUsbProxyCtlSupported) {
+                        NTSTATUS gaidSt = Ace3WriteReg(Ctx, Port, ACE3_REG_CMD1, (const uint8_t *)"Gaid", 4);
+                        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                                  "port%u (proxy-usb4): SWUF rejected in SNK/DFP; issued bounded HPM cold reset (Gaid) st=0x%08x\n",
+                                  Port->PortIndex, gaidSt);
+                        if (NT_SUCCESS(gaidSt)) {
+                            Port->HpmAwake             = FALSE;
+                            Port->ProxyGaidAttempted   = TRUE;
+                            Port->ProxyGaidNeedsWake   = TRUE;
+                            Port->ProxyGaidWaitTicks   = 6u; /* ~1.5 s settle before SSPS 0 */
+                            Port->ProxyGaidWakeRetries = 0u;
+                            Port->ProxyUfpSwapAttempts = 3u;
+                            Port->ProxyUfpSwapCooldown = 0u;
+                            if (Port->ProxyUsb2State != 0u) {
+                                Port->ProxyUsb2State = 0u;
+                                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_DETACH);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        /*
+         * Synchronize Aura's USB2 DWC3 proxy and eUSB2 PHY with Port 0 attach,
+         * unplug, charge-only, UFP data-role swap, and USB4/TBT transitions.
+         */
+        uint8_t proxyState = 0u; /* 0=UNPLUGGED, 1=USB2_UFP, 2=USB4, 3=PLUGGED_OTHER */
+        if (plugPresent) {
+            BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
+            BOOLEAN usb2Conn  = ((dataStatus & ACE3_DS_USB2_CONN) != 0u);
+            if (usb4OrTbt) {
+                proxyState = 2u;
+            } else if (!isDfp && usb2Conn) {
+                proxyState = 1u;
+            } else {
+                proxyState = 3u;
+            }
+        }
+        if (ForceApply || proxyState != Port->ProxyUsb2State) {
+            uint8_t prevState = Port->ProxyUsb2State;
+            Port->ProxyUsb2State = proxyState;
+            if (proxyState == 1u) {
+                ULONG64 act = ForceApply ? AURA_USB_PROXY_CTL_REATTACH_UNSEEN
+                                         : AURA_USB_PROXY_CTL_REATTACH;
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): USB2 UFP ready (%u->%u force=%u); notifying Aura act=%llu\n",
+                          Port->PortIndex, prevState, proxyState, ForceApply ? 1u : 0u, act);
+                NotifyAuraUsbProxyCtl(Ctx, act);
+            } else if (proxyState == 2u) {
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): USB4/TBT active (%u->%u); pausing Aura USB2 proxy\n",
+                          Port->PortIndex, prevState, proxyState);
+                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_PAUSE);
+            } else {
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): non-USB2-UFP state (%u->%u force=%u); detaching Aura USB2 proxy\n",
+                          Port->PortIndex, prevState, proxyState, ForceApply ? 1u : 0u);
+                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_DETACH);
+            }
+        }
+    }
 
     uint32_t desiredMode = APPLE_TYPEC_MODE_OFF;
     if (Port->OverrideMode != APPLE_TYPEC_MODE_AUTO) {
@@ -1518,6 +1909,75 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
 }
 
+/* Power-only MagSafe 3 HPM (hpm5): SPMI status/contract poll without any ATCPHY/USB/DP touches. */
+static void PollMagSafeLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, BOOLEAN ForceDetail) {
+    PAPPLE_TYPEC_PORT_STATE ms = &Ctx->MagSafePort;
+    if (!ms->Present) {
+        return;
+    }
+
+    uint8_t evBuf[11] = { 0 };
+    uint8_t rdoBuf[8] = { 0 };
+    uint32_t modeCc = 0, status = 0, activePdo = 0;
+    uint16_t pwrStatus = 0;
+    uint8_t pstate = 0xFFu;
+    APPLE_TYPEC_MAGSAFE_STATUS snap = Ctx->MagSafeStatus;
+
+    if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_EVENT1, evBuf, 11))) {
+        BOOLEAN any = FALSE;
+        for (int i = 0; i < 11; i++) {
+            if (evBuf[i] != 0) any = TRUE;
+        }
+        if (any) {
+            (void)Ace3WriteReg(Ctx, ms, ACE3_REG_INT_CLEAR1, evBuf, 11);
+        }
+        RtlCopyMemory(&snap.IntEventLo, evBuf, 4);
+        RtlCopyMemory(&snap.IntEventHi, evBuf + 4, 4);
+    }
+
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
+    if (!NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+        return;
+    }
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_POWER_STATUS, (uint8_t *)&pwrStatus, 2);
+    (void)Ace3ReadReg(Ctx, ms, ACE3_REG_ACTIVE_PDO, (uint8_t *)&activePdo, 4);
+    if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_ACTIVE_RDO, rdoBuf, sizeof(rdoBuf)))) {
+        RtlCopyMemory(&snap.ActiveRdo, rdoBuf, 4);
+        if (activePdo == 0u) {
+            RtlCopyMemory(&activePdo, rdoBuf + 4, 4);
+        }
+    }
+
+    uint32_t plugNow = (status & ACE3_STATUS_PLUG_PRESENT) ? 1u : 0u;
+    if (ForceDetail || plugNow != snap.PlugPresent) {
+        uint8_t maskBuf[11] = { 0 };
+        uint32_t pdStatus = 0, bootStatus = 0;
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_MASK1, maskBuf, 11))) {
+            RtlCopyMemory(&snap.IntMaskLo, maskBuf, 4);
+            RtlCopyMemory(&snap.IntMaskHi, maskBuf + 4, 4);
+        }
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_PD_STATUS, (uint8_t *)&pdStatus, 4))) {
+            snap.PdStatus = pdStatus;
+        }
+        if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_BOOT_STATUS, (uint8_t *)&bootStatus, 4))) {
+            snap.BootStatus = bootStatus;
+        }
+    }
+
+    snap.Present        = 1u;
+    snap.SpmiBus        = ms->SpmiBus;
+    snap.HpmUsid        = ms->HpmUsid;
+    snap.ModeFourCc     = modeCc;
+    snap.PowerState     = pstate;
+    snap.AceStatus      = status;
+    snap.AcePowerStatus = pwrStatus;
+    snap.ActivePdo      = activePdo;
+    snap.PlugPresent    = plugNow;
+    snap.PollCount++;
+    Ctx->MagSafeStatus  = snap;
+}
+
 VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
@@ -1528,6 +1988,7 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], FALSE);
         }
+        PollMagSafeLocked(ctx, FALSE);
     }
     WdfWaitLockRelease(ctx->Lock);
 }
@@ -1535,7 +1996,9 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
 VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
-    if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+    if (!ctx->Stopping &&
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+        ctx->PollWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -1577,6 +2040,16 @@ VOID AppleTypeCEvtIoDeviceControl(
             for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
                 out->Ports[i] = ctx->Ports[i].Snapshot;
             }
+            bytesReturned = sizeof(*out);
+        }
+        WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+        return;
+    }
+    if (IoControlCode == IOCTL_APPLE_TYPEC_GET_MAGSAFE) {
+        APPLE_TYPEC_MAGSAFE_STATUS *out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            *out = ctx->MagSafeStatus;
             bytesReturned = sizeof(*out);
         }
         WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -1629,7 +2102,10 @@ VOID AppleTypeCEvtIoDeviceControl(
         IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_DRIVE ||
         IoControlCode == IOCTL_APPLE_TYPEC_DP_XBAR_LINK) {
         WdfWaitLockAcquire(ctx->DpLock, NULL);
-        if (IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_RATE) {
+        if (ctx->Stopping) {
+            /* Out of D0: the queue is not power-managed (README Q3). */
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (IoControlCode == IOCTL_APPLE_TYPEC_DP_SET_RATE) {
             APPLE_TYPEC_DP_RATE_REQUEST *in = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
             if (NT_SUCCESS(status)) {
@@ -1763,6 +2239,12 @@ VOID AppleTypeCEvtIoDeviceControl(
     }
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Stopping) {
+        /* Out of D0: the queue is not power-managed (README Q3). */
+        WdfWaitLockRelease(ctx->Lock);
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
 
     switch (IoControlCode) {
 
@@ -1817,13 +2299,20 @@ VOID AppleTypeCEvtIoDeviceControl(
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
         }
         if (NT_SUCCESS(status)) {
-            if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present ||
-                in->DataInLen > sizeof(in->DataIn)) {
+            PAPPLE_TYPEC_PORT_STATE targetPort = NULL;
+            if (in->PortIndex < APPLE_TYPEC_MAX_PORTS && ctx->Ports[in->PortIndex].Present) {
+                targetPort = &ctx->Ports[in->PortIndex];
+            } else if (in->PortIndex == APPLE_TYPEC_MAGSAFE_PORT_INDEX && ctx->MagSafePort.Present) {
+                targetPort = &ctx->MagSafePort;
+            }
+            if (targetPort == NULL || in->DataInLen > sizeof(in->DataIn)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
+                /* METHOD_BUFFERED aliases input and output SystemBuffer; snapshot request first. */
+                APPLE_TYPEC_CMD_REQUEST req = *in;
                 RtlZeroMemory(out, sizeof(*out));
-                NTSTATUS cmdSt = Ace3Exec4cc(ctx, &ctx->Ports[in->PortIndex], in->FourCc,
-                                             in->DataInLen ? in->DataIn : NULL, in->DataInLen,
+                NTSTATUS cmdSt = Ace3Exec4cc(ctx, targetPort, req.FourCc,
+                                             req.DataInLen ? req.DataIn : NULL, req.DataInLen,
                                              out->DataOut, sizeof(out->DataOut));
                 out->Status = (uint32_t)cmdSt;
                 out->DataOutLen = NT_SUCCESS(cmdSt) ? sizeof(out->DataOut) : 0;
@@ -1838,6 +2327,7 @@ VOID AppleTypeCEvtIoDeviceControl(
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], TRUE);
         }
+        PollMagSafeLocked(ctx, TRUE);
         status = STATUS_SUCCESS;
         break;
     }
@@ -1987,6 +2477,46 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
         port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
     }
 
+    RtlZeroMemory(&ctx->MagSafePort, sizeof(ctx->MagSafePort));
+    RtlZeroMemory(&ctx->MagSafeStatus, sizeof(ctx->MagSafeStatus));
+    if (prof->HasMagSafeHpm &&
+        prof->MagSafeHpmBus < 2u &&
+        ctx->SpmiBase[prof->MagSafeHpmBus] != NULL &&
+        prof->MagSafeHpmUsid != 0u &&
+        prof->MagSafeHpmUsid != 0xFFu) {
+        BOOLEAN collision = FALSE;
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (ctx->Ports[p].Present &&
+                ctx->Ports[p].SpmiBus == prof->MagSafeHpmBus &&
+                ctx->Ports[p].HpmUsid == prof->MagSafeHpmUsid) {
+                collision = TRUE;
+                break;
+            }
+        }
+        if (!collision) {
+            ctx->MagSafePort.Present   = TRUE;
+            ctx->MagSafePort.PortIndex = APPLE_TYPEC_MAGSAFE_PORT_INDEX;
+            ctx->MagSafePort.SpmiBus   = prof->MagSafeHpmBus;
+            ctx->MagSafePort.HpmUsid   = prof->MagSafeHpmUsid;
+            ctx->MagSafeStatus.Present = 1u;
+            ctx->MagSafeStatus.SpmiBus = prof->MagSafeHpmBus;
+            ctx->MagSafeStatus.HpmUsid = prof->MagSafeHpmUsid;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL, "MagSafe 3 HPM discovered: bus=%u usid=0x%02x\n",
+                      prof->MagSafeHpmBus, prof->MagSafeHpmUsid);
+        }
+    }
+
+    if (ctx->DisplayStateHandle == NULL) {
+        NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kTypecGuidConsoleDisplayState,
+            AppleTypeCDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle);
+        if (!NT_SUCCESS(pwrSt))
+            ctx->DisplayStateHandle = NULL;
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2003,6 +2533,10 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     ctx->Stopping = TRUE;
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -2021,6 +2555,7 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         UnmapIf(&ctx->Ports[p].DrdCfg,  &ctx->Ports[p].DrdCfgLen);
         ctx->Ports[p].Present = FALSE;
     }
+    ctx->MagSafePort.Present = FALSE;
     UnmapIf(&ctx->SpmiBase[0], &ctx->SpmiLen[0]);
     UnmapIf(&ctx->SpmiBase[1], &ctx->SpmiLen[1]);
     UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
@@ -2033,12 +2568,73 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     return STATUS_SUCCESS;
 }
 
+/* After S4 the SoC was cold-booted: put each port back to what PrepareHardware
+ * leaves (README "Hibernation", H1-H6). Soft state only; no MMIO. */
+static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present) {
+            continue;
+        }
+        port->HpmAwake              = FALSE;
+        port->ActivePhyMode         = APPLE_TYPEC_MODE_OFF;
+        port->ActiveFlipped         = FALSE;
+        port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
+        port->ReconfigCount         = 0u;
+        port->ModeRetryCooldown     = 0u;
+        port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+        port->ProxyPlugSettleTicks   = 0u;
+        port->ProxyUfpSwapAttempts   = 0u;
+        port->ProxyUfpSwapCooldown   = 0u;
+        port->ProxyUnplugStreakTicks = 0u;
+        port->ProxyGaidWaitTicks     = 0u;
+        port->ProxyGaidWakeRetries   = 0u;
+        port->ProxyGaidAttempted     = FALSE;
+        port->ProxyGaidNeedsWake     = FALSE;
+        port->ProxyUsb2State         = 0u;
+        port->DpAuxOn               = FALSE;
+        port->DpXbarRouted          = FALSE;
+        port->DpXbarLinkUp          = FALSE;
+        port->DpActivePairs         = 0u;
+        port->DpLinkRateMbps        = 0u;
+        port->DpXbarState           = 0u;
+        port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+    }
+    Ctx->MagSafePort.HpmAwake = FALSE;
+}
+
+/* Detect cold SoC power loss via ATCPHY hardware state (covers hybrid sleep as
+ * well as S4 hibernate when PowerActionHibernate was not signaled). */
+static BOOLEAN DetectHardwareColdResetLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present || port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || port->Core == NULL) {
+            continue;
+        }
+        if ((RegRead32(port->Core, ATCPHY_MISC) & ATCPHY_MISC_RESET_N) == 0u ||
+            (RegRead32(port->Core, ATCPHY_POWER_STAT) & ATCPHY_POWER_SLEEP_SMALL) == 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->Stopping = FALSE;
+    if (PreviousState == WdfPowerDeviceD3 &&
+        (ctx->HibernateExit || DetectHardwareColdResetLocked(ctx))) {
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "resume from S4/cold-D3: resetting port state to first-start values\n");
+        WdfWaitLockAcquire(ctx->DpLock, NULL);
+        ResetPortsAfterColdBootLocked(ctx);
+        WdfWaitLockRelease(ctx->DpLock);
+    }
+    ctx->HibernateExit = FALSE;
+    ctx->AuraUsbProxyCtlSupported = QueryAuraUsbProxyCtlCap();
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "D0Entry: AuraUsbProxyCtlSupported=%u\n",
+              ctx->AuraUsbProxyCtlSupported ? 1u : 0u);
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
@@ -2056,13 +2652,47 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
                 uint8_t s0 = 0;
                 (void)Ace3Exec4cc(ctx, port, "SSPS", &s0, 1, NULL, 0);
             }
+            port->ProxyGaidNeedsWake   = FALSE;
+            port->ProxyGaidWaitTicks   = 0u;
+            port->ProxyGaidWakeRetries = 0u;
         }
         PollOnePortLocked(ctx, port, TRUE);
     }
 
+    if (ctx->MagSafePort.Present) {
+        PAPPLE_TYPEC_PORT_STATE ms = &ctx->MagSafePort;
+        NTSTATUS wakeSt = SpmiWakeup(ctx, ms->SpmiBus, ms->HpmUsid);
+        ctx->MagSafeStatus.WakeStatus = (uint32_t)wakeSt;
+        ctx->MagSafeStatus.SspsStatus = (uint32_t)STATUS_SUCCESS;
+        if (NT_SUCCESS(wakeSt)) {
+            ms->HpmAwake = TRUE;
+            uint32_t modeCc = 0, preStatus = 0;
+            uint8_t pstate = 0xFFu;
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
+            (void)Ace3ReadReg(ctx, ms, ACE3_REG_STATUS, (uint8_t *)&preStatus, 4);
+            ctx->MagSafeStatus.PreWakeMode       = modeCc;
+            ctx->MagSafeStatus.PreWakePowerState = pstate;
+            ctx->MagSafeStatus.PreWakeStatus     = preStatus;
+            if (modeCc != 0x614D4244u /* 'DBMa' */ && pstate != 0u && pstate != 0xFFu) {
+                uint8_t s0 = 0u;
+                NTSTATUS sspsSt = Ace3Exec4cc(ctx, ms, "SSPS", &s0, 1, NULL, 0);
+                ctx->MagSafeStatus.SspsStatus = (uint32_t)sspsSt;
+            }
+            TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                      "MagSafe3 D0Entry: bus=%u usid=0x%02x preMode=0x%08x prePstate=0x%02x preSt=0x%08x sspsSt=0x%08x\n",
+                      ms->SpmiBus, ms->HpmUsid, modeCc, pstate, preStatus, ctx->MagSafeStatus.SspsStatus);
+        } else {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                      "MagSafe3 D0Entry: SpmiWakeup(bus=%u usid=0x%02x) failed 0x%08x\n",
+                      ms->SpmiBus, ms->HpmUsid, wakeSt);
+        }
+        PollMagSafeLocked(ctx, TRUE);
+    }
+
     WdfWaitLockRelease(ctx->Lock);
 
-    if (ctx->PollTimer != NULL) {
+    if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
     }
     return STATUS_SUCCESS;
@@ -2070,7 +2700,6 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
 
 NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
-    UNREFERENCED_PARAMETER(TargetState);
 
     ctx->Stopping = TRUE;
     if (ctx->PollTimer != NULL) {
@@ -2079,6 +2708,14 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    /* Fence: a hardware IOCTL already past its Stopping check finishes here (README Q4). */
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    WdfWaitLockAcquire(ctx->DpLock, NULL);
+    WdfWaitLockRelease(ctx->DpLock);
+    WdfWaitLockRelease(ctx->Lock);
+    ctx->HibernateExit =
+        (TargetState == WdfPowerDeviceD3 &&
+         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -2160,6 +2797,7 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     ctx = AppleTypeCGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->Stopping = TRUE; /* no hardware IOCTLs before the first D0Entry (README Q3) */
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
@@ -2205,6 +2843,9 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
     queueCfg.EvtIoDeviceControl = AppleTypeCEvtIoDeviceControl;
+    /* Not power-managed: AppleUsb4 calls in synchronously from its own D0Exit
+     * path, and a held request would hang sleep (README Q1/Q2). */
+    queueCfg.PowerManaged = WdfFalse;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &queueCfg, &attrs, WDF_NO_HANDLE);

@@ -1324,6 +1324,10 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
         !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     if (AgxwUsesAgx3Backend(Adapter)) {
+        if ((AgxwG17RenderIsPowerSuspended(Adapter) ||
+             AgxwG17RenderIsDisplayOff(Adapter)) &&
+            !AgxwG17RenderFencesOutstanding(Adapter))
+            return FALSE;
         if (AgxwG17IrqActive(Adapter)) {
             BOOLEAN need_timer_fast =
                 !WatchdogOnly &&
@@ -1409,6 +1413,20 @@ _Use_decl_annotations_
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter)
 {
     return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, TRUE, FALSE);
+}
+
+/* Cancel the completion watchdog/fast-poll timer while the GPU is power-suspended
+ * and idle so Modern Standby / S0ix does not wake a core every 250 ms. */
+_Use_decl_annotations_
+VOID AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    if (Adapter->HardwareCompletionPollExTimer != NULL)
+        (void)ExCancelTimer(Adapter->HardwareCompletionPollExTimer, NULL);
+    (void)KeCancelTimer(&Adapter->HardwareCompletionPollTimer);
+    (void)InterlockedExchange(&Adapter->HardwareCompletionPollFastArmed, 0);
+    (void)InterlockedExchange(&Adapter->HardwareCompletionPollTimerArmed, 0);
 }
 
 /* 0.45.0.0 Pillar 1: wake the PASSIVE completion worker directly from G17 IRQ DPC. */
@@ -2371,6 +2389,10 @@ static VOID AgxwCompletionHardwarePollTimer(
         &adapter->HardwareCompletionPollTimerArmed, 0);
     (void)InterlockedIncrement(&adapter->HardwareCompletionPollFireCount);
     if (adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started ||
+        (AgxwUsesAgx3Backend(adapter) &&
+         (AgxwG17RenderIsPowerSuspended(adapter) ||
+          AgxwG17RenderIsDisplayOff(adapter)) &&
+         !AgxwG17RenderFencesOutstanding(adapter)) ||
         InterlockedCompareExchange(
             &adapter->MailboxQuiescing, 0, 0) != 0 ||
         (InterlockedCompareExchange(

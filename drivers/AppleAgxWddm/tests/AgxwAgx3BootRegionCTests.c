@@ -245,12 +245,119 @@ static void test_tvb_grow_tally_profile(uint32_t profile)
     free(region_c);
 }
 
+/*
+ * Failure modes for G15C (T6031 / J516c) power-loss detection & cold restart:
+ *  FM-AGX-1: Warm S0ix (handoff AP/FW magic == PPL_MAGIC_27_2, TTBAT[0] intact,
+ *            PMGR_GFX actual == 0xf, ASC CPU_CONTROL RUN bit set) MUST return
+ *            AGXW_G17_POWER_KEPT and refuse agxw_g17_boot_run_cold().
+ *  FM-AGX-2: Cold S4 loss of handoff magic, TTBAT[0] root, PMGR_GFX domain, or
+ *            ASC CPU_CONTROL RUN bit MUST return the matching AGXW_G17_POWER_LOST_*
+ *            without reading MMIO when memory checks already detected loss.
+ *  FM-AGX-3: Power-loss detection MUST NOT dereference b->g15 (which is freed by
+ *            AgxwG17HeldRelease before agxw_g17_boot_run_cold calls power_lost
+ *            a second time) — derive PMGR_GFX solely from config.chip_id.
+ */
+struct g15_power_mock {
+    uint32_t pmgr_gfx;
+    uint32_t asc_ctrl;
+    uint32_t mmio_reads;
+};
+
+static uint32_t g15_mock_read32(void *ctx, uint32_t win, uint32_t off)
+{
+    struct g15_power_mock *m = (struct g15_power_mock *)ctx;
+    m->mmio_reads++;
+    if (win == AGXW_G17_WINDOW_SGX && off == 0xe80110u)
+        return m->pmgr_gfx;
+    if (win == AGXW_G17_WINDOW_GFX && off == 0x0044u)
+        return m->asc_ctrl;
+    return 0u;
+}
+
+static void wr64_le(uint8_t *buf, size_t off, uint64_t v)
+{
+    wr32_le(buf, off, (uint32_t)v);
+    wr32_le(buf, off + 4u, (uint32_t)(v >> 32));
+}
+
+static void test_g15c_power_lost(void)
+{
+    uint8_t *handoff = (uint8_t *)calloc(1u, 0x4000u);
+    uint8_t *ttbs = (uint8_t *)calloc(1u, 0x4000u);
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    struct g15_power_mock m;
+    const uint64_t magic = UINT64_C(0x4b1d000000000003);
+    const uint64_t lo_pa = UINT64_C(0x1002000000);
+    const uint64_t up_pa = UINT64_C(0x1002004000);
+    const uint64_t pa_mask = UINT64_C(0x3ffffffc000);
+
+    CHECK(handoff != NULL && ttbs != NULL && b != NULL);
+    memset(&m, 0, sizeof(m));
+    m.pmgr_gfx = 0x000000ffu; /* PS_ACTUAL == 0xf */
+    m.asc_ctrl = 0x00000010u; /* ASC_RUN_BIT */
+
+    b->attempted = 1u;
+    b->running = 1u;
+    b->config.is_g15c = 1u;
+    b->config.chip_id = 0x6031u;
+    b->config.regions[AGXW_G17_REGION_HANDOFF].cpu = handoff;
+    b->config.regions[AGXW_G17_REGION_HANDOFF].size = 0x4000u;
+    b->config.regions[AGXW_G17_REGION_TTBS].cpu = ttbs;
+    b->config.regions[AGXW_G17_REGION_TTBS].size = 0x4000u;
+    b->trace.lower_root = lo_pa;
+    b->trace.upper_root = up_pa;
+    b->g15 = NULL; /* FM-AGX-3: must work with b->g15 == NULL! */
+    b->ops.context = &m;
+    b->ops.read32 = g15_mock_read32;
+
+    /* Seed live warm-S0ix state */
+    wr64_le(handoff, 0x00u, magic);
+    wr64_le(handoff, 0x08u, magic);
+    wr64_le(ttbs, 0x00u, (lo_pa & pa_mask) | 1u);
+    wr64_le(ttbs, 0x08u, (up_pa & pa_mask) | 1u);
+
+    /* FM-AGX-1: warm S0ix -> POWER_KEPT */
+    CHECK(agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_KEPT);
+
+    /* FM-AGX-2a: handoff cleared -> POWER_LOST_HANDOFF with zero MMIO reads */
+    m.mmio_reads = 0u;
+    wr64_le(handoff, 0x00u, 0u);
+    CHECK(agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_LOST_HANDOFF);
+    CHECK(m.mmio_reads == 0u);
+    wr64_le(handoff, 0x00u, magic);
+
+    /* FM-AGX-2b: TTBAT[0] cleared -> POWER_LOST_ROOT with zero MMIO reads */
+    m.mmio_reads = 0u;
+    wr64_le(ttbs, 0x08u, 0u);
+    CHECK(agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_LOST_ROOT);
+    CHECK(m.mmio_reads == 0u);
+    wr64_le(ttbs, 0x08u, (up_pa & pa_mask) | 1u);
+
+    /* FM-AGX-2c: PMGR_GFX domain off -> POWER_LOST_DOMAIN without touching ASC */
+    m.mmio_reads = 0u;
+    m.pmgr_gfx = 0x00000000u;
+    CHECK(agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_LOST_DOMAIN);
+    CHECK(m.mmio_reads == 1u);
+    m.pmgr_gfx = 0x000000ffu;
+
+    /* FM-AGX-2d: ASC CPU_CONTROL RUN == 0 -> POWER_LOST_CPU */
+    m.mmio_reads = 0u;
+    m.asc_ctrl = 0x00000000u;
+    CHECK(agxw_g17_boot_power_lost(b) == AGXW_G17_POWER_LOST_CPU);
+    CHECK(m.mmio_reads == 2u);
+
+    free(b);
+    free(ttbs);
+    free(handoff);
+}
+
 int main(void)
 {
     test_effort_profile(AGXW_G17_PROFILE_25G76);
     test_effort_profile(AGXW_G17_PROFILE_26B123);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_25G76);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_26B123);
-    puts("agxw-agx3-boot-regionc: PASS (25G76 + 26B123 effort order & power_assert_tally)");
+    test_g15c_power_lost();
+    puts("agxw-agx3-boot-regionc: PASS (25G76 + 26B123 effort order, power_assert_tally, G15C power_lost)");
     return 0;
 }

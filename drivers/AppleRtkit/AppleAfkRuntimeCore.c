@@ -139,7 +139,8 @@ int ntasi_afk_runtime_start(struct ntasi_afk_runtime *runtime)
 {
     int status;
 
-    if (runtime == NULL || runtime->state != NTASI_AFK_STATE_RESET) {
+    if (runtime == NULL || runtime->ops.send == NULL ||
+        runtime->state != NTASI_AFK_STATE_RESET) {
         return NTASI_AFK_RUNTIME_ERR_STATE;
     }
     status = send_payload(runtime, ntasi_afk_msg_init());

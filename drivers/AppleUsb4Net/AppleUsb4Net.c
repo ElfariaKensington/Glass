@@ -67,6 +67,9 @@ typedef struct _USB4NET_ADAPTER {
     /* Dedicated RX + link-monitor worker thread */
     PKTHREAD                 WorkerThread;
     KEVENT                   StopEvent;
+    KEVENT                   WakeEvent;
+    volatile LONG            DisplayOff;
+    PVOID                    DisplayPowerHandle;
 
     /* NDIS statistics */
     uint64_t                 TxOk;
@@ -78,6 +81,37 @@ typedef struct _USB4NET_ADAPTER {
 } USB4NET_ADAPTER, *PUSB4NET_ADAPTER;
 
 static NDIS_HANDLE gMiniportDriverHandle = NULL;
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kUsb4NetGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+Usb4NetDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+)
+{
+    PUSB4NET_ADAPTER adp = (PUSB4NET_ADAPTER)Context;
+    LONG off;
+    LONG prev;
+
+    if (adp == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kUsb4NetGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&adp->DisplayOff, off);
+    if (off == 0 && prev != 0 && InterlockedCompareExchange(&adp->Halting, 0, 0) == 0) {
+        KeSetEvent(&adp->WakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
 
 static const NDIS_OID gSupportedOids[] = {
     OID_GEN_SUPPORTED_LIST,
@@ -582,21 +616,28 @@ static VOID Usb4NetWorkerThread(PVOID Context)
 {
     PUSB4NET_ADAPTER adp = (PUSB4NET_ADAPTER)Context;
     LARGE_INTEGER idleDelay;
-    idleDelay.QuadPart = -2000LL; /* 200 us when idle for sub-ms TCP RTT */
-    LARGE_INTEGER bindDelay;
-    bindDelay.QuadPart = -2500000LL; /* 250 ms while waiting for AppleUsb4 */
+    idleDelay.QuadPart = -2000LL; /* 200 us when active & idle for sub-ms TCP RTT */
+    LARGE_INTEGER slowDelay;
+    slowDelay.QuadPart = -2500000LL; /* 250 ms while unbound, disconnected, paused, or display off */
+    PVOID waitObjects[2] = { &adp->StopEvent, &adp->WakeEvent };
 
     uint32_t linkCheckDiv = 0;
 
     while (InterlockedCompareExchange(&adp->Halting, 0, 0) == 0) {
+        BOOLEAN dispOff = InterlockedCompareExchange(&adp->DisplayOff, 0, 0) != 0;
+
         if (!adp->Bound) {
             if (!BindUsb4Interface(adp)) {
-                KeWaitForSingleObject(&adp->StopEvent, Executive, KernelMode, FALSE, &bindDelay);
+                NTSTATUS ws = KeWaitForMultipleObjects(
+                    2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
+                    dispOff ? NULL : &slowDelay, NULL);
+                if (ws == STATUS_WAIT_0)
+                    break;
                 continue;
             }
         }
 
-        /* Periodically check link state (every ~200 ms when idle, or immediately on first bind) */
+        /* Periodically check link state (every ~200-250 ms, or immediately on bind/wake) */
         if (linkCheckDiv == 0) {
             BOOLEAN conn = FALSE;
             uint32_t gbps = 0;
@@ -607,12 +648,20 @@ static VOID Usb4NetWorkerThread(PVOID Context)
                 adp->LinkSpeedGbps = gbps;
                 IndicateLinkState(adp, conn, gbps);
             }
-            linkCheckDiv = 1000u;
+            linkCheckDiv = (dispOff || !adp->LinkConnected) ? 1u : 1000u;
         }
         linkCheckDiv--;
 
         if (!adp->LinkConnected || InterlockedCompareExchange(&adp->Paused, 0, 0) != 0) {
-            KeWaitForSingleObject(&adp->StopEvent, Executive, KernelMode, FALSE, &idleDelay);
+            /* Disconnected or paused: never spin at 5,000 Hz (200 us).
+             * Sleep indefinitely while display is off (woken on DisplayOn/Restart/Halt)
+             * or poll at 250 ms when display is on. */
+            linkCheckDiv = 0;
+            NTSTATUS ws = KeWaitForMultipleObjects(
+                2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
+                dispOff ? NULL : &slowDelay, NULL);
+            if (ws == STATUS_WAIT_0)
+                break;
             continue;
         }
 
@@ -633,7 +682,13 @@ static VOID Usb4NetWorkerThread(PVOID Context)
         FlushRxBatch(adp, &batch);
 
         if (batch.TotalIndicated == 0) {
-            KeWaitForSingleObject(&adp->StopEvent, Executive, KernelMode, FALSE, &idleDelay);
+            PLARGE_INTEGER delay = dispOff ? &slowDelay : &idleDelay;
+            if (dispOff)
+                linkCheckDiv = 0;
+            NTSTATUS ws = KeWaitForMultipleObjects(
+                2, waitObjects, WaitAny, Executive, KernelMode, FALSE, delay, NULL);
+            if (ws == STATUS_WAIT_0)
+                break;
         }
     }
 
@@ -672,6 +727,7 @@ static NDIS_STATUS MiniportInitializeEx(
     RtlCopyMemory(adp->CurrentMac, adp->PermanentMac, 6u);
 
     KeInitializeEvent(&adp->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&adp->WakeEvent, SynchronizationEvent, FALSE);
 
     /* Opportunistic bind before reporting MAC to NDIS */
     (void)BindUsb4Interface(adp);
@@ -756,10 +812,27 @@ static NDIS_STATUS MiniportInitializeEx(
         return status;
     }
 
+    {
+        PDEVICE_OBJECT fdo = NULL;
+        NdisMGetDeviceProperty(MiniportAdapterHandle, NULL, &fdo, NULL, NULL, NULL);
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                fdo,
+                &kUsb4NetGuidConsoleDisplayState,
+                Usb4NetDisplayStateCallback,
+                adp,
+                &adp->DisplayPowerHandle))) {
+            adp->DisplayPowerHandle = NULL;
+        }
+    }
+
     HANDLE threadHandle = NULL;
     NTSTATUS ntSt = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
                                          Usb4NetWorkerThread, adp);
     if (!NT_SUCCESS(ntSt)) {
+        if (adp->DisplayPowerHandle != NULL) {
+            PoUnregisterPowerSettingCallback(adp->DisplayPowerHandle);
+            adp->DisplayPowerHandle = NULL;
+        }
         FreeRxPool(adp);
         UnbindUsb4Interface(adp);
         ExFreePoolWithTag(adp, USB4NET_TAG);
@@ -780,6 +853,10 @@ static VOID MiniportHaltEx(NDIS_HANDLE MiniportAdapterContext, NDIS_HALT_ACTION 
 
     InterlockedExchange(&adp->Paused, 1);
     InterlockedExchange(&adp->Halting, 1);
+    if (adp->DisplayPowerHandle != NULL) {
+        PoUnregisterPowerSettingCallback(adp->DisplayPowerHandle);
+        adp->DisplayPowerHandle = NULL;
+    }
     KeSetEvent(&adp->StopEvent, IO_NO_INCREMENT, FALSE);
 
     if (adp->WorkerThread) {
@@ -818,6 +895,7 @@ static NDIS_STATUS MiniportRestart(NDIS_HANDLE MiniportAdapterContext, PNDIS_MIN
     UNREFERENCED_PARAMETER(Params);
     PUSB4NET_ADAPTER adp = (PUSB4NET_ADAPTER)MiniportAdapterContext;
     InterlockedExchange(&adp->Paused, 0);
+    KeSetEvent(&adp->WakeEvent, IO_NO_INCREMENT, FALSE);
     return NDIS_STATUS_SUCCESS;
 }
 

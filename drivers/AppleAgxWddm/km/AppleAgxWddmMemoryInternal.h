@@ -241,6 +241,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     MEMORY_CACHING_TYPE PoolCacheType;
     BOOLEAN PoolLeaseActive;
     BOOLEAN G17PrimaryLease;
+    ULONG *G17PrimaryIndices;
     AGXW_ALLOCATION_FALLBACK_RECORD Records[ANYSIZE_ARRAY];
 } AGXW_ALLOCATION_FALLBACK_BLOCK,
     *PAGXW_ALLOCATION_FALLBACK_BLOCK;
@@ -287,7 +288,7 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
 #define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
 #define AGXW_G17_PRIMARY_PAGES_J813 8192u
-#define AGXW_G17_PRIMARY_PAGES_J514S 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games */
+#define AGXW_G17_PRIMARY_PAGES_J514S 24576u /* 384 MiB: fits DWM + dual-display + fullscreen 3024x1964 games */
 #define AGXW_G17_PRIMARY_PAGES_J804 16384u /* 256 MiB: fits DWM + fullscreen 3024x1964 games */
 #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
 #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
@@ -447,6 +448,11 @@ struct _AGXW_PRIMARY_WRITE_SET {
     BOOLEAN HasNonPrimaryShadowWrites;
     uint64_t AcquiredUatGeneration;
     uint64_t AcquiredShadowGeneration;
+    uint32_t DirectWriteRangeCount;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectWriteRanges[20];
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;
