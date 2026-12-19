@@ -206,8 +206,9 @@
 #define NTASI_MCA_MIC_PERIODS       4u
 
 /* How often the capture rings are drained.  There is no interrupt: see
- * README.md, "No interrupt by design". */
-#define NTASI_MCA_CAPTURE_TIMER_MS 4u
+ * README.md, "No interrupt by design".  2 ms divides the 10 ms (480-frame)
+ * render period evenly, eliminating the 8/12 ms notification beat. */
+#define NTASI_MCA_CAPTURE_TIMER_MS 2u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -388,6 +389,14 @@ typedef struct _NTASI_MCA_RENDER {
     ULONG64 PeriodsQueued;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
 
+#define NTASI_MCA_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_MCA_PACKET_NOTIFY {
+    PVOID     Stream;     /* ACXSTREAM, referenced while queued */
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_MCA_PACKET_NOTIFY;
+
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
 typedef struct _NTASI_MCA_ADAPTER {
     WDFDEVICE           Device;
@@ -530,6 +539,10 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               AcxRenderCircuit;
     PVOID               AcxRenderStreamContext;
     BOOLEAN             AcxRenderStreamRunning;
+
+    /* Deferred WaveRT packet-complete notifications flushed after CaptureLock release. */
+    NTASI_MCA_PACKET_NOTIFY PendingNotifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG                   PendingNotifyCount;
 
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
