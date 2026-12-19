@@ -4091,22 +4091,43 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
     return st;
 }
 
-/* D3: stop the firmware and power the engine off. Mappings and programs stay. */
+/*
+ * D3: stop the firmware and power the engine off. Mappings and programs stay.
+ * The ISP has to let go of its endpoint first, while the engine still answers:
+ * its firmware rings this engine's doorbell as long as the endpoint is set, and
+ * a write to the powered-down block hangs the fabric. It attaches again at the
+ * next stream start after D0.
+ */
 VOID
 AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
+    PAPPLE_ANE_PEER_REVOKE revoke;
+    PVOID ctx;
+
     if (!dev)
         return;
     ExAcquireFastMutex(&dev->Lock);
-    if (!dev->Suspended) {
-        dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
-        if (dev->Powered) {
-            (void)AneCleanStop(dev);
-            /* Not READY, so nothing is loaded or executed; a later start boots again. */
-            dev->Stage = ANE_STAGE_ERROR;
-        }
-        dev->Suspended = TRUE;
+    if (dev->Suspended) {
+        ExReleaseFastMutex(&dev->Lock);
+        return;
+    }
+    dev->Suspended = TRUE;      /* refuses a new attach from here on */
+    revoke = dev->PeerRevoke;
+    ctx = dev->PeerRevokeContext;
+    ExReleaseFastMutex(&dev->Lock);
+
+    /* PASSIVE_LEVEL, no lock held: the peer detaches from inside this call. */
+    if (revoke)
+        revoke(ctx);
+
+    ExAcquireFastMutex(&dev->Lock);
+    AnePeerDetachLocked(dev);
+    dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
+    if (dev->Powered) {
+        (void)AneCleanStop(dev);
+        /* Not READY, so nothing is loaded or executed; a later start boots again. */
+        dev->Stage = ANE_STAGE_ERROR;
     }
     ExReleaseFastMutex(&dev->Lock);
 }
@@ -4320,6 +4341,7 @@ AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
+                  dev->Suspended ? STATUS_DEVICE_NOT_READY :
                   AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
     if (NT_SUCCESS(st)) {
         dev->PeerRevoke = Peer->Revoke;
