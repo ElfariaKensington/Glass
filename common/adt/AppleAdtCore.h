@@ -33,6 +33,7 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
 #define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
+#define APPLE_ADT_MAP_BYTES_T6050    0xB8000u /* 736 KiB (T6050 / M5 Pro ADT) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -175,8 +176,9 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6031u:
     case 0x6034u:
     case 0x6041u:
-    case 0x6050u:
         return APPLE_ADT_MAP_BYTES_LARGE;
+    case 0x6050u:
+        return APPLE_ADT_MAP_BYTES_T6050;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
     }

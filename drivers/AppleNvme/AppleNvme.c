@@ -182,6 +182,12 @@ InferCrashDumpProfile(
         ranges[3].RangeInMemory &&
         ranges[3].RangeLength >= APPLE_NVME_POSTOFFICE_MIN_SIZE)
         return AppleNvmeProfileModernSart4;
+    if ((ULONGLONG)ranges[0].RangeStart.QuadPart == NTASI_ANS_T6050_ASC_BASE &&
+        ranges[2].RangeLength >= APPLE_NVME_SART_V4_REQUIRED &&
+        ConfigInfo->NumberOfAccessRanges > 3 &&
+        ranges[3].RangeInMemory &&
+        ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED)
+        return AppleNvmeProfileModernSart4;
     if (ntasi_ans_pmgr_soc_for_asc_base(
             (ULONGLONG)ranges[0].RangeStart.QuadPart) == NULL &&
         !(ConfigInfo->NumberOfAccessRanges > 3 &&
@@ -3904,10 +3910,14 @@ MapResources(
                         APPLE_NVME_SART_V3_REQUIRED :
                         APPLE_NVME_SART_V02_REQUIRED);
     {
-        ULONG requiredCpu = Adapter->Profile == AppleNvmeProfileModernSart4 ?
+        BOOLEAN isAscWrapV8 = (BOOLEAN)(
+            Adapter->Profile == AppleNvmeProfileModernSart4 &&
+            ((ULONGLONG)ranges[0].RangeStart.QuadPart == NTASI_ANS_T8152_ASC_BASE ||
+             ranges[0].RangeLength < APPLE_NVME_MAILBOX_REQUIRED));
+        ULONG requiredCpu = isAscWrapV8 ?
                             APPLE_NVME_T8152_CPU_REQUIRED :
                             APPLE_NVME_MAILBOX_REQUIRED;
-        ULONG requiredNvme = Adapter->Profile == AppleNvmeProfileModernSart4 ?
+        ULONG requiredNvme = isAscWrapV8 ?
                              APPLE_NVME_T8152_NVME_REQUIRED :
                              APPLE_NVME_NVME_REQUIRED;
 
@@ -3921,80 +3931,87 @@ MapResources(
                     ranges[2].RangeLength, requiredSart);
             return FALSE;
         }
-    }
 
-    Adapter->CpuBase = StorPortGetDeviceBase(
-        Adapter, ConfigInfo->AdapterInterfaceType,
-        ConfigInfo->SystemIoBusNumber, ranges[0].RangeStart,
-        ranges[0].RangeLength, FALSE);
-    Adapter->NvmeBase = StorPortGetDeviceBase(
-        Adapter, ConfigInfo->AdapterInterfaceType,
-        ConfigInfo->SystemIoBusNumber, ranges[1].RangeStart,
-        ranges[1].RangeLength, FALSE);
-    Adapter->SartBase = StorPortGetDeviceBase(
-        Adapter, ConfigInfo->AdapterInterfaceType,
-        ConfigInfo->SystemIoBusNumber, ranges[2].RangeStart,
-        ranges[2].RangeLength, FALSE);
-    /* T8152 (ASCWrap-v8 / SARTv4) carries its post-office mailbox window as
-     * _CRS range 3 (either exact 0x80-byte window at +0x300 or the enclosing
-     * 16 KiB post-office page where mailbox 3 lives at +0x300). */
-    if (Adapter->Profile == AppleNvmeProfileModernSart4) {
-        if (ConfigInfo->NumberOfAccessRanges <= 3 ||
-            !ranges[3].RangeInMemory ||
-            ranges[3].RangeLength < APPLE_NVME_POSTOFFICE_MIN_SIZE) {
-            ANS_LOG("FATAL _CRS rejected: SARTv4/ASCWrap-v8 requires post-office "
-                    "mailbox range at r3 (ranges=%lu)\n",
+        Adapter->CpuBase = StorPortGetDeviceBase(
+            Adapter, ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber, ranges[0].RangeStart,
+            ranges[0].RangeLength, FALSE);
+        Adapter->NvmeBase = StorPortGetDeviceBase(
+            Adapter, ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber, ranges[1].RangeStart,
+            ranges[1].RangeLength, FALSE);
+        Adapter->SartBase = StorPortGetDeviceBase(
+            Adapter, ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber, ranges[2].RangeStart,
+            ranges[2].RangeLength, FALSE);
+        /* T8152 (ASCWrap-v8 / SARTv4) carries its post-office mailbox window as
+         * _CRS range 3 (either exact 0x80-byte window at +0x300 or the enclosing
+         * 16 KiB post-office page where mailbox 3 lives at +0x300). */
+        if (isAscWrapV8) {
+            if (ConfigInfo->NumberOfAccessRanges <= 3 ||
+                !ranges[3].RangeInMemory ||
+                ranges[3].RangeLength < APPLE_NVME_POSTOFFICE_MIN_SIZE) {
+                ANS_LOG("FATAL _CRS rejected: SARTv4/ASCWrap-v8 requires post-office "
+                        "mailbox range at r3 (ranges=%lu)\n",
+                        ConfigInfo->NumberOfAccessRanges);
+                return FALSE;
+            }
+            Adapter->MailboxAperturePhysical =
+                (ULONGLONG)ranges[3].RangeStart.QuadPart;
+            Adapter->MailboxLength = ranges[3].RangeLength;
+            Adapter->MailboxMappingBase = StorPortGetDeviceBase(
+                Adapter, ConfigInfo->AdapterInterfaceType,
+                ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
+                ranges[3].RangeLength, FALSE);
+            if (Adapter->MailboxMappingBase != NULL) {
+                ULONG mboxOffset =
+                    ((Adapter->MailboxAperturePhysical & 0xfffu) == 0 &&
+                     Adapter->MailboxLength >= 0x380u) ? 0x300u : 0u;
+                Adapter->MailboxBase = Adapter->MailboxMappingBase + mboxOffset;
+            }
+            ANS_LOG("_CRS: ASCWrap-v8 post-office mailbox r3=%08llx%08llx/+%lx "
+                    "mapped=%p (base=%p)\n",
+                    (ULONGLONG)(Adapter->MailboxAperturePhysical >> 32),
+                    (ULONGLONG)(Adapter->MailboxAperturePhysical & 0xffffffffu),
+                    Adapter->MailboxLength,
+                    (PVOID)Adapter->MailboxMappingBase,
+                    (PVOID)Adapter->MailboxBase);
+        } else if (ConfigInfo->NumberOfAccessRanges > 3 &&
+                   ranges[3].RangeInMemory &&
+                   ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED) {
+            Adapter->NvmeCtrlAperturePhysical =
+                (ULONGLONG)ranges[3].RangeStart.QuadPart;
+            Adapter->NvmeCtrlLength = ranges[3].RangeLength;
+            Adapter->NvmeCtrlBase = StorPortGetDeviceBase(
+                Adapter, ConfigInfo->AdapterInterfaceType,
+                ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
+                ranges[3].RangeLength, FALSE);
+            Adapter->NvmeHw = &ntasi_ans_hw_secure_bar;
+            if (Adapter->Profile == AppleNvmeProfileModernSart4)
+                Adapter->AscHw = &ntasi_asc_hw_v4;
+            ANS_LOG("_CRS: secure NVMe controller BAR r3=%08llx%08llx/+%lx "
+                    "mapped=%u; selected split-BAR register contract\n",
+                    (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical >> 32),
+                    (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
+                    Adapter->NvmeCtrlLength,
+                    Adapter->NvmeCtrlBase != NULL ? 1u : 0u);
+        } else if (Adapter->Profile == AppleNvmeProfileModernSart4) {
+            ANS_LOG("FATAL _CRS rejected: SARTv4/ASCWrap-v6 requires split "
+                    "secure NVMe BAR at r3 (ranges=%lu)\n",
                     ConfigInfo->NumberOfAccessRanges);
             return FALSE;
+        } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                       NTASI_ANS_T6030_ASC_BASE ||
+                   (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                       NTASI_ANS_T8122_ASC_BASE ||
+                   (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                       NTASI_ANS_T6031_ASC_BASE ||
+                   (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                       NTASI_ANS_T8103_ASC_BASE) {
+            Adapter->NvmeHw = &ntasi_ans_hw_t603x;
+            ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
+                    "no-+0x24008 UNKNOWN_CTRL register contract\n");
         }
-        Adapter->MailboxAperturePhysical =
-            (ULONGLONG)ranges[3].RangeStart.QuadPart;
-        Adapter->MailboxLength = ranges[3].RangeLength;
-        Adapter->MailboxMappingBase = StorPortGetDeviceBase(
-            Adapter, ConfigInfo->AdapterInterfaceType,
-            ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
-            ranges[3].RangeLength, FALSE);
-        if (Adapter->MailboxMappingBase != NULL) {
-            ULONG mboxOffset =
-                ((Adapter->MailboxAperturePhysical & 0xfffu) == 0 &&
-                 Adapter->MailboxLength >= 0x380u) ? 0x300u : 0u;
-            Adapter->MailboxBase = Adapter->MailboxMappingBase + mboxOffset;
-        }
-        ANS_LOG("_CRS: ASCWrap-v8 post-office mailbox r3=%08llx%08llx/+%lx "
-                "mapped=%p (base=%p)\n",
-                (ULONGLONG)(Adapter->MailboxAperturePhysical >> 32),
-                (ULONGLONG)(Adapter->MailboxAperturePhysical & 0xffffffffu),
-                Adapter->MailboxLength,
-                (PVOID)Adapter->MailboxMappingBase,
-                (PVOID)Adapter->MailboxBase);
-    } else if (ConfigInfo->NumberOfAccessRanges > 3 &&
-               ranges[3].RangeInMemory &&
-               ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED) {
-        Adapter->NvmeCtrlAperturePhysical =
-            (ULONGLONG)ranges[3].RangeStart.QuadPart;
-        Adapter->NvmeCtrlLength = ranges[3].RangeLength;
-        Adapter->NvmeCtrlBase = StorPortGetDeviceBase(
-            Adapter, ConfigInfo->AdapterInterfaceType,
-            ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
-            ranges[3].RangeLength, FALSE);
-        Adapter->NvmeHw = &ntasi_ans_hw_secure_bar;
-        ANS_LOG("_CRS: secure NVMe controller BAR r3=%08llx%08llx/+%lx "
-                "mapped=%u; selected split-BAR register contract\n",
-                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical >> 32),
-                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
-                Adapter->NvmeCtrlLength,
-                Adapter->NvmeCtrlBase != NULL ? 1u : 0u);
-    } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
-                   NTASI_ANS_T6030_ASC_BASE ||
-               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
-                   NTASI_ANS_T8122_ASC_BASE ||
-               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
-                   NTASI_ANS_T6031_ASC_BASE ||
-               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
-                   NTASI_ANS_T8103_ASC_BASE) {
-        Adapter->NvmeHw = &ntasi_ans_hw_t603x;
-        ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
-                "no-+0x24008 UNKNOWN_CTRL register contract\n");
     }
     if (!Adapter->CrashDumpMode) {
         if (Adapter->PmgrResourcesPresent) {

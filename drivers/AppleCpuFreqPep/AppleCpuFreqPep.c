@@ -1799,7 +1799,10 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         gDomains[i].ThermalMaxState = (LONG)desc->MaxState;
         gDomains[i].LpmMaxState = desc->MaxState;
         gDomains[i].PowerCapState = (LONG)desc->MaxState;
-        gDomains[i].Members = desc->Members;
+        gDomains[i].Members =
+            (gResolvedProfile.LiveDomainMembers[i] > 0u)
+                ? gResolvedProfile.LiveDomainMembers[i]
+                : desc->Members;
         gDomains[i].Faulted = 0;
         gDomains[i].LastStatus = STATUS_SUCCESS;
 

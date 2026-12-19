@@ -12,6 +12,12 @@
  */
 struct ntasi_aic3_csrt_v1 ntasi_aic3_t6050_fixture(void);
 
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6050_j714s_fixture(void);
+
+#define NTASI_AIC3_T6050_ALIAS_COUNT 4u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6050_aliases(size_t *count);
+
 /*
  * T8142 / J813 (M5 MacBook Air).  Every value below was read off the live
  * machine by m1n1's src/aic.c, which takes them from the ADT and from CAP0 /

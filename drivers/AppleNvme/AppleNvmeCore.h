@@ -299,6 +299,13 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS UINT64_C(0x380)
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS UINT64_C(0x388)
 
+/* Live-measured T6050/J714s layout from /arm-io/pmgr (ps-group[1] base 0x280900000). */
+#define NTASI_ANS_T6050_ASC_BASE                  UINT64_C(0x419600000)
+#define NTASI_ANS_PMGR_T6050_BASE                 UINT64_C(0x280900000)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_ST0     UINT64_C(0x128)
+#define NTASI_ANS_PMGR_T6050_OFFSET_ANS           UINT64_C(0x140)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_SYS_ST0 UINT64_C(0x150)
+
 /* Live-measured T8142/J813 layout carried by M5-Dev. */
 #define NTASI_ANS_T8142_ASC_BASE                 UINT64_C(0x481600000)
 #define NTASI_ANS_PMGR_T8142_BASE                UINT64_C(0x380700000)

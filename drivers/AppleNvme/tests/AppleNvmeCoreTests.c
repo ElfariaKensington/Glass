@@ -985,12 +985,28 @@ static void test_pmgr_new_soc_layouts(void)
 {
     const struct ntasi_ans_pmgr_soc_layout *t604x =
         ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T604X_ASC_BASE);
+    const struct ntasi_ans_pmgr_soc_layout *t6050 =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T6050_ASC_BASE);
     const struct ntasi_ans_pmgr_soc_layout *t8142 =
         ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8142_ASC_BASE);
     uint64_t addresses[NTASI_ANS_PMGR_DOMAIN_COUNT];
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
     unsigned int index;
+
+    check(t6050 != NULL && t6050->block_base == UINT64_C(0x280900000) &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x128u &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x140u &&
+              t6050->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x150u,
+          "T6050/J714s ASC fingerprint selects live PMGR ps-group[1] offsets");
+    for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+        addresses[index] = t6050->offset[index]
+                               ? t6050->block_base + t6050->offset[index]
+                               : 0u;
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t6050, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "live T6050/J714s PMGR addresses validate");
 
     check(t604x != NULL && t604x->block_base == UINT64_C(0x502280000),
           "T6040/T6041 ASC fingerprint selects the production PMGR block");

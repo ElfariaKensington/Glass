@@ -104,6 +104,7 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     APPLE_CPUFREQ_SOC_PROFILE Profile;
     uint32_t StateMhzStorage[APPLE_CPUFREQ_CORE_MAX_DOMAINS][APPLE_CPUFREQ_CORE_MAX_STATES];
     uint32_t AdtOppDomainMask;      /* Bit i set when domain i OPP ladder came from live ADT */
+    uint32_t LiveDomainMembers[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     bool AuraCppcOwned;             /* True when /chosen/aura,windows-cppc-v1 != 0 */
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 

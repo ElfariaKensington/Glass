@@ -37,6 +37,30 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t6050_fixture(void)
     };
 }
 
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6050_j714s_fixture(void)
+{
+    struct ntasi_aic3_csrt_v1 payload = ntasi_aic3_t6050_fixture();
+    payload.flags = NTASI_AIC3_CSRT_FLAG_VALUES_RESOLVED;
+    return payload;
+}
+
+static const struct ntasi_csrt_alias_entry_v1 t6050_j714s_aliases[] = {
+    {996, 2338}, /* ans: internal NVMe storage (interrupts[4]) */
+    {997, 1419}, /* usb-drd0: xHCI host (interrupts[0]) */
+    {998, 1451}, /* usb-drd1: xHCI host (interrupts[0]) */
+    {999, 1483}, /* usb-drd2: xHCI host (interrupts[0]) */
+};
+
+_Static_assert(sizeof(t6050_j714s_aliases) / sizeof(t6050_j714s_aliases[0]) ==
+                   NTASI_AIC3_T6050_ALIAS_COUNT,
+               "T6050 J714s alias count must match the declared constant");
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6050_aliases(size_t *count)
+{
+    *count = sizeof(t6050_j714s_aliases) / sizeof(t6050_j714s_aliases[0]);
+    return t6050_j714s_aliases;
+}
+
 /*
  * T8142 / J813.  Provenance, field by field, from m1n1's src/aic.c on the live
  * machine (it prints the summary line
