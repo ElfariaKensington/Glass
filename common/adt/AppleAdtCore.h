@@ -414,6 +414,97 @@ AppleAdtDetectChipId(const uint8_t *buf, uint32_t size)
     return query.Chosen != 0u ? query.Chosen : query.Compatible;
 }
 
+static __inline int
+AppleAdtIsValidUnicastMac(const uint8_t mac[6])
+{
+    int anyNonZero = 0;
+    int anyNonFF = 0;
+    if (!mac || (mac[0] & 1u) != 0u)
+        return 0;
+    for (unsigned i = 0u; i < 6u; ++i) {
+        if (mac[i] != 0x00u)
+            anyNonZero = 1;
+        if (mac[i] != 0xFFu)
+            anyNonFF = 1;
+    }
+    return anyNonZero && anyNonFF;
+}
+
+typedef struct _APPLE_ADT_WIFI_MAC_QUERY {
+    int ArmIoWlanValid;
+    uint8_t ArmIoWlanMac[6];
+    int ChosenWifiValid;
+    uint8_t ChosenWifiMac[6];
+} APPLE_ADT_WIFI_MAC_QUERY;
+
+static int
+AppleAdtWifiMacCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_WIFI_MAC_QUERY *q = (APPLE_ADT_WIFI_MAC_QUERY *)userCtx;
+    (void)propRawSize;
+
+    if (propSize != 6u || !AppleAdtIsValidUnicastMac(propVal))
+        return 1;
+
+    if (depth == 2u &&
+        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(path[2], pathLen[2], "wlan") &&
+        AppleAdtStrEq(propName, 32u, "local-mac-address")) {
+        for (unsigned i = 0u; i < 6u; ++i)
+            q->ArmIoWlanMac[i] = propVal[i];
+        q->ArmIoWlanValid = 1;
+    } else if (depth == 1u &&
+               AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+               AppleAdtStrEq(propName, 32u, "mac-address-wifi0")) {
+        for (unsigned i = 0u; i < 6u; ++i)
+            q->ChosenWifiMac[i] = propVal[i];
+        q->ChosenWifiValid = 1;
+    }
+    return 1;
+}
+
+/*
+ * Resolve the factory Wi-Fi MAC address from the live ADT.
+ * Prefers /arm-io/wlan local-mac-address and falls back to /chosen
+ * mac-address-wifi0, rejecting multicast, all-zero, and broadcast values.
+ */
+static __inline int
+AppleAdtQueryWifiMac(const uint8_t *buf, uint32_t size, uint8_t outMac[6])
+{
+    APPLE_ADT_WIFI_MAC_QUERY q;
+    uint8_t *p = (uint8_t *)&q;
+
+    if (!outMac)
+        return 0;
+    for (unsigned i = 0u; i < 6u; ++i)
+        outMac[i] = 0u;
+    if (!buf || size < 64u)
+        return 0;
+    for (size_t i = 0; i < sizeof(q); ++i)
+        p[i] = 0u;
+
+    (void)AppleAdtWalkProps(buf, size, AppleAdtWifiMacCallback, &q);
+    if (q.ArmIoWlanValid) {
+        for (unsigned i = 0u; i < 6u; ++i)
+            outMac[i] = q.ArmIoWlanMac[i];
+        return 1;
+    }
+    if (q.ChosenWifiValid) {
+        for (unsigned i = 0u; i < 6u; ++i)
+            outMac[i] = q.ChosenWifiMac[i];
+        return 1;
+    }
+    return 0;
+}
+
 typedef struct _APPLE_ADT_ARMIO_SEG_QUERY {
     const char *TargetName;
     int RequirePreloaded;

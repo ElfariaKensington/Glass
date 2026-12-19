@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmWifi.h"
 #include "../AppleWifiCommon/WifiCountryWin.h"
+#include "../../common/adt/AppleAdtCore.h"
 
+#include <intrin.h>
 #include <string.h>
 
 /*
@@ -133,6 +135,52 @@ AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
         return FALSE;
     }
     return TRUE;
+}
+
+/*
+ * Fallback when no explicit ProvisionedMacAddress registry override is set:
+ * read the machine's factory Wi-Fi MAC directly from the live EL2 ADT
+ * (/arm-io/wlan local-mac-address or /chosen mac-address-wifi0). Physical
+ * hardware only (never called on the synthetic QEMU transport).
+ */
+static BOOLEAN
+AppleBcmWifiReadLiveAdtMac(UCHAR Mac[6])
+{
+    RtlZeroMemory(Mac, 6);
+#if defined(_M_ARM64) || defined(__aarch64__)
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    const uint8_t *probe;
+    const uint8_t *full;
+    uint32_t chipId;
+    uint32_t mapBytes;
+    int found;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (const uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES,
+                                            PAGE_READONLY);
+    if (probe == NULL)
+        return FALSE;
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace((PVOID)probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return FALSE;
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return FALSE;
+    found = AppleAdtQueryWifiMac(full, mapBytes, Mac);
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+    if (!found) {
+        RtlZeroMemory(Mac, 6);
+        return FALSE;
+    }
+    return TRUE;
+#else
+    return FALSE;
+#endif
 }
 
 static BOOLEAN
@@ -3494,9 +3542,27 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
          * Prefer the exact-machine ADT address over firmware's cur_etheraddr.
          * On Apple hardware the signed board NVRAM has no macaddr= record, so
          * cur_etheraddr is a new locally-administered fallback on every load.
+         * Honor an explicit registry ProvisionedMacAddress override first, then
+         * fall back to reading the factory MAC directly from the live EL2 ADT.
          */
         context->ProvisionedMacValid =
             AppleBcmWifiReadProvisionedMac(context->ProvisionedMac);
+        if (context->ProvisionedMacValid) {
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                     "using registry ProvisionedMacAddress "
+                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                     context->ProvisionedMac[0], context->ProvisionedMac[1],
+                     context->ProvisionedMac[2], context->ProvisionedMac[3],
+                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
+        } else if (AppleBcmWifiReadLiveAdtMac(context->ProvisionedMac)) {
+            context->ProvisionedMacValid = TRUE;
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                     "using live ADT Wi-Fi MAC "
+                     "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                     context->ProvisionedMac[0], context->ProvisionedMac[1],
+                     context->ProvisionedMac[2], context->ProvisionedMac[3],
+                     context->ProvisionedMac[4], context->ProvisionedMac[5]);
+        }
         if (context->ProvisionedMacValid &&
             !RtlEqualMemory(address, context->ProvisionedMac, 6)) {
             struct apple_bcm_wifi_iovar_op setOp;
