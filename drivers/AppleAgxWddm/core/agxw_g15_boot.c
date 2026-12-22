@@ -399,7 +399,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .id_cnt_mask = 0x000fff00u,
     .pmgr_afr = PMGR_AFR,
     .pmgr_gfx = PMGR_GFX,
-    .fault_banks = 16u,
+    .fault_banks = 2u,
     .min_text_size = AGXW_G15C_TEXT_SIZE,
     .min_data_size = AGXW_G15C_DATA_SIZE,
     .root_magic = ROOT_MAGIC_G15S_26B123,
@@ -412,7 +412,7 @@ static const struct agxw_g15_chip_spec g15_spec_t6030 = {
     .globals_extra_off = 0x0e31u,
     .power_temp_ptr_off = 0x3b98u,
     .power_state_bound_off = 0u,
-    .main_core_slots = 0u,
+    .main_core_slots = 20u,
     .devctl_op_import_globals = DEVCTL_OP_IMPORT_GLOBALS,
     .devctl_op_nop = 0u,
     .dvfs_count = 9u,
@@ -1641,8 +1641,14 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
             else
             {
-                put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
-                put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+                /* T6030 G15S 2-cluster topology (chip->main_core_slots = 20,
+                 * power_up_topology = None): +0x1040 = 4, +0x10dc = main_core_slots. */
+                put64u(m, 0x1040u,
+                       chip->main_core_slots != 0u ? UINT64_C(4)
+                                                   : UINT64_C(0x0000000607002004));
+                put32u(m, 0x10dcu,
+                       chip->main_core_slots != 0u ? chip->main_core_slots
+                                                   : G15C_DVFS_COUNT);
             }
             put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
 
@@ -1682,12 +1688,12 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             }
 
             /* Tail scalars (+0x2660..+0x2786); CRITICAL: +0x267c/+0x2684 MUST stay 0! */
-            put32u(m, 0x2660u, is_g15s ? 4u : 5u);
+            put32u(m, 0x2660u, 5u);
             put32u(m, 0x2664u, 6u);
             put32u(m, 0x2668u, 3u);
             put32u(m, 0x266cu, 7u);
             put32u(m, 0x2670u, 7u);
-            put32u(m, 0x268cu, is_g15s ? 1u : 40u);
+            put32u(m, 0x268cu, is_g15s ? (b->trace.total_cores != 0u ? b->trace.total_cores : 18u) : 40u);
             put32u(m, 0x26b8u, 1u);
             /* 26B123/26C62 G15C/G15S policy flags (shifted +4 on 27.3 for forced-idle timeout
              * at +0x2720). */

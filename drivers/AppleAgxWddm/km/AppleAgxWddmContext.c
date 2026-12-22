@@ -688,6 +688,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              * SubmitCommandVirtual with GPU VAs and never populates the list. */
             context_info.AllocationListSize =
                 AGXW_PRESENT_ALLOCATION_LIST_SIZE;
+            /* Carry AGXW_CDD_DMA_PRIVATE (AGXW_USER_BLT_DMA_MAGIC) from
+             * DxgkDdiPresent(Flags.Blt=1) to SubmitCommandVirtual so legacy
+             * windowed Blt-model swapchains (DXGI_SWAP_EFFECT_DISCARD /
+             * SEQUENTIAL) copy into DWM's redirection surface. */
+            context_info.DmaBufferPrivateDataSize =
+                (UINT)sizeof(AGXW_CDD_DMA_PRIVATE);
         } else {
             RtlCopyMemory(&context_info, &adapter->ContextInfoTemplate,
                           sizeof(context_info));

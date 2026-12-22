@@ -1321,6 +1321,329 @@ VOID AgxwStandardSnapshotCopyRange(
     _DataSynchronizationBarrier(); /* flush this core's WC store buffer to PoC */
 }
 
+#define AGXW_USER_BLT_SWAR_RB(v) \
+    (((v) & UINT64_C(0xFF00FF00FF00FF00)) | \
+     (((v) & UINT64_C(0x00FF000000FF0000)) >> 16) | \
+     (((v) & UINT64_C(0x000000FF000000FF)) << 16))
+
+#define AGXW_USER_BLT_SWAR_RB_OPAQUE(v) \
+    (((v) & UINT64_C(0x0000FF000000FF00)) | \
+     (((v) & UINT64_C(0x00FF000000FF0000)) >> 16) | \
+     (((v) & UINT64_C(0x000000FF000000FF)) << 16) | \
+     UINT64_C(0xFF000000FF000000))
+
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyRow(
+    PUCHAR Dst,
+    const UCHAR *Src,
+    SIZE_T Pixels,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque)
+{
+    SIZE_T i = 0u;
+    const uint32_t alpha32 = ForceOpaque ? UINT32_C(0xFF000000) : 0u;
+
+    if (Pixels == 0u)
+        return;
+
+    /* Align both pointers to 8 bytes if both start at an odd pixel offset. */
+    if ((((uintptr_t)Dst & 7u) == 4u) && (((uintptr_t)Src & 7u) == 4u)) {
+        uint32_t v = *(const uint32_t *)Src;
+        if (SwapRb) {
+            v = (v & UINT32_C(0xFF00FF00)) |
+                ((v & UINT32_C(0x00FF0000)) >> 16) |
+                ((v & UINT32_C(0x000000FF)) << 16);
+        }
+        *(uint32_t *)Dst = v | alpha32;
+        Dst += 4u;
+        Src += 4u;
+        Pixels--;
+        if (Pixels == 0u)
+            return;
+    }
+
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    /* 128-byte (32-pixel) 8-way unrolled GPR ldp/stp loop: hides Normal-NC
+     * (MmWriteCombined) read latency across 8 concurrent 16-byte loads while
+     * using zero FP/SIMD registers. */
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 7u) == 0u && Pixels >= 32u) {
+        SIZE_T blocks = Pixels >> 5;
+        PUCHAR d = Dst;
+        const UCHAR *s = Src;
+
+        if (!SwapRb && !ForceOpaque) {
+            while (blocks-- != 0u) {
+                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                __asm__ __volatile__(
+                    "ldp %0, %1, [%16, #0]\n\t"
+                    "ldp %2, %3, [%16, #16]\n\t"
+                    "ldp %4, %5, [%16, #32]\n\t"
+                    "ldp %6, %7, [%16, #48]\n\t"
+                    "ldp %8, %9, [%16, #64]\n\t"
+                    "ldp %10, %11, [%16, #80]\n\t"
+                    "ldp %12, %13, [%16, #96]\n\t"
+                    "ldp %14, %15, [%16, #112]\n\t"
+                    "stp %0, %1, [%17, #0]\n\t"
+                    "stp %2, %3, [%17, #16]\n\t"
+                    "stp %4, %5, [%17, #32]\n\t"
+                    "stp %6, %7, [%17, #48]\n\t"
+                    "stp %8, %9, [%17, #64]\n\t"
+                    "stp %10, %11, [%17, #80]\n\t"
+                    "stp %12, %13, [%17, #96]\n\t"
+                    "stp %14, %15, [%17, #112]\n\t"
+                    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                      "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                      "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                    : "r"(s), "r"(d)
+                    : "memory");
+                s += 128u;
+                d += 128u;
+            }
+        } else if (!SwapRb) {
+            const uint64_t am = UINT64_C(0xFF000000FF000000);
+            while (blocks-- != 0u) {
+                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                __asm__ __volatile__(
+                    "ldp %0, %1, [%16, #0]\n\t"
+                    "ldp %2, %3, [%16, #16]\n\t"
+                    "ldp %4, %5, [%16, #32]\n\t"
+                    "ldp %6, %7, [%16, #48]\n\t"
+                    "ldp %8, %9, [%16, #64]\n\t"
+                    "ldp %10, %11, [%16, #80]\n\t"
+                    "ldp %12, %13, [%16, #96]\n\t"
+                    "ldp %14, %15, [%16, #112]\n\t"
+                    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                      "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                      "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                    : "r"(s)
+                    : "memory");
+                r0 |= am;  r1 |= am;  r2 |= am;  r3 |= am;
+                r4 |= am;  r5 |= am;  r6 |= am;  r7 |= am;
+                r8 |= am;  r9 |= am;  r10 |= am; r11 |= am;
+                r12 |= am; r13 |= am; r14 |= am; r15 |= am;
+                __asm__ __volatile__(
+                    "stp %0, %1, [%16, #0]\n\t"
+                    "stp %2, %3, [%16, #16]\n\t"
+                    "stp %4, %5, [%16, #32]\n\t"
+                    "stp %6, %7, [%16, #48]\n\t"
+                    "stp %8, %9, [%16, #64]\n\t"
+                    "stp %10, %11, [%16, #80]\n\t"
+                    "stp %12, %13, [%16, #96]\n\t"
+                    "stp %14, %15, [%16, #112]\n\t"
+                    :
+                    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+                      "r"(r4), "r"(r5), "r"(r6), "r"(r7),
+                      "r"(r8), "r"(r9), "r"(r10), "r"(r11),
+                      "r"(r12), "r"(r13), "r"(r14), "r"(r15),
+                      "r"(d)
+                    : "memory");
+                s += 128u;
+                d += 128u;
+            }
+        } else if (ForceOpaque) {
+            while (blocks-- != 0u) {
+                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                __asm__ __volatile__(
+                    "ldp %0, %1, [%16, #0]\n\t"
+                    "ldp %2, %3, [%16, #16]\n\t"
+                    "ldp %4, %5, [%16, #32]\n\t"
+                    "ldp %6, %7, [%16, #48]\n\t"
+                    "ldp %8, %9, [%16, #64]\n\t"
+                    "ldp %10, %11, [%16, #80]\n\t"
+                    "ldp %12, %13, [%16, #96]\n\t"
+                    "ldp %14, %15, [%16, #112]\n\t"
+                    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                      "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                      "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                    : "r"(s)
+                    : "memory");
+                r0 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r0);
+                r1 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r1);
+                r2 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r2);
+                r3 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r3);
+                r4 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r4);
+                r5 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r5);
+                r6 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r6);
+                r7 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r7);
+                r8 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r8);
+                r9 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r9);
+                r10 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r10);
+                r11 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r11);
+                r12 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r12);
+                r13 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r13);
+                r14 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r14);
+                r15 = AGXW_USER_BLT_SWAR_RB_OPAQUE(r15);
+                __asm__ __volatile__(
+                    "stp %0, %1, [%16, #0]\n\t"
+                    "stp %2, %3, [%16, #16]\n\t"
+                    "stp %4, %5, [%16, #32]\n\t"
+                    "stp %6, %7, [%16, #48]\n\t"
+                    "stp %8, %9, [%16, #64]\n\t"
+                    "stp %10, %11, [%16, #80]\n\t"
+                    "stp %12, %13, [%16, #96]\n\t"
+                    "stp %14, %15, [%16, #112]\n\t"
+                    :
+                    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+                      "r"(r4), "r"(r5), "r"(r6), "r"(r7),
+                      "r"(r8), "r"(r9), "r"(r10), "r"(r11),
+                      "r"(r12), "r"(r13), "r"(r14), "r"(r15),
+                      "r"(d)
+                    : "memory");
+                s += 128u;
+                d += 128u;
+            }
+        } else {
+            while (blocks-- != 0u) {
+                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                __asm__ __volatile__(
+                    "ldp %0, %1, [%16, #0]\n\t"
+                    "ldp %2, %3, [%16, #16]\n\t"
+                    "ldp %4, %5, [%16, #32]\n\t"
+                    "ldp %6, %7, [%16, #48]\n\t"
+                    "ldp %8, %9, [%16, #64]\n\t"
+                    "ldp %10, %11, [%16, #80]\n\t"
+                    "ldp %12, %13, [%16, #96]\n\t"
+                    "ldp %14, %15, [%16, #112]\n\t"
+                    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                      "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                      "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                    : "r"(s)
+                    : "memory");
+                r0 = AGXW_USER_BLT_SWAR_RB(r0);
+                r1 = AGXW_USER_BLT_SWAR_RB(r1);
+                r2 = AGXW_USER_BLT_SWAR_RB(r2);
+                r3 = AGXW_USER_BLT_SWAR_RB(r3);
+                r4 = AGXW_USER_BLT_SWAR_RB(r4);
+                r5 = AGXW_USER_BLT_SWAR_RB(r5);
+                r6 = AGXW_USER_BLT_SWAR_RB(r6);
+                r7 = AGXW_USER_BLT_SWAR_RB(r7);
+                r8 = AGXW_USER_BLT_SWAR_RB(r8);
+                r9 = AGXW_USER_BLT_SWAR_RB(r9);
+                r10 = AGXW_USER_BLT_SWAR_RB(r10);
+                r11 = AGXW_USER_BLT_SWAR_RB(r11);
+                r12 = AGXW_USER_BLT_SWAR_RB(r12);
+                r13 = AGXW_USER_BLT_SWAR_RB(r13);
+                r14 = AGXW_USER_BLT_SWAR_RB(r14);
+                r15 = AGXW_USER_BLT_SWAR_RB(r15);
+                __asm__ __volatile__(
+                    "stp %0, %1, [%16, #0]\n\t"
+                    "stp %2, %3, [%16, #16]\n\t"
+                    "stp %4, %5, [%16, #32]\n\t"
+                    "stp %6, %7, [%16, #48]\n\t"
+                    "stp %8, %9, [%16, #64]\n\t"
+                    "stp %10, %11, [%16, #80]\n\t"
+                    "stp %12, %13, [%16, #96]\n\t"
+                    "stp %14, %15, [%16, #112]\n\t"
+                    :
+                    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+                      "r"(r4), "r"(r5), "r"(r6), "r"(r7),
+                      "r"(r8), "r"(r9), "r"(r10), "r"(r11),
+                      "r"(r12), "r"(r13), "r"(r14), "r"(r15),
+                      "r"(d)
+                    : "memory");
+                s += 128u;
+                d += 128u;
+            }
+        }
+        i = Pixels & ~(SIZE_T)31u;
+    }
+#endif
+
+    if (!SwapRb && !ForceOpaque) {
+        if (i < Pixels)
+            RtlCopyMemory(Dst + i * 4u, Src + i * 4u, (Pixels - i) * 4u);
+        return;
+    }
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 7u) == 0u) {
+        const uint64_t alpha_mask =
+            ForceOpaque ? UINT64_C(0xFF000000FF000000) : 0u;
+        if (SwapRb) {
+            while (i + 2u <= Pixels) {
+                uint64_t v = *(const uint64_t *)(Src + i * 4u);
+                *(uint64_t *)(Dst + i * 4u) =
+                    AGXW_USER_BLT_SWAR_RB(v) | alpha_mask;
+                i += 2u;
+            }
+        } else {
+            while (i + 2u <= Pixels) {
+                uint64_t v = *(const uint64_t *)(Src + i * 4u);
+                *(uint64_t *)(Dst + i * 4u) = v | alpha_mask;
+                i += 2u;
+            }
+        }
+    }
+    while (i < Pixels) {
+        uint32_t v = *(const uint32_t *)(Src + i * 4u);
+        if (SwapRb) {
+            v = (v & UINT32_C(0xFF00FF00)) |
+                ((v & UINT32_C(0x00FF0000)) >> 16) |
+                ((v & UINT32_C(0x000000FF)) << 16);
+        }
+        *(uint32_t *)(Dst + i * 4u) = v | alpha32;
+        i++;
+    }
+}
+
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyBand(
+    PUCHAR Dst,
+    SIZE_T DstPitch,
+    const UCHAR *Src,
+    SIZE_T SrcPitch,
+    SIZE_T Pixels,
+    SIZE_T RowFrom,
+    SIZE_T RowTo,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque,
+    BOOLEAN CleanDstPoc)
+{
+    SIZE_T row;
+    SIZE_T row_bytes = Pixels * 4u;
+
+    for (row = RowFrom; row < RowTo; row++) {
+        AgxwUserBltCopyRow(
+            Dst + row * DstPitch,
+            Src + row * SrcPitch,
+            Pixels, SwapRb, ForceOpaque);
+    }
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (CleanDstPoc && RowTo > RowFrom && row_bytes != 0u) {
+        __dsb(_ARM64_BARRIER_ISHST);
+        if (row_bytes == DstPitch) {
+            uintptr_t addr = (uintptr_t)(Dst + RowFrom * DstPitch) & ~(uintptr_t)63u;
+            uintptr_t end = (uintptr_t)(Dst + RowTo * DstPitch);
+            while (addr < end) {
+                __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+                addr += 64u;
+            }
+        } else {
+            for (row = RowFrom; row < RowTo; row++) {
+                uintptr_t addr = (uintptr_t)(Dst + row * DstPitch) & ~(uintptr_t)63u;
+                uintptr_t end = (uintptr_t)(Dst + row * DstPitch + row_bytes);
+                while (addr < end) {
+                    __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+                    addr += 64u;
+                }
+            }
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    } else {
+        _DataSynchronizationBarrier();
+    }
+#else
+    UNREFERENCED_PARAMETER(CleanDstPoc);
+    KeMemoryBarrier();
+#endif
+}
+
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
 static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
 {
@@ -1341,10 +1664,20 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
         if (InterlockedCompareExchange(&pool->SnapStop, 0, 0) != 0)
             break;
         if (pool->SnapSliceFrom[idx] < pool->SnapSliceTo[idx]) {
-            AgxwStandardSnapshotCopyRange(
-                pool, pool->SnapTarget, pool->SnapSrc,
-                pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
-                pool->SnapSliceTo[idx], pool->SnapSwizzleRb);
+            if (pool->SnapBltActive) {
+                AgxwUserBltCopyBand(
+                    pool->SnapBltDst, pool->SnapBltDstPitch,
+                    pool->SnapBltSrc, pool->SnapBltSrcPitch,
+                    pool->SnapBltPixels,
+                    pool->SnapSliceFrom[idx], pool->SnapSliceTo[idx],
+                    pool->SnapBltSwapRb, pool->SnapBltForceOpaque,
+                    pool->SnapBltCleanDstPoc);
+            } else {
+                AgxwStandardSnapshotCopyRange(
+                    pool, pool->SnapTarget, pool->SnapSrc,
+                    pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
+                    pool->SnapSliceTo[idx], pool->SnapSwizzleRb);
+            }
         }
         if (InterlockedDecrement(&pool->SnapRemaining) == 0)
             (VOID)KeSetEvent(&pool->SnapDoneEvent, IO_NO_INCREMENT, FALSE);

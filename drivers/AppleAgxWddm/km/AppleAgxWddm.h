@@ -4426,6 +4426,24 @@ typedef struct _AGXW_ADAPTER {
      * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
      * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
     ULONG UnattributedShadowUatLeaves;
+    /* Kernel-side authentication table for user-context Blt present packets
+     * built by AgxwPresent(Flags.Blt=1) and consumed once by
+     * AgxwSubmitUserPresentPacket (appended at tail; earlier offsets frozen). */
+#define AGXW_USER_BLT_AUTH_SLOTS 64u
+    uint64_t UserBltAuthSecret;
+    ULONG UserBltAuthNextSeq;
+    struct _AGXW_USER_BLT_AUTH_ENTRY {
+        BOOLEAN InUse;
+        ULONG Token;
+        HANDLE ContextHandle;
+        HANDLE SourceAllocation;
+        HANDLE DestinationAllocation;
+        uint64_t SourceApertureOffset;
+        uint64_t DestinationApertureOffset;
+        uint64_t SourceVirtualAddress;
+        uint64_t DestinationVirtualAddress;
+        ULONG Flags;
+    } UserBltAuthSlots[AGXW_USER_BLT_AUTH_SLOTS];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5146,9 +5164,14 @@ typedef struct _AGXW_CONTEXT {
  */
 #define AGXW_CDD_PRESENT_MAX_RECTS 64u
 #define AGXW_CDD_DMA_MAGIC UINT32_C(0x50444443) /* 'CDDP' */
+#define AGXW_USER_BLT_DMA_MAGIC UINT32_C(0x544C4255) /* 'UBLT' */
 #define AGXW_CDD_DMA_VERSION 2u
 #define AGXW_CDD_DMA_FLAG_BLT UINT32_C(0x1)
 #define AGXW_CDD_DMA_FLAG_COLOR_FILL UINT32_C(0x2)
+#define AGXW_USER_BLT_FLAG_SRC_LOCAL UINT32_C(0x100)
+#define AGXW_USER_BLT_FLAG_DST_LOCAL UINT32_C(0x200)
+#define AGXW_USER_BLT_FLAG_SRC_APERTURE UINT32_C(0x400)
+#define AGXW_USER_BLT_FLAG_DST_APERTURE UINT32_C(0x800)
 #define AGXW_CDD_REJECT_DIRECT_FLIP_ONLY 1u
 #define AGXW_CDD_DMA_STATE_BUILT 1u
 #define AGXW_CDD_DMA_STATE_PATCHED 2u
@@ -6407,6 +6430,11 @@ NTSTATUS AgxwExecuteCddPresentResident(
     _In_ const RECT *DestinationRect,
     _In_ UINT Color,
     _In_ BOOLEAN ColorFill);
+NTSTATUS AgxwExecuteUserBltPresent(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE ProcessHandle,
+    _In_ uint32_t VmId,
+    _Inout_ PAGXW_CDD_DMA_PRIVATE Record);
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
