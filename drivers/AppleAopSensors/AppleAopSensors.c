@@ -177,6 +177,7 @@ typedef struct _AOP_DEVICE_CONTEXT {
     WDFSPINLOCK     StateLock;
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
+    BOOLEAN         ExposeMotionHid;
     UCHAR           HidDescriptor[AOP_HID_MAX_DESC_BYTES];
     ULONG           HidDescriptorLen;
 
@@ -2018,6 +2019,8 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
     uint32_t t, ep;
 
     if (Dev->Resumed) {
+        BOOLEAN hiberExit = Dev->HibernateExit;
+        Dev->HibernateExit = FALSE;
         if ((AopRd32(Dev->AscBase, AOP_ASC_CPU_CTRL) & AOP_ASC_CPU_RUN) != 0u) {
             /* D3 does not stop the AOP: the old session goes on. */
             if (Dev->Live.BootStage >= 3u)
@@ -2026,7 +2029,7 @@ static void AopBootAndConfigureSensors(PAOP_DEVICE_CONTEXT Dev)
                 Dev->Live.LastError = (uint32_t)STATUS_DEVICE_BUSY;
             return;
         }
-        if (!Dev->HibernateExit && Dev->Live.BootStage != 0u) {
+        if (!hiberExit && Dev->Live.BootStage != 0u) {
             /* Halted, but not by a reboot: its image has been used. */
             Dev->Live.BootStage = 1u;
             Dev->Live.LastError = (uint32_t)STATUS_DEVICE_NOT_READY;
@@ -2207,8 +2210,8 @@ static void AopPollThreadRoutine(_In_ PVOID StartContext)
             tick++;
             if (tick == 40u || tick == 100u)
                 AopPublishStateRegistry(dev);
-            if ((tick % 4u) == 0u) {
-                /* 200 ms cadence for motion/orientation VHF push */
+            if (dev->ExposeMotionHid && (tick % 4u) == 0u) {
+                /* 200 ms cadence for motion/orientation VHF push (opt-in only) */
                 AOP_HID_INPUT_XYZ32 acc, gyr;
                 AOP_HID_INPUT_ORIENT ori;
                 uint32_t valid;
@@ -2405,9 +2408,15 @@ static VOID AopVhfGetFeature(
     WdfSpinLockAcquire(dev->StateLock);
     switch (HidTransferPacket->reportId) {
     case AOP_HID_REPORT_ID_HINGE:  src = &dev->FeatHinge;  need = sizeof(dev->FeatHinge);  break;
-    case AOP_HID_REPORT_ID_ACCEL:  src = &dev->FeatAccel;  need = sizeof(dev->FeatAccel);  break;
-    case AOP_HID_REPORT_ID_GYRO:   src = &dev->FeatGyro;   need = sizeof(dev->FeatGyro);   break;
-    case AOP_HID_REPORT_ID_ORIENT: src = &dev->FeatOrient; need = sizeof(dev->FeatOrient); break;
+    case AOP_HID_REPORT_ID_ACCEL:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->FeatAccel;  need = sizeof(dev->FeatAccel);  break;
+    case AOP_HID_REPORT_ID_GYRO:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->FeatGyro;   need = sizeof(dev->FeatGyro);   break;
+    case AOP_HID_REPORT_ID_ORIENT:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->FeatOrient; need = sizeof(dev->FeatOrient); break;
     case AOP_HID_REPORT_ID_ALS:    src = &dev->FeatAls;    need = sizeof(dev->FeatAls);    break;
     case AOP_HID_REPORT_ID_TEMP:   src = &dev->FeatTemp;   need = sizeof(dev->FeatTemp);   break;
     default: status = STATUS_INVALID_PARAMETER; break;
@@ -2455,6 +2464,7 @@ static VOID AopVhfSetFeature(
                 dev->FeatHinge.ChangeSensitivity = Le16(in + 13u);
             break;
         case AOP_HID_REPORT_ID_ACCEL:
+            if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
             dev->FeatAccel.ReportingState = repState;
             dev->FeatAccel.PowerState = pwrState;
             dev->FeatAccel.ReportIntervalMs = interval;
@@ -2462,6 +2472,7 @@ static VOID AopVhfSetFeature(
                 dev->FeatAccel.ChangeSensitivity = Le32(in + 13u);
             break;
         case AOP_HID_REPORT_ID_GYRO:
+            if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
             dev->FeatGyro.ReportingState = repState;
             dev->FeatGyro.PowerState = pwrState;
             dev->FeatGyro.ReportIntervalMs = interval;
@@ -2469,6 +2480,7 @@ static VOID AopVhfSetFeature(
                 dev->FeatGyro.ChangeSensitivity = Le32(in + 13u);
             break;
         case AOP_HID_REPORT_ID_ORIENT:
+            if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
             dev->FeatOrient.ReportingState = repState;
             dev->FeatOrient.PowerState = pwrState;
             dev->FeatOrient.ReportIntervalMs = interval;
@@ -2517,9 +2529,15 @@ static VOID AopVhfGetInputReport(
     WdfSpinLockAcquire(dev->StateLock);
     switch (HidTransferPacket->reportId) {
     case AOP_HID_REPORT_ID_HINGE:  src = &dev->InHinge;  need = sizeof(dev->InHinge);  break;
-    case AOP_HID_REPORT_ID_ACCEL:  src = &dev->InAccel;  need = sizeof(dev->InAccel);  break;
-    case AOP_HID_REPORT_ID_GYRO:   src = &dev->InGyro;   need = sizeof(dev->InGyro);   break;
-    case AOP_HID_REPORT_ID_ORIENT: src = &dev->InOrient; need = sizeof(dev->InOrient); break;
+    case AOP_HID_REPORT_ID_ACCEL:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->InAccel;  need = sizeof(dev->InAccel);  break;
+    case AOP_HID_REPORT_ID_GYRO:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->InGyro;   need = sizeof(dev->InGyro);   break;
+    case AOP_HID_REPORT_ID_ORIENT:
+        if (!dev->ExposeMotionHid) { status = STATUS_INVALID_PARAMETER; break; }
+        src = &dev->InOrient; need = sizeof(dev->InOrient); break;
     case AOP_HID_REPORT_ID_ALS:    src = &dev->InAls;    need = sizeof(dev->InAls);    break;
     case AOP_HID_REPORT_ID_TEMP:   src = &dev->InTemp;   need = sizeof(dev->InTemp);   break;
     default: status = STATUS_INVALID_PARAMETER; break;
@@ -2624,6 +2642,31 @@ static void AopStopPollThread(PAOP_DEVICE_CONTEXT Dev)
     }
 }
 
+static BOOLEAN AopReadExposeMotionHidParam(_In_ WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ExposeMotionHid");
+    WDFKEY key = NULL;
+    ULONG val = 0;
+    BOOLEAN expose = FALSE;
+
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &val)))
+            expose = (val != 0u) ? TRUE : FALSE;
+        WdfRegistryClose(key);
+        key = NULL;
+    }
+
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &val)))
+            expose = (val != 0u) ? TRUE : FALSE;
+        WdfRegistryClose(key);
+    }
+
+    return expose;
+}
+
 static NTSTATUS AopEvtPrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -2672,8 +2715,10 @@ static NTSTATUS AopEvtPrepareHardware(
 
     AopInitHidState(dev);
 
-    dev->HidDescriptorLen = (ULONG)AppleAopSensorsBuildHidDescriptor(
-        dev->HidDescriptor, sizeof(dev->HidDescriptor));
+    dev->ExposeMotionHid = AopReadExposeMotionHidParam(Device);
+    dev->HidDescriptorLen = (ULONG)AppleAopSensorsBuildHidDescriptorEx(
+        dev->HidDescriptor, sizeof(dev->HidDescriptor),
+        dev->ExposeMotionHid ? 1 : 0);
     if (dev->HidDescriptorLen == 0u)
         return STATUS_INTERNAL_ERROR;
 
@@ -2717,11 +2762,14 @@ static NTSTATUS AopEvtD0Exit(
     _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PAOP_DEVICE_CONTEXT dev = AopGetContext(Device);
+    POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
 
     AopStopPollThread(dev);
     dev->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&
-         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
+         (powerAction == PowerActionHibernate ||
+          powerAction == PowerActionShutdownOff ||
+          powerAction == PowerActionSleep)) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 
