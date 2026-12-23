@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "agxw_paging.h"
+#include "agxw_direct_wb_marks.h"
 
 static int g_checks;
 
@@ -1601,6 +1602,101 @@ static void test_aperture_unmap_bookkeeping(void)
     check(g_ap_failed == 0, "aperture unmap bookkeeping cases");
 }
 
+static void test_direct_wb_marks_overlapping_copy(void)
+{
+    struct agxw_direct_wb_marks tbl;
+    struct agxw_direct_wb_marks dst;
+    uint64_t staged[AGXW_DIRECT_WB_MARK_WORDS];
+    int staged_any;
+    uint32_t i;
+
+    /* Forward overlap within one table: entry 0 is WC (unmarked), entry 1 is WB
+     * (marked). Copying 0..1 -> 1..2 must clear entry 1 and preserve the WB mark
+     * at entry 2 instead of reading entry 1 after it was already cleared. */
+    agxw_direct_wb_marks_reset(&tbl);
+    agxw_direct_wb_mark_set(&tbl, 1u);
+    check(tbl.count == 1u && agxw_direct_wb_mark_test(&tbl, 1u) == 1,
+          "direct-wb initial mark set at index 1");
+
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 0u, 2u, staged);
+    check(staged_any == 1, "direct-wb forward overlap stage sees mark");
+    for (i = 0u; i < 2u; i++) {
+        agxw_direct_wb_marks_apply_staged_entry(
+            &tbl, 1u + i, 1, staged, staged_any, i);
+    }
+    check(agxw_direct_wb_mark_test(&tbl, 0u) == 0, "index 0 stays unmarked");
+    check(agxw_direct_wb_mark_test(&tbl, 1u) == 0, "index 1 cleared by WC entry 0");
+    check(agxw_direct_wb_mark_test(&tbl, 2u) == 1, "index 2 preserves WB mark from entry 1");
+    check(tbl.count == 1u, "direct-wb count stays exact after forward overlap");
+
+    /* Backward overlap across a 64-bit word boundary: 63=WB, 64=WC, 65=WB -> 62..64. */
+    agxw_direct_wb_marks_reset(&tbl);
+    agxw_direct_wb_mark_set(&tbl, 63u);
+    agxw_direct_wb_mark_set(&tbl, 65u);
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 63u, 3u, staged);
+    check(staged_any == 1, "direct-wb cross-word stage sees marks");
+    for (i = 0u; i < 3u; i++) {
+        agxw_direct_wb_marks_apply_staged_entry(
+            &tbl, 62u + i, 1, staged, staged_any, i);
+    }
+    check(agxw_direct_wb_mark_test(&tbl, 62u) == 1, "index 62 receives WB from 63");
+    check(agxw_direct_wb_mark_test(&tbl, 63u) == 0, "index 63 cleared by WC from 64");
+    check(agxw_direct_wb_mark_test(&tbl, 64u) == 1, "index 64 receives WB from 65");
+    check(agxw_direct_wb_mark_test(&tbl, 65u) == 1, "index 65 untouched");
+    check(tbl.count == 3u, "direct-wb count stays exact across word boundary");
+
+    /* Invalid destination entry clears any staged mark on cross-table copy. */
+    agxw_direct_wb_marks_reset(&dst);
+    agxw_direct_wb_mark_set(&dst, 10u);
+    staged_any = agxw_direct_wb_marks_stage_copy(&tbl, 62u, 1u, staged);
+    agxw_direct_wb_marks_apply_staged_entry(&dst, 10u, 0, staged, staged_any, 0u);
+    check(agxw_direct_wb_mark_test(&dst, 10u) == 0 && dst.count == 0u,
+          "invalid copied entry clears destination WB mark");
+}
+
+static void test_direct_wb_range_cache_write_exclusion(void)
+{
+    static struct agxw_direct_range_cache_slot cache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                                    [AGXW_DIRECT_RANGE_CACHE_WAYS];
+    uint32_t victim = 0u;
+    const uint32_t epoch = 1u;
+    const uint64_t wb_start = UINT64_C(0x100000000);
+    const uint64_t wb_end = wb_start + UINT64_C(0x8000);
+    const uint64_t wc_start = UINT64_C(0x200000000);
+    const uint64_t wc_end = wc_start + UINT64_C(0x8000);
+
+    memset(cache, 0, sizeof(cache));
+
+    /* Submit 1 lists buffer A (which contains a direct-WB page) as a write
+     * range: it must NOT be admitted to DirectReadRangeCache, so Submit 2
+     * reading from buffer A misses the cache and runs the EL1 DC CVAC clean. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wb_start, wb_end, 1, 0, 1);
+    check(agxw_direct_range_cache_lookup(cache, epoch, wb_start, wb_end, 0) == 0,
+          "read lookup misses WB-marked write range");
+    check(agxw_direct_range_cache_lookup(cache, epoch, wb_start, wb_end, 1) == 0,
+          "write lookup misses WB-marked write range");
+
+    /* A pure write-combined write range (neither shadow nor direct-WB) IS
+     * admitted and satisfies both subsequent read and write lookups. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wc_start, wc_end, 1, 0, 0);
+    check(agxw_direct_range_cache_lookup(cache, epoch, wc_start, wc_end, 0) == 1,
+          "read lookup hits pure WC write range");
+    check(agxw_direct_range_cache_lookup(cache, epoch, wc_start, wc_end, 1) == 1,
+          "write lookup hits pure WC write range");
+
+    /* A pure WC read range satisfies read lookups only, not write lookups. */
+    agxw_direct_range_cache_maybe_insert(
+        cache, &victim, epoch, wc_end, wc_end + UINT64_C(0x4000), 0, 0, 0);
+    check(agxw_direct_range_cache_lookup(
+              cache, epoch, wc_end, wc_end + UINT64_C(0x4000), 0) == 1,
+          "read lookup hits pure WC read range");
+    check(agxw_direct_range_cache_lookup(
+              cache, epoch, wc_end, wc_end + UINT64_C(0x4000), 1) == 0,
+          "write lookup does not hit read-only cached range");
+}
+
 int main(void)
 {
     test_entry_counts();
@@ -1622,6 +1718,8 @@ int main(void)
     test_page_table_transaction_fault_injection();
     test_aperture_map_bookkeeping();
     test_aperture_unmap_bookkeeping();
+    test_direct_wb_marks_overlapping_copy();
+    test_direct_wb_range_cache_write_exclusion();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;

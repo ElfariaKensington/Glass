@@ -2423,6 +2423,22 @@ static NTSTATUS AgxwUpdatePageTable(
         const BOOLEAN track_leaf_shadows =
             (Update->PageTableLevel == 0u &&
              Adapter->AllocationShadowLookupCount != 0u) ? TRUE : FALSE;
+        BOOLEAN alloc_is_direct_wb = FALSE;
+
+        if (Update->PageTableLevel == 0u && Update->hAllocation != NULL &&
+            !single_page) {
+            uintptr_t wb_cookie = 0u;
+            uint64_t wb_generation = 0u;
+            enum agxw_direct_cache_class wb_cache_class =
+                AGXW_DIRECT_CACHE_UNKNOWN;
+
+            if (AgxwGetAllocationBindingIdentityLocked(
+                    Adapter, Update->hAllocation, &wb_cookie, &wb_generation,
+                    &wb_cache_class) &&
+                wb_cache_class == AGXW_DIRECT_CACHE_WRITEBACK) {
+                alloc_is_direct_wb = TRUE;
+            }
+        }
 
         for (index = 0; index < output_count; index++) {
             uint64_t old_hw;
@@ -2447,6 +2463,28 @@ static NTSTATUS AgxwUpdatePageTable(
                 new_valid++;
             }
             hardware_destination[index] = (LONG64)new_hw;
+            if (Update->PageTableLevel == 0u) {
+                BOOLEAN is_direct_wb_leaf = FALSE;
+
+                if (alloc_is_direct_wb && new_valid_entry) {
+                    uint64_t leaf_pa = new_hw & NTASI_AGX_UAT_OFFSET_MASK;
+                    PAGXW_ALLOCATION tmp_alloc = NULL;
+                    SIZE_T tmp_page = 0u;
+
+                    if (Adapter->AllocationShadowLookupCount == 0u ||
+                        AgxwFindAllocationShadowPhysicalLocked(
+                            Adapter, leaf_pa, &tmp_alloc, &tmp_page) ==
+                            STATUS_NOT_FOUND) {
+                        is_direct_wb_leaf = TRUE;
+                    }
+                }
+                if (is_direct_wb_leaf)
+                    AgxwDirectWbMarkSetLocked(
+                        table_shadow, destination_index + index);
+                else
+                    AgxwDirectWbMarkClearLocked(
+                        table_shadow, destination_index + index);
+            }
             if (track_leaf_shadows) {
                 BOOLEAN frame_changed =
                     (old_valid != new_valid_entry) ||
@@ -4027,8 +4065,15 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 }
             }
         }
-        /* Every source entry read once, before any destination entry is
-         * written (a copy within one table may overlap), then re-resolved. */
+        /* Every source entry and its DirectWb mark are staged before any
+         * destination entry is written (a copy within one table may overlap),
+         * then re-resolved. */
+        int staged_wb_any = 0;
+        if (source->TableLevel == 0u) {
+            staged_wb_any = agxw_direct_wb_marks_stage_copy(
+                &source->DirectWb, (uint32_t)first_source, (uint32_t)count,
+                Adapter->PagingStagingDirectWbMarks);
+        }
         for (index = 0u; index < (ULONG)count; index++)
             staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
         invalidated = AgxwTwinEntriesResolveLocked(
@@ -4070,6 +4115,15 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     new_valid++;
                 }
                 to[index] = (LONG64)new_hw;
+                if (source->TableLevel == 0u) {
+                    agxw_direct_wb_marks_apply_staged_entry(
+                        &destination->DirectWb,
+                        (uint32_t)(first_destination + index),
+                        new_valid_entry ? 1 : 0,
+                        Adapter->PagingStagingDirectWbMarks,
+                        staged_wb_any,
+                        (uint32_t)index);
+                }
                 if (track_leaf_shadows) {
                     BOOLEAN frame_changed =
                         (old_valid != new_valid_entry) ||

@@ -99,6 +99,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_unified_admission.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
+#include "agxw_direct_wb_marks.h"
 #include "agxw_queue.h"
 #include "agxw_resources.h"
 #include "agxw_startmode.h"
@@ -708,6 +709,11 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     ULONG CopyMarkCount;
     uint64_t CopyMarkBaseVa;
     uint64_t CopyMarks[32];
+    /* 0.1.966.12: one bit per entry (2,048 entries of a 16 KiB leaf twin)
+     * marking valid direct (non-shadowed) leaf PTEs belonging to CPU-cached
+     * (AGXW_DIRECT_CACHE_WRITEBACK) allocations so AgxwPrimaryWritesAcquireLocked
+     * can batch-clean them with EL1 DC CVAC in O(1) without hash tables. */
+    struct agxw_direct_wb_marks DirectWb;
     /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
      * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
      * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
@@ -4444,6 +4450,14 @@ typedef struct _AGXW_ADAPTER {
         uint64_t DestinationVirtualAddress;
         ULONG Flags;
     } UserBltAuthSlots[AGXW_USER_BLT_AUTH_SLOTS];
+    /* 0.1.966.12: DeviceLock-owned batch buffer for direct WB page PAs
+     * cleaned via EL1 AgxwCleanDcachePoc inside AgxwPrimaryWritesAcquireLocked. */
+    uint64_t *DirectWbCleanPas;
+    ULONG DirectWbCleanCapacity;
+    /* 0.1.966.17: DeviceLock-owned staging bitset for intra-table overlapping
+     * COPY_PAGE_TABLE_ENTRIES direct-WB mark propagation (appended at tail so
+     * all earlier crash-forensics offsets remain frozen). */
+    uint64_t PagingStagingDirectWbMarks[AGXW_DIRECT_WB_MARK_WORDS];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5023,12 +5037,8 @@ typedef struct _AGXW_DEVICE {
     uint64_t DirectReadRangeCacheShadowGen;
     uint32_t DirectReadRangeCacheEpoch;
     uint32_t DirectReadRangeCacheVictim;
-    struct {
-        uint64_t StartVa;
-        uint64_t EndVa;
-        uint32_t Epoch;
-        BOOLEAN Writable;
-    } DirectReadRangeCache[512][2];
+    struct agxw_direct_range_cache_slot DirectReadRangeCache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                                            [AGXW_DIRECT_RANGE_CACHE_WAYS];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -6016,6 +6026,9 @@ NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
 /* Resolve a physical page to its owning shadow allocation without copying, so
  * the caller can group consecutive pages into one batched copy.
  * STATUS_NOT_FOUND means the page is a direct leaf. */
+NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
 NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
@@ -6873,6 +6886,23 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
     uint64_t PhysicalAddress,
     SIZE_T Length,
     _Out_ uint64_t *CpuCookie);
+PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwareCpu);
+NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(Count) const uint64_t *PhysicalPages,
+    ULONG Count);
+static __forceinline BOOLEAN AgxwDirectWbMarkTestLocked(
+    _In_opt_ const AGXW_PAGE_TABLE_SHADOW *Twin,
+    ULONG Index)
+{
+    if (Twin == NULL)
+        return FALSE;
+    return agxw_direct_wb_mark_test(&Twin->DirectWb, (uint32_t)Index) != 0
+               ? TRUE
+               : FALSE;
+}
 
 /* AppleAgxWddmDevice.c -- one WDDM device per real user UAT context. */
 NTSTATUS AgxwCreateDevice(_In_ HANDLE hAdapter,

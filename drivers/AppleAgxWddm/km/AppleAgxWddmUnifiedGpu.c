@@ -2925,6 +2925,10 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter)
     if (result != AGXW_G17_PARAMS_OK)
         return;
     agxw_g17_params_identity_fill(&Adapter->G17Params, &Adapter->Identity);
+    /* Advertise EL1 DC CVAC cleaning of direct-mapped MmCached pages declared
+     * in v6 submit read_ranges so UMD/Mesa only enables direct-WB command and
+     * upload pools (and skips D3DKMTInvalidateCache) on supporting KMDs. */
+    Adapter->Identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN;
     /* Mirror UMD admission switches into Identity.features so sandboxed
      * AppContainer/UWP/WinUI3 processes (which get ERROR_ACCESS_DENIED on
      * HKLM service/class keys) obtain the exact KMD-owned policy over

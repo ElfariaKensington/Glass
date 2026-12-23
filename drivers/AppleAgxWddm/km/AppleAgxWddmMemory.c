@@ -2654,8 +2654,11 @@ NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter)
             Adapter, &batch_alias, AGXW_SOURCE_ALIAS_BATCH_SLOT);
         if (source_mapping != NULL) {
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            /* CPU-to-CPU reads of MmCached source pages snoop all cores' L1/L2
+             * caches in the Inner Shareable domain; only the destination shadow
+             * backing needs DC CVAC to PoC (done inside AgxwShadowCopySlice). */
             if (cache == MmCached)
-                AgxwCleanDcachePoc(source_mapping, byte_count);
+                __dmb(_ARM64_BARRIER_ISH);
             else
                 __dsb(_ARM64_BARRIER_SY);
             if (cache != MmCached && count >= 12u &&
@@ -2860,7 +2863,7 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
         }
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
         if (batch.Alias.CacheType == MmCached)
-            AgxwCleanDcachePoc(batch.Mapping, byte_count);
+            __dmb(_ARM64_BARRIER_ISH);
         else
             __dsb(_ARM64_BARRIER_SY);
         for (SIZE_T p = 0u; p < run; p++) {
@@ -3771,6 +3774,75 @@ NTSTATUS AgxwFlushDirectPhysicalForDeviceLocked(
     KeFlushIoBuffers(mdl, DeviceWritesMemory, TRUE);
     KeMemoryBarrier();
     MmUnmapLockedPages(mapped_address, mdl);
+    return STATUS_SUCCESS;
+}
+
+/* 0.1.966.12: Batch-clean direct (non-shadowed) CPU-cached (WRITEBACK) 16 KiB
+ * pages to Point of Coherency using the pre-reserved batch alias window and
+ * EL1 hardware-broadcast DC CVAC (zero cross-CPU KeFlushIoBuffers IPIs).
+ * DeviceLock held at PASSIVE_LEVEL. */
+_Use_decl_annotations_
+NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t *PhysicalPages,
+    ULONG Count)
+{
+    ULONG p;
+
+    if (Adapter == NULL || PhysicalPages == NULL || Count == 0u)
+        return STATUS_SUCCESS;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    if (Adapter->AllocationSourceAliasBatchScratch != NULL &&
+        Adapter->AllocationSourceAliasBatchMdl != NULL &&
+        Adapter->AllocationSourceAliasBatchPageCapacity >= Count) {
+        PMDL batch_mdl = Adapter->AllocationSourceAliasBatchMdl;
+        SIZE_T byte_count = (SIZE_T)Count * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        PPFN_NUMBER pfns;
+        AGXW_ALLOCATION_SOURCE_ALIAS batch_alias;
+        PVOID mapping;
+
+        MmInitializeMdl(batch_mdl, NULL, (ULONG)byte_count);
+        pfns = MmGetMdlPfnArray(batch_mdl);
+        for (p = 0u; p < Count; p++) {
+            uint64_t base = PhysicalPages[p] &
+                            ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+            ULONG s;
+
+            for (s = 0u; s < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; s++) {
+                pfns[(SIZE_T)p * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES + s] =
+                    (PFN_NUMBER)((base + (uint64_t)s * PAGE_SIZE) >> PAGE_SHIFT);
+            }
+        }
+        batch_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        RtlZeroMemory(&batch_alias, sizeof(batch_alias));
+        batch_alias.Mdl = batch_mdl;
+        batch_alias.CacheType = MmCached;
+
+        mapping = AgxwMemorySourceAliasMapLocked(
+            Adapter, &batch_alias, AGXW_SOURCE_ALIAS_BATCH_SLOT);
+        if (mapping != NULL) {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            AgxwCleanDcachePoc(mapping, byte_count);
+#else
+            KeFlushIoBuffers(batch_mdl, FALSE, TRUE);
+            KeMemoryBarrier();
+#endif
+            AgxwMemorySourceAliasUnmapLocked(
+                Adapter, &batch_alias, mapping, AGXW_SOURCE_ALIAS_BATCH_SLOT);
+            batch_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            return STATUS_SUCCESS;
+        }
+        batch_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+    }
+
+    for (p = 0u; p < Count; p++) {
+        NTSTATUS status = AgxwFlushDirectPhysicalForDeviceLocked(
+            Adapter, PhysicalPages[p], FALSE);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     return STATUS_SUCCESS;
 }
 

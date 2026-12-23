@@ -2730,6 +2730,13 @@ VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
     }
     Adapter->ShadowCopyInQueueCapacity = 0u;
     Adapter->ShadowCopyInQueueCount = 0u;
+    if (Adapter->DirectWbCleanPas != NULL) {
+        ExFreePoolWithTag(
+            Adapter->DirectWbCleanPas,
+            AGXW_ALLOCATION_SHADOW_META_TAG);
+        Adapter->DirectWbCleanPas = NULL;
+    }
+    Adapter->DirectWbCleanCapacity = 0u;
 }
 
 /* Attach the two scratch MDLs to the reservation StartDevice already took.
@@ -2773,6 +2780,13 @@ BOOLEAN AgxwMemorySourceAliasBatchProvision(PAGXW_ADAPTER Adapter)
         Adapter->ShadowCopyInQueue != NULL
             ? AGXW_SOURCE_ALIAS_BATCH_PAGES : 0u;
     Adapter->ShadowCopyInQueueCount = 0u;
+    Adapter->DirectWbCleanPas = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)AGXW_SOURCE_ALIAS_BATCH_PAGES * sizeof(uint64_t),
+        AGXW_ALLOCATION_SHADOW_META_TAG);
+    Adapter->DirectWbCleanCapacity =
+        Adapter->DirectWbCleanPas != NULL
+            ? AGXW_SOURCE_ALIAS_BATCH_PAGES : 0u;
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
     AgxwShadowCopyWorkersStart(Adapter);
 #endif
@@ -3782,7 +3796,7 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     if (Alias->CacheType == MmCached)
-        AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        __dmb(_ARM64_BARRIER_ISH);
     else
         __dsb(_ARM64_BARRIER_SY);
     AgxwShadowCopy16K(

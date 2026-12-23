@@ -190,6 +190,31 @@ VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin
     }
 }
 
+_Static_assert(sizeof(((AGXW_PAGE_TABLE_SHADOW *)0)->DirectWb.words) * 8u ==
+                   AGXW_PAGE_SIZE / sizeof(uint64_t),
+               "one DirectWb mark per entry of a 16 KiB table");
+
+VOID AgxwDirectWbMarksResetLocked(PAGXW_PAGE_TABLE_SHADOW Twin)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_marks_reset(&Twin->DirectWb);
+}
+
+VOID AgxwDirectWbMarkSetLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_mark_set(&Twin->DirectWb, (uint32_t)Index);
+}
+
+VOID AgxwDirectWbMarkClearLocked(PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    if (Twin == NULL)
+        return;
+    agxw_direct_wb_mark_clear(&Twin->DirectWb, (uint32_t)Index);
+}
+
 static VOID AgxwPageTableShadowDiscardBacking(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
 {
@@ -207,10 +232,12 @@ static VOID AgxwPageTableShadowDiscardBacking(
         if (twin->State != AGXW_PAGE_TABLE_TWIN_FREE && Adapter != NULL)
             (VOID)InterlockedDecrement(
                 &Adapter->PageTableTwinReserveInUse);
+        twin->OwnerShadow = NULL;
         twin->State = AGXW_PAGE_TABLE_TWIN_FREE;
     }
     /* Part 6: its COPY marks go with it. */
     AgxwCopyMarksResetLocked(Adapter, Shadow);
+    AgxwDirectWbMarksResetLocked(Shadow);
     RtlZeroMemory(Shadow, sizeof(*Shadow));
 }
 
@@ -1770,12 +1797,14 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     shadow->Prepared = TRUE;
     /* Part 6: a twin is made with no COPY marks. */
     AgxwCopyMarksResetLocked(Adapter, shadow);
+    AgxwDirectWbMarksResetLocked(shadow);
     twin = AgxwPageTableTwinReserveLocked(Adapter, OwnerProcess);
     if (twin == NULL) {
         AgxwPageTableShadowDiscardBacking(Adapter, shadow);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     shadow->TwinRecord = twin;
+    twin->OwnerShadow = shadow;
     shadow->HardwareCpuAddress = twin->CpuAddress;
     shadow->HardwarePhysicalAddress = twin->PhysicalAddress;
     /* A13: never a copy. Built from VidMm's page through the resolution
@@ -1785,6 +1814,44 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             Adapter, (volatile LONG64 *)twin->CpuAddress, Source, OwnerProcess);
     else
         RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    if (Source != NULL && Source->Entries != NULL &&
+        Source->Level == 0u && Source->BaseKnown &&
+        Adapter->PageTableShadows != NULL) {
+        const volatile LONG64 *rebuilt_entries =
+            (const volatile LONG64 *)twin->CpuAddress;
+        ULONG cand_idx;
+
+        for (cand_idx = 0u; cand_idx < Adapter->PageTableShadowCapacity;
+             cand_idx++) {
+            const AGXW_PAGE_TABLE_SHADOW *cand =
+                &Adapter->PageTableShadows[cand_idx];
+            ULONG w;
+
+            if (cand == shadow || !cand->InUse ||
+                cand->DirectWb.count == 0u ||
+                cand->OwnerProcess != OwnerProcess ||
+                (cand->LevelRecorded && cand->TableLevel != 0u) ||
+                cand->LeafBaseState != AGXW_LEAF_BASE_KNOWN ||
+                cand->LeafBaseVa != Source->BaseVa)
+                continue;
+            for (w = 0u; w < AGXW_DIRECT_WB_MARK_WORDS; w++) {
+                uint64_t mask = cand->DirectWb.words[w];
+                ULONG b;
+
+                if (mask == 0u)
+                    continue;
+                for (b = 0u; b < 64u && mask != 0u; b++) {
+                    if ((mask & (UINT64_C(1) << b)) == 0u)
+                        continue;
+                    mask &= ~(UINT64_C(1) << b);
+                    if ((((uint64_t)rebuilt_entries[(w << 6) | b]) &
+                         NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                        AgxwDirectWbMarkSetLocked(shadow, (w << 6) | b);
+                    }
+                }
+            }
+        }
+    }
     if (AgxwNeedsUatTableClean(Adapter))
         AgxwCleanDcachePoc(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     /* Rule A: the twin's frame summary starts from what it now holds. */
@@ -1906,6 +1973,7 @@ ULONG AgxwTwinZeroForNewUseLocked(
     Twin->LeafBaseVa = 0u;
     Twin->LeafBaseState = AGXW_LEAF_BASE_UNKNOWN;
     AgxwCopyMarksResetLocked(Adapter, Twin);
+    AgxwDirectWbMarksResetLocked(Twin);
     (VOID)InterlockedIncrement(Counter);
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
     return valid;
@@ -5169,5 +5237,45 @@ NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
                         AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
     (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
     return status;
+}
+
+/* 0.1.966.12: O(slabs) (~16 slabs) lookup from a hardware twin's CPU address
+ * (already cached in ntasi_agx_uat_walk_cache_entry.l3_base) to its owning
+ * AGXW_PAGE_TABLE_SHADOW. DeviceLock held. */
+PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwareCpu)
+{
+    PAGXW_PAGE_TABLE_TWIN_RESERVE reserve;
+    ULONG slab_index;
+    ULONG_PTR addr;
+
+    if (Adapter == NULL || HardwareCpu == 0u ||
+        Adapter->PageTableTwinReserveRecords == NULL)
+        return NULL;
+    reserve = (PAGXW_PAGE_TABLE_TWIN_RESERVE)Adapter->PageTableTwinReserveRecords;
+    addr = (ULONG_PTR)HardwareCpu;
+    for (slab_index = 0u; slab_index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
+         slab_index++) {
+        const AGXW_PAGE_TABLE_TWIN_SLAB *slab = &reserve->Slabs[slab_index];
+        ULONG_PTR base;
+        SIZE_T bytes;
+
+        if (slab->AlignedCpuAddress == NULL || slab->TwinCount == 0u)
+            continue;
+        base = (ULONG_PTR)slab->AlignedCpuAddress;
+        bytes = (SIZE_T)slab->TwinCount * (SIZE_T)AGXW_PAGE_SIZE;
+        if (addr >= base && (addr - base) < bytes) {
+            ULONG offset = (ULONG)((addr - base) / (SIZE_T)AGXW_PAGE_SIZE);
+            ULONG rec_idx = slab->FirstTwinIndex + offset;
+
+            if (rec_idx < AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY &&
+                reserve->Records[rec_idx].State == AGXW_PAGE_TABLE_TWIN_LIVE) {
+                return reserve->Records[rec_idx].OwnerShadow;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
 }
 

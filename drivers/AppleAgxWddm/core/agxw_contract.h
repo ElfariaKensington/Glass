@@ -118,9 +118,11 @@ extern "C" {
 #define AGXW_ADAPTER_IDENTITY_MAGIC   0x57584741u /* 'AGXW', little-endian */
 #define AGXW_ADAPTER_IDENTITY_VERSION 1u
 
-/* High-bit UMD admission policy flags mirrored in agxw_adapter_identity.features
- * so sandboxed AppContainer/UWP/WinUI3 processes (which cannot open HKLM service
- * or display-class keys) read the KMD-verified policy through QueryAdapterInfo. */
+/* High-bit KMD capability & UMD admission policy flags mirrored in
+ * agxw_adapter_identity.features so UMD/Mesa can negotiate EL1 direct-WB cache
+ * cleaning and sandboxed AppContainer/UWP/WinUI3 processes (which cannot open
+ * HKLM service or display-class keys) read KMD policy over QueryAdapterInfo. */
+#define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
 #define AGXW_IDENTITY_FEAT_D3D11_TEST    (UINT64_C(1) << 59)
 #define AGXW_IDENTITY_FEAT_D3D11_PRESENT (UINT64_C(1) << 60)
 #define AGXW_IDENTITY_FEAT_D3D11_ALL     (UINT64_C(1) << 61)
