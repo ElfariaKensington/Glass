@@ -1113,7 +1113,8 @@ NtasiResolveDynamicKernel(PNTASI_AIC_CONTEXT Context,
  */
 static NTSTATUS
 NtasiResolveDynamicSelectedSlots(PNTASI_AIC_CONTEXT Context,
-                                 PVOID CarrierRecord, PVOID CarrierIpiLine)
+                                 PVOID CarrierRecord, PVOID CarrierIpiLine,
+                                 ULONG ListHeadRva)
 {
     enum ntasi_nt_resolve_status Status;
     ULONG ControllerSlot = 0;
@@ -1131,13 +1132,14 @@ NtasiResolveDynamicSelectedSlots(PNTASI_AIC_CONTEXT Context,
     }
     Status = ntasi_nt_resolve_data_pointer_slot(
         &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierRecord,
-        &ControllerSlot);
+        ListHeadRva, &ControllerSlot);
     if (Status != NTASI_NT_RESOLVE_OK) {
         gDynamicKernelStatus = (ULONG)Status;
         return STATUS_NOT_SUPPORTED;
     }
     Status = ntasi_nt_resolve_data_pointer_slot(
-        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierIpiLine, &IpiSlot);
+        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierIpiLine, ListHeadRva,
+        &IpiSlot);
     if (Status != NTASI_NT_RESOLVE_OK) {
         gDynamicKernelStatus = (ULONG)Status;
         return STATUS_NOT_SUPPORTED;
@@ -1163,10 +1165,16 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
     PLIST_ENTRY CarrierLineHead;
     PLIST_ENTRY Line;
     PVOID IpiLine = NULL;
+    ULONGLONG ListHeadRva = (ULONGLONG)(ULONG_PTR)Context->DeferredListHead -
+                            (ULONGLONG)(ULONG_PTR)Context->KernelBase;
     ULONG Walked = 0;
 
     if (!gDynamicKernelResolved) {
         return STATUS_SUCCESS;
+    }
+    /* The registered-controller list head is a kernel global. */
+    if (ListHeadRva >= gDynamicKernelIdentity.ImageSize) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (gDynamicKernelIdentity.InterruptControllerRva != 0u &&
         gDynamicKernelIdentity.InterruptIpiLinesRva != 0u) {
@@ -1186,8 +1194,8 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (ntasi_nt_resolve_data_pointer_slot(
-                &gDynamicKernelImage, (UINT64)(ULONG_PTR)Line, &Slot) !=
-            NTASI_NT_RESOLVE_OK) {
+                &gDynamicKernelImage, (UINT64)(ULONG_PTR)Line,
+                (ULONG)ListHeadRva, &Slot) != NTASI_NT_RESOLVE_OK) {
             continue;
         }
         if (IpiLine != NULL) {
@@ -1199,7 +1207,8 @@ NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
     if (IpiLine == NULL) {
         return STATUS_NOT_SUPPORTED;
     }
-    return NtasiResolveDynamicSelectedSlots(Context, Carrier, IpiLine);
+    return NtasiResolveDynamicSelectedSlots(Context, Carrier, IpiLine,
+                                            (ULONG)ListHeadRva);
 }
 
 static NTSTATUS
