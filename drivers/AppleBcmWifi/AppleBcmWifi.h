@@ -287,6 +287,9 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     EX_RUNDOWN_REF HwRundown;
     BOOLEAN HwRundownWaited;
     BOOLEAN FirmwareStoppedByD0Exit;
+    BOOLEAN InPlaceReattachPending;
+    BOOLEAN SuppressGetVerSetFailed;
+    ULONG ReattachAttempt;
     volatile LONG HwBarGateRefusals;
     ULONG QuiesceSiteThisStart;
 

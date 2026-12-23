@@ -1064,6 +1064,15 @@ static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
     return drained != 0u;
 }
 
+static VOID AgxwG17DisarmIrqCold(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->J813InterruptCount == 0u)
+        return;
+    (VOID)InterlockedExchange(&Adapter->G17IrqArmed, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    AgxwG17SyncAllMessages(Adapter);
+}
+
 static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
 {
     struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
@@ -1078,6 +1087,13 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
     }
     else
     {
+        /* If PMGR_GFX is already confirmed off (e.g. cold S4 resume), never
+         * read hardware I2A mailbox MMIO; just disarm and fence DIRQL ISRs. */
+        if (p->boot.powered_off != 0u || p->boot.suspended_off != 0u)
+        {
+            AgxwG17DisarmIrqCold(adapter);
+            return;
+        }
         /* Both ASC CPUs are already halted while PMGR_GFX is still powered.
          * Switch to silence-discard first (whether previously 1 or 2) and
          * drain the HARDWARE I2A mailbox FIFOs directly before disarming
@@ -3014,6 +3030,34 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock held, PASSIVE: cleanly halt GPU ASC, drain hardware I2A FIFO and
+ * disarm G17IrqArmed while PMGR_GFX is still powered, then power off GFX/AFR/GPX
+ * for S4/Fast Startup suspend. Unlike AgxwG17SessionGpuOffLocked, leaves p->dead
+ * and Adapter->G17GpuOff clear and marks p->boot.suspended_off = 1 so D0 resume
+ * runs AgxwG17SessionColdRestartLocked cleanly. */
+NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_gpu_off_result r;
+
+    if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        return STATUS_SUCCESS;
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (p->boot.powered_off != 0u)
+    {
+        if (!p->boot.faulted)
+            p->boot.suspended_off = 1u;
+        return STATUS_SUCCESS;
+    }
+    if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    if (p->pmc.raised)
+        (VOID)agxw_g17_pmc_restore(&p->pmc);
+    p->boot.suspended_off = 1u;
+    return STATUS_SUCCESS;
+}
+
 /* DeviceLock held, PASSIVE. Reads only (agxw_g17_boot_power_lost). */
 ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter)
 {
@@ -3043,8 +3087,10 @@ NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter)
     if (AgxwG17SessionPowerLostLocked(Adapter) == AGXW_G17_POWER_KEPT)
         return STATUS_INVALID_DEVICE_STATE;
     /* No interrupt routine in the mailbox windows, and no word of the old
-     * session left in the rings, until the boot core powers GFX and arms. */
-    AgxwG17OnPowerState(p, 0u);
+     * session left in the rings, until the boot core powers GFX and arms.
+     * PMGR_GFX is already off after S4 power loss, so never touch hardware
+     * I2A mailbox MMIO here. */
+    AgxwG17DisarmIrqCold(Adapter);
     if (Adapter->G17IrqRings != NULL)
         RtlZeroMemory(Adapter->G17IrqRings, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES);
     if (Adapter->J813InterruptCount != 0u)

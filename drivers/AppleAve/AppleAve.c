@@ -32,6 +32,9 @@
 #define AVE_MAX_ENGINES                2u
 #define AVE_MAX_FABRIC_PARENTS         4u
 #define AVE_MAX_CAND_PAIRS             6u
+#ifndef PO_CB_SYSTEM_STATE_LOCK
+#define PO_CB_SYSTEM_STATE_LOCK        3
+#endif
 
 typedef struct _AVE_COPROC_REGS {
     uint32_t Vcbar;
@@ -560,6 +563,8 @@ struct _AVE_DEVICE_STATE {
     BOOLEAN Powered;
     BOOLEAN Ready;
     BOOLEAN Verified;
+    BOOLEAN Suspended;
+    BOOLEAN ColdSuspended;
     uint32_t FwState;
     uint32_t LayoutId;
     uint32_t BootStage;
@@ -609,6 +614,8 @@ typedef struct _AVE_MANAGER {
     PDEVICE_OBJECT DevEngine[AVE_MAX_ENGINES];
     BOOLEAN SymAutoCreated;
     BOOLEAN SymEngineCreated[AVE_MAX_ENGINES];
+    PCALLBACK_OBJECT PowerCallbackObj;
+    PVOID PowerCallbackReg;
 } AVE_MANAGER;
 
 static AVE_MANAGER g_AveMgr;
@@ -1112,6 +1119,8 @@ AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version)
 static void
 AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    if (!Dev->Powered)
+        return;
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
     if (Dev->DartVersion >= 0x0300u) {
@@ -1208,6 +1217,8 @@ AveDartCaptureFault(_Inout_ AVE_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
 {
     *OutErr = 0u;
     *OutAddr = 0ULL;
+    if (!Dev->Powered)
+        return;
     if (Dev->Dart0)
         AveDartCaptureOne(Dev->Dart0, Dev->DartVersion, 0u, Dev, OutErr, OutAddr);
     if (*OutErr == 0u && Dev->Dart1)
@@ -1543,7 +1554,7 @@ AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
 static void
 AveDartTeardown(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    if (Dev->Dart0 && Dev->DartEmptyRootPhys)
+    if (Dev->Powered && Dev->Dart0 && Dev->DartEmptyRootPhys)
         AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
     AVE_PT_NODE *n = Dev->PtNodes;
     while (n) {
@@ -2534,9 +2545,10 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 }
 
 static void
-AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+AveFwQuiesceAndPowerOffLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    if (Dev->FwState == APPLE_AVE_FW_RUNNING && Dev->IpcFwBase != 0ULL && Dev->RingIo.Slots != 0u) {
+    if (Dev->Powered && Dev->FwState == APPLE_AVE_FW_RUNNING &&
+        Dev->IpcFwBase != 0ULL && Dev->RingIo.Slots != 0u) {
         (void)AveCmdHalt(Dev);
         AveDelayMs(25u);
     }
@@ -2544,7 +2556,7 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
         KeMemoryBarrier();
     }
-    /* Park DART0/1 (or disable all streams on Gen3/PSD #51) while draining, then power-cycle VENC */
+    /* Park DART0/1 (or disable all streams on Gen3/PSD #51) while draining, then power-gate VENC */
     ExAcquireFastMutex(&Dev->DartLock);
     if (Dev->Powered) {
         if (Dev->Prof->UsePmgr2Psd && Dev->Dart0) {
@@ -2559,26 +2571,98 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         } else if (Dev->DartEmptyRootPhys) {
             AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
         }
+        Dev->Powered = FALSE;
     }
     ExReleaseFastMutex(&Dev->DartLock);
     AveDelayMs(5u);
 
     AvePmgrPowerOff(Dev);
-    /* Restore pristine __DATA while VENC is powered off so unload/reload always sees clean FW data */
+    /* Restore pristine __DATA while VENC is powered off so resume/reload always sees clean FW data */
     (void)AveRestorePristineData(Dev);
-    if (NT_SUCCESS(AvePmgrPowerOn(Dev))) {
-        /* Re-attach normal DART tables after VENC power cycle */
-        ExAcquireFastMutex(&Dev->DartLock);
-        if (Dev->DartRootPhys)
-            AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
-        ExReleaseFastMutex(&Dev->DartLock);
-    }
 
     Dev->FwState = APPLE_AVE_FW_OFF;
     Dev->Ready = FALSE;
     Dev->IpcFwBase = 0ULL;
     RtlZeroMemory(&Dev->RingIo, sizeof(Dev->RingIo));
     RtlZeroMemory(&Dev->RingT2h, sizeof(Dev->RingT2h));
+
+    /* Invalidate firmware-side state of any open sessions across quiesce/suspend */
+    for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i) {
+        if (Dev->Sessions[i])
+            Dev->Sessions[i]->FwOpen = FALSE;
+    }
+}
+
+static void
+AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    AveFwQuiesceAndPowerOffLocked(Dev);
+    if (NT_SUCCESS(AvePmgrPowerOn(Dev))) {
+        /* Re-attach normal DART tables after VENC power cycle */
+        ExAcquireFastMutex(&Dev->DartLock);
+        Dev->Powered = TRUE;
+        if (Dev->DartRootPhys)
+            AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
+        ExReleaseFastMutex(&Dev->DartLock);
+    }
+}
+
+static NTSTATUS
+AveResumeEngineLocked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    if (!Dev->ColdSuspended && Dev->Powered)
+        return STATUS_SUCCESS;
+
+    NTSTATUS st = AvePmgrPowerOn(Dev);
+    if (!NT_SUCCESS(st)) {
+        Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = TRUE;
+    if (Dev->DartRootPhys)
+        AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
+    ExReleaseFastMutex(&Dev->DartLock);
+
+    Dev->DataDirty = TRUE;
+    Dev->ColdSuspended = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AvePowerStateCallback(_In_opt_ PVOID CallbackContext,
+                      _In_opt_ PVOID Argument1,
+                      _In_opt_ PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(CallbackContext);
+    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK)
+        return;
+
+    for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i) {
+        AVE_DEVICE_STATE *eng = g_AveMgr.Engines[i];
+        if (!eng)
+            continue;
+        ExAcquireFastMutex(&eng->HwLock);
+        if (Argument2 == NULL) {
+            eng->Suspended = TRUE;
+            eng->ColdSuspended = TRUE;
+            if (eng->Powered) {
+                AveFwQuiesceAndPowerOffLocked(eng);
+            }
+        } else {
+            eng->Suspended = FALSE;
+        }
+        ExReleaseFastMutex(&eng->HwLock);
+    }
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleAve: %s\n",
+               (Argument2 == NULL)
+                   ? "quiesced and powered off all engines for system suspend"
+                   : "system resumed to S0 (lazy re-init armed)");
 }
 
 static NTSTATUS
@@ -3315,7 +3399,12 @@ AveCloseSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
      * and Linux ave-sess.c guarantees against post-teardown DMA.
      */
     if (Dev->ActiveSessions == 0u && S->Handed) {
-        AveFwColdResetLocked(Dev);
+        if (Dev->Suspended || Dev->ColdSuspended) {
+            if (Dev->Powered)
+                AveFwQuiesceAndPowerOffLocked(Dev);
+        } else {
+            AveFwColdResetLocked(Dev);
+        }
     }
 
     AveSessionFreeAllBufs(Dev, S, FALSE);
@@ -3346,7 +3435,11 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (freeIdx >= AVE_MAX_SESSIONS)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* Ensure firmware is booted and running */
+    /* Ensure VENC PMGR/DART are resumed after S4/Fast Startup, then boot firmware */
+    NTSTATUS rst = AveResumeEngineLocked(Dev);
+    if (!NT_SUCCESS(rst))
+        return rst;
+
     if (Dev->FwState != APPLE_AVE_FW_RUNNING) {
         if (Dev->FwState == APPLE_AVE_FW_BROKEN || Dev->FwState == APPLE_AVE_FW_HALTED)
             AveFwColdResetLocked(Dev);
@@ -3567,7 +3660,8 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     RtlZeroMemory(Out, sizeof(*Out));
     Out->Pts = In->Pts;
 
-    if (!S || !S->Active || !S->FwOpen || Dev->FwState != APPLE_AVE_FW_RUNNING)
+    if (!S || !S->Active || !S->FwOpen || Dev->Suspended || Dev->ColdSuspended ||
+        Dev->FwState != APPLE_AVE_FW_RUNNING)
         return STATUS_DEVICE_NOT_READY;
 
     uint64_t t0 = AveNowUs();
@@ -3871,7 +3965,7 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             ExAcquireFastMutex(&eng->HwLock);
             AVE_CAPS_OUT *out = (AVE_CAPS_OUT *)buf;
             RtlZeroMemory(out, sizeof(*out));
-            BOOLEAN avail = (eng->Ready || eng->Verified) &&
+            BOOLEAN avail = !eng->Suspended && (eng->Ready || eng->Verified) &&
                             (eng->FwState != APPLE_AVE_FW_BROKEN);
             out->AbiVersion = APPLE_AVE_ABI_VERSION;
             out->Ready = avail ? 1u : 0u;
@@ -4033,10 +4127,14 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
                 devType = rin->DeviceType;
             }
             ExAcquireFastMutex(&eng->HwLock);
-            if (eng->ActiveSessions != 0u) {
+            if (eng->Suspended) {
+                status = STATUS_DEVICE_NOT_READY;
+            } else if (eng->ActiveSessions != 0u) {
                 status = STATUS_DEVICE_BUSY;
             } else {
                 AveFwColdResetLocked(eng);
+                eng->ColdSuspended = FALSE;
+                eng->DataDirty = TRUE;
                 status = AveFwBootWithFallbackLocked(eng, devId, devType);
             }
             ExReleaseFastMutex(&eng->HwLock);
@@ -4062,7 +4160,7 @@ static void
 AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     const AVE_ENGINE_PROFILE *p = Dev->Prof;
-    AveFwColdResetLocked(Dev);
+    AveFwQuiesceAndPowerOffLocked(Dev);
     AveDmaFree(Dev, &Dev->Heap, FALSE);
     AveDmaFree(Dev, &Dev->Log, FALSE);
     AveDmaFree(Dev, &Dev->BootCfg, FALSE);
@@ -4090,6 +4188,15 @@ AveUnload(_In_ PDRIVER_OBJECT DriverObject)
     static const PCWSTR engSyms[AVE_MAX_ENGINES] = {
         APPLE_AVE_DOS0_NAME, APPLE_AVE_DOS1_NAME
     };
+
+    if (g_AveMgr.PowerCallbackReg) {
+        ExUnregisterCallback(g_AveMgr.PowerCallbackReg);
+        g_AveMgr.PowerCallbackReg = NULL;
+    }
+    if (g_AveMgr.PowerCallbackObj) {
+        ObDereferenceObject(g_AveMgr.PowerCallbackObj);
+        g_AveMgr.PowerCallbackObj = NULL;
+    }
 
     if (g_AveMgr.SymAutoCreated) {
         UNICODE_STRING symLink;
@@ -4444,6 +4551,27 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     /* Initialize hardware + boot AVE firmware on each discovered engine */
     for (uint32_t i = 0; i < g_AveMgr.EngineCount; ++i)
         (void)AveInitHardware(g_AveMgr.Engines[i]);
+
+    /* Register \Callback\PowerState so AVE engines quiesce cleanly before S4/Fast Startup. */
+    {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES cbOa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
+        InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        NTSTATUS cbSt = ExCreateCallback(&g_AveMgr.PowerCallbackObj, &cbOa, FALSE, TRUE);
+        if (NT_SUCCESS(cbSt) && g_AveMgr.PowerCallbackObj) {
+            g_AveMgr.PowerCallbackReg = ExRegisterCallback(
+                g_AveMgr.PowerCallbackObj, AvePowerStateCallback, NULL);
+            if (!g_AveMgr.PowerCallbackReg) {
+                ObDereferenceObject(g_AveMgr.PowerCallbackObj);
+                g_AveMgr.PowerCallbackObj = NULL;
+            }
+        } else {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleAve: \\Callback\\PowerState unavailable (st=0x%08x)\n",
+                       (unsigned)cbSt);
+        }
+    }
 
     g_AveMgr.DevAuto->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;

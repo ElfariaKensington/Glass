@@ -126,6 +126,24 @@ enum ntasi_apple_nvme_power_down_action {
     NTASI_APPLE_NVME_POWER_DOWN_HIBERNATE_QUIESCE,
 };
 
+/* STOR_POWER_ACTION values (storport.h), mirrored for host-testability. */
+#define NTASI_APPLE_NVME_POWER_ACTION_NONE           0u
+#define NTASI_APPLE_NVME_POWER_ACTION_RESERVED       1u
+#define NTASI_APPLE_NVME_POWER_ACTION_SLEEP          2u
+#define NTASI_APPLE_NVME_POWER_ACTION_HIBERNATE      3u
+#define NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN       4u
+#define NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN_RESET 5u
+#define NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN_OFF   6u
+#define NTASI_APPLE_NVME_POWER_ACTION_WARM_EJECT     7u
+
+/*
+ * True when an adapter D1/D2/D3 transition should keep RTKit/ASC/SART warm
+ * (under hiber=1) rather than halting the coprocessor and closing all SART
+ * grants: S4 Hibernate, Modern Standby / Sleep, and runtime D3 (None).
+ * Explicit S5 shutdown / reboot / warm-eject still run full StopHardware().
+ */
+bool ntasi_apple_nvme_power_action_preserves_coprocessor(uint32_t power_action);
+
 enum ntasi_apple_nvme_power_down_action ntasi_apple_nvme_power_down_action(
     bool hiber_opt_in,
     bool power_action_is_hibernate,

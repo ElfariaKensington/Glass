@@ -514,10 +514,18 @@ static VOID AppleSdHostInitGliVendor(PAPPLE_SDHOST_SLOT Slot)
         return;
     }
 
-    (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
-                               L"NtasiSdHostInvertCd", &invertCd);
-    (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
-                               L"NtasiSdHostInvertWp", &invertWp);
+    if (!Slot->GliInvertCached && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
+                                   L"NtasiSdHostInvertCd", &invertCd);
+        (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
+                                   L"NtasiSdHostInvertWp", &invertWp);
+        Slot->GliInvertCd = invertCd;
+        Slot->GliInvertWp = invertWp;
+        Slot->GliInvertCached = TRUE;
+    } else if (Slot->GliInvertCached) {
+        invertCd = Slot->GliInvertCd;
+        invertWp = Slot->GliInvertWp;
+    }
 
     RtlZeroMemory(&snapshot, sizeof(snapshot));
     if (!NT_SUCCESS(AppleSdHostGliReadDword(Slot,
@@ -1960,6 +1968,11 @@ static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
     }
 
     KeAcquireSpinLockAtDpcLevel(&slot->Lock);
+    if (slot->Stopping || slot->Suspended) {
+        KeReleaseSpinLockFromDpcLevel(&slot->Lock);
+        ExReleaseRundownProtection(&slot->DpcRundown);
+        return;
+    }
     for (attempt = 0u; attempt < APPLE_SDHOST_FAST_POLL_COUNT; ++attempt) {
         AppleSdHostDrain(slot, &events, &errors, &cardChange, &notifications);
         if (events != 0u || errors != 0u || cardChange ||
@@ -2384,7 +2397,7 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
 
     Capabilities->Supported.AutoCmd12 = 1;
     Capabilities->Supported.AutoCmd23 = 0;
-    Capabilities->Supported.SaveContext = 0;
+    Capabilities->Supported.SaveContext = 1;
 }
 
 static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
@@ -3231,15 +3244,50 @@ static VOID AppleSdHostClearEvents(PVOID PrivateExtension, ULONG EventMask)
 _Use_decl_annotations_
 static VOID AppleSdHostSaveContext(PVOID PrivateExtension)
 {
-    UNREFERENCED_PARAMETER(PrivateExtension);
-    /* GetSlotCapabilities reports Supported.SaveContext = 0, so sdport does
-     * not rely on this preserving anything. */
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
+    KIRQL irql;
+
+    if (slot == NULL || slot->CrashdumpMode) {
+        return;
+    }
+
+    /* Disarm the poll timer and gate BAR0 reads before PCIe enters D3hot/S4. */
+    KeAcquireSpinLock(&slot->Lock, &irql);
+    slot->Suspended = TRUE;
+    AppleSdHostDisarmPollLocked(slot);
+    KeReleaseSpinLock(&slot->Lock, irql);
 }
 
 _Use_decl_annotations_
 static VOID AppleSdHostRestoreContext(PVOID PrivateExtension)
 {
-    UNREFERENCED_PARAMETER(PrivateExtension);
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
+    KIRQL irql;
+
+    if (slot == NULL || slot->CrashdumpMode) {
+        return;
+    }
+
+    /* Restore GL9755 vendor config (inverted CD/WP + SERDES), DART bypass,
+     * High Speed PLL, internal clock, ADMA2 select, and interrupt masks after
+     * a cold S4 boot. All helpers below use PCI bus interface / MMIO / stall
+     * and are safe at <= DISPATCH_LEVEL. */
+    AppleSdHostInitGliVendor(slot);
+    AppleSdHostEnableDartBypass(slot, slot->Miniport);
+    if (slot->DmaEnabled) {
+        ntasi_sdhost_set_adma2_select(&slot->Bus, true);
+    }
+    AppleSdHostProgramHighSpeedPll(slot, slot->Miniport);
+    AppleSdHostEnsureInternalClock(slot);
+    AppleSdHostSettleCardDetect(slot);
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE, 0xFFFFFFFFu);
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, 0xFFFFFFFFu);
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE,
+                         APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
+
+    KeAcquireSpinLock(&slot->Lock, &irql);
+    slot->Suspended = FALSE;
+    KeReleaseSpinLock(&slot->Lock, irql);
 }
 
 _Use_decl_annotations_

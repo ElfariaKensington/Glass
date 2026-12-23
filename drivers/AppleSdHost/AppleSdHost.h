@@ -238,6 +238,10 @@ typedef struct _APPLE_SDHOST_SLOT {
     NTSTATUS PendingStatus;
 
     BOOLEAN Stopping;
+    BOOLEAN Suspended;
+    BOOLEAN GliInvertCached;
+    ULONG GliInvertCd;
+    ULONG GliInvertWp;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */

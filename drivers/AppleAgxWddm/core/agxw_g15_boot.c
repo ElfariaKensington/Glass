@@ -2752,6 +2752,8 @@ uint32_t agxw_g15_boot_power_lost(struct agxw_g17_boot *b)
 
     if (b == NULL || b->config.is_g15c == 0u)
         return AGXW_G17_POWER_KEPT;
+    if (b->suspended_off && !b->faulted)
+        return AGXW_G17_POWER_LOST_DOMAIN;
     if (!b->attempted || !b->running || b->faulted || b->powered_off)
         return AGXW_G17_POWER_KEPT;
     g = b->config.regions;

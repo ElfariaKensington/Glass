@@ -49,6 +49,8 @@
 static PDEVICE_OBJECT   g_DeviceObject = NULL;
 static FAST_MUTEX       g_StateLock;
 static APPLE_TSO_STATE  g_State;
+static PCALLBACK_OBJECT g_PowerCallbackObj = NULL;
+static PVOID            g_PowerCallbackReg = NULL;
 
 /* Atomically broadcast ACTLR_EL1[EN_TSO] across all active CPUs at IPI_LEVEL. */
 static ULONG_PTR
@@ -565,9 +567,44 @@ AppleTsoDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 }
 
 static VOID
+AppleTsoPowerStateCallback(
+    _In_opt_ PVOID CallbackContext,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(CallbackContext);
+
+    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK ||
+        (ULONG_PTR)Argument2 == 0) {
+        return;
+    }
+
+    /* S0 resume (after S4 hibernate / cold CPU reset clears ACTLR_EL1[EN_TSO]):
+     * re-broadcast EN_TSO=1 across all CPUs if any TSO pin/session is active. */
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        ExAcquireFastMutex(&g_StateLock);
+        if (g_State.EffectiveTso) {
+            KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
+        }
+        ExReleaseFastMutex(&g_StateLock);
+    } else if (g_State.EffectiveTso) {
+        KeIpiGenericCall(AppleTsoIpiSetAll, (ULONG_PTR)1);
+    }
+}
+
+static VOID
 AppleTsoUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
+
+    if (g_PowerCallbackReg != NULL) {
+        ExUnregisterCallback(g_PowerCallbackReg);
+        g_PowerCallbackReg = NULL;
+    }
+    if (g_PowerCallbackObj != NULL) {
+        ObDereferenceObject(g_PowerCallbackObj);
+        g_PowerCallbackObj = NULL;
+    }
 
     if (g_State.AutoWatcherRegistered) {
         (void)PsSetCreateProcessNotifyRoutineEx(AppleTsoProcessNotifyEx, TRUE);
@@ -648,6 +685,23 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     NTSTATUS notifyStatus = PsSetCreateProcessNotifyRoutineEx(AppleTsoProcessNotifyEx, FALSE);
     if (NT_SUCCESS(notifyStatus)) {
         g_State.AutoWatcherRegistered = 1u;
+    }
+
+    /* Restore ACTLR_EL1[EN_TSO] across S4 hibernate / cold resume. */
+    {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES cbOa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
+        InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&g_PowerCallbackObj, &cbOa, FALSE, TRUE))) {
+            g_PowerCallbackReg = ExRegisterCallback(g_PowerCallbackObj,
+                                                    AppleTsoPowerStateCallback,
+                                                    NULL);
+            if (g_PowerCallbackReg == NULL) {
+                ObDereferenceObject(g_PowerCallbackObj);
+                g_PowerCallbackObj = NULL;
+            }
+        }
     }
 
     g_DeviceObject->Flags |= DO_BUFFERED_IO;

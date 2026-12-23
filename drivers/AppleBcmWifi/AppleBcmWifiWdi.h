@@ -426,6 +426,10 @@ BOOLEAN AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
     const uint8_t *FirmwareDisassocBssid);
 VOID AppleBcmWifiWdiQueueStrayDisassoc(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const uint8_t Bssid[6]);
+VOID AppleBcmWifiWdiReapplyMacAfterReattach(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiWdiNotifyPostReattachDisconnect(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 #endif /* _KERNEL_MODE */
 

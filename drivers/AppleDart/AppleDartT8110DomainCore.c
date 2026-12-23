@@ -333,6 +333,7 @@ int ntasi_dart_resume_restore(
     if (variant == NTASI_DART_VARIANT_T8110) {
         uint32_t protect = 0u;
         uint32_t encoded_ttbr = 0u;
+        uint32_t ttbr = 0u;
         uint32_t tcr_off;
         uint32_t ttbr_off;
         uint32_t stream_word_off;
@@ -343,15 +344,23 @@ int ntasi_dart_resume_restore(
         if (sid >= 256u)
             return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
 
+        status = ntasi_dart_t8110_domain_encode_ttbr(l1_physical, &encoded_ttbr);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
+
         tcr_off = NTASI_DART_T8110_TCR_BASE_OFFSET + sid * NTASI_DART_T8110_TCR_STRIDE;
         ttbr_off = NTASI_DART_T8110_TTBR_BASE_OFFSET + sid * NTASI_DART_T8110_TTBR_STRIDE;
 
         status = io_read32(io, tcr_off, &tcr);
         if (status != NTASI_DART_T8110_DOMAIN_OK)
             return status;
+        status = io_read32(io, ttbr_off, &ttbr);
+        if (status != NTASI_DART_T8110_DOMAIN_OK)
+            return status;
 
-        /* Warm S0ix: TRANSLATE_ENABLE (BIT(0)) is still set; leave hardware untouched. */
-        if ((tcr & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0u)
+        /* Warm S0ix: TRANSLATE_ENABLE (BIT(0)) is still set AND TTBR matches our L1; leave untouched. */
+        if ((tcr & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0u &&
+            ttbr == encoded_ttbr)
             return NTASI_DART_T8110_DOMAIN_OK;
 
         /* Preserve DART_PROTECT; refuse writes if TCR/TTBR lock is set. */
@@ -360,10 +369,6 @@ int ntasi_dart_resume_restore(
             return status;
         if ((protect & NTASI_DART_T8110_PROTECT_TCR_TTBR) != 0u)
             return NTASI_DART_T8110_DOMAIN_ERR_PROTECTED;
-
-        status = ntasi_dart_t8110_domain_encode_ttbr(l1_physical, &encoded_ttbr);
-        if (status != NTASI_DART_T8110_DOMAIN_OK)
-            return status;
 
         stream_word_off = NTASI_DART_T8110_STREAM_ENABLE_OFFSET + (sid / 32u) * 4u;
         stream_mask = 1u << (sid % 32u);

@@ -1436,10 +1436,16 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
         config->lower_root.cpu_cookie == 0u)
         return AGXW_G17_BOOT_ERR_REGION;
 
-    b->ops = *ops;
-    b->config = *config;
-    b->ticks_per_us = (config->counter_hz >= 1000000u)
-                          ? (uint32_t)(config->counter_hz / 1000000u)
+    {
+        struct agxw_g17_boot_ops saved_ops = *ops;
+        struct agxw_g17_boot_config saved_cfg = *config;
+        memset(b, 0, sizeof(*b));
+        b->attempted = 1u;
+        b->ops = saved_ops;
+        b->config = saved_cfg;
+    }
+    b->ticks_per_us = (b->config.counter_hz >= 1000000u)
+                          ? (uint32_t)(b->config.counter_hz / 1000000u)
                           : 24u;
     if (b->ticks_per_us == 0u || b->ticks_per_us > AGXW_G17_COUNTER_MAX_TICKS_PER_US)
         b->ticks_per_us = 24u;
@@ -1454,7 +1460,7 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
     memset(&self_buf, 0, sizeof(self_buf));
     uint32_t self_pages =
         (uint32_t)((sizeof(struct agxw_g16x_boot_state) + PAGE_BYTES - 1u) / PAGE_BYTES);
-    if (config->graph_ops.allocate(config->graph_ops.context, 0x6040u, self_pages, &self_buf) !=
+    if (b->config.graph_ops.allocate(b->config.graph_ops.context, 0x6040u, self_pages, &self_buf) !=
             0 ||
         self_buf.cpu == NULL)
         return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 0x6040u);

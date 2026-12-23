@@ -672,7 +672,8 @@ int ntasi_ans_controller_start_variant(
                        NTASI_ANS_REG_CC))
         return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
     value = read32(controller, NTASI_ANS_REG_CC);
-    write32(controller, NTASI_ANS_REG_CC, value & ~NTASI_ANS_CC_EN);
+    write32(controller, NTASI_ANS_REG_CC,
+            value & ~(NTASI_ANS_CC_EN | NTASI_ANS_CC_SHN_MASK));
     controller->last_substage = NTASI_ANS_SUBSTAGE_DISABLE_WAIT;
     if (!poll_mask(controller, NTASI_ANS_REG_CSTS, NTASI_ANS_CSTS_RDY, 0)) {
         if (controller->failure_fault_id != 0)
@@ -777,6 +778,42 @@ int ntasi_ans_controller_start_variant(
     if (status != NTASI_ANS_CONTROLLER_OK)
         return status;
     controller->io_queues_created = true;
+    return NTASI_ANS_CONTROLLER_OK;
+}
+
+int ntasi_ans_controller_quiesce(struct ntasi_ans_controller *controller)
+{
+    struct ntasi_ans_sqe command;
+    uint32_t value;
+    int status;
+
+    if (controller == NULL)
+        return NTASI_ANS_CONTROLLER_ERR_ARGUMENT;
+    if (!controller->enabled)
+        return NTASI_ANS_CONTROLLER_ERR_NOT_STARTED;
+
+    if (controller->io_queues_created) {
+        ntasi_ans_cmd_delete_q(&command, NTASI_ANS_ADMIN_CMD_DELETE_SQ, 1);
+        status = ntasi_ans_controller_execute(controller, &controller->admin,
+                                              &command, NTASI_ANS_DMA_FROM_DEVICE,
+                                              NULL);
+        if (status != NTASI_ANS_CONTROLLER_OK)
+            return status;
+        ntasi_ans_cmd_delete_q(&command, NTASI_ANS_ADMIN_CMD_DELETE_CQ, 1);
+        status = ntasi_ans_controller_execute(controller, &controller->admin,
+                                              &command, NTASI_ANS_DMA_FROM_DEVICE,
+                                              NULL);
+        if (status != NTASI_ANS_CONTROLLER_OK)
+            return status;
+        controller->io_queues_created = false;
+    }
+
+    value = read32(controller, NTASI_ANS_REG_CC);
+    write32(controller, NTASI_ANS_REG_CC,
+            value & ~(NTASI_ANS_CC_EN | NTASI_ANS_CC_SHN_MASK));
+    if (!poll_mask(controller, NTASI_ANS_REG_CSTS, NTASI_ANS_CSTS_RDY, 0))
+        return NTASI_ANS_CONTROLLER_ERR_DISABLE_TIMEOUT;
+    controller->enabled = false;
     return NTASI_ANS_CONTROLLER_OK;
 }
 

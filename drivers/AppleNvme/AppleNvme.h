@@ -62,7 +62,10 @@
  * The dump path adopts the already-running RTKit session and therefore never
  * allocates crashlog/syslog/IOReport buffers from this region.
  */
-#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)
+#define APPLE_NVME_DUMP_POOL_MIN_SIZE   (128u * 1024u)
+#define APPLE_NVME_DUMP_POOL_ALIGNED_MIN (112u * 1024u)
+#define APPLE_NVME_DUMP_POOL_SIZE       (256u * 1024u)
+#define APPLE_NVME_DUMP_BOUNCE_SIZE     (64u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
@@ -70,6 +73,7 @@
 #define APPLE_NVME_ASYNC_COMP_RING      128u
 #define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
+#define APPLE_NVME_DUMP_POLL_LIMIT      1000000u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
 
@@ -171,6 +175,10 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     BOOLEAN CrashDumpMode;
     UCHAR DumpMode;
+    PUCHAR DumpBounceBuffer;
+    ULONGLONG DumpBounceDma;
+    ULONG DumpBounceSize;
+    ULONG DumpPollCounter;
     /*
      * Hibernation (S4), opt-in through the "hiber=1" DriverParameter token.
      * HiberOptIn: the live copy may quiesce for S4 and hands DumpContext to its

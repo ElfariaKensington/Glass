@@ -28,6 +28,9 @@
 
 #define AVD_POOL_TAG                  'dvAA'
 #define AVD_MAX_FABRIC_PARENTS        4u
+#ifndef PO_CB_SYSTEM_STATE_LOCK
+#define PO_CB_SYSTEM_STATE_LOCK       3
+#endif
 
 /* J804 (T8152) Aura EL2 Borealis media handoff + Gen3 DART TLBI HVC contract. */
 #define AVD_J804_MEDIA_CAPS_CALL      0x4A384D4544434150ULL /* "J8MEDCAP" */
@@ -455,6 +458,13 @@ typedef struct _AVD_DEVICE_STATE {
     uint64_t FramesDecoded;
     uint64_t FrameErrors;
     uint64_t Resets;
+
+    /* System power-state callback & S4 suspend/resume tracking */
+    PCALLBACK_OBJECT PowerCallbackObj;
+    PVOID PowerCallbackReg;
+    BOOLEAN Powered;
+    BOOLEAN Suspended;
+    BOOLEAN ColdSuspended;
 } AVD_DEVICE_STATE;
 
 static AVD_DEVICE_STATE g_Avd;
@@ -706,6 +716,40 @@ AvdPmgrPowerOn(_Inout_ AVD_DEVICE_STATE *Dev)
     return AvdPmgrEnableOne(Dev, Dev->Profile->AvdSysOff, TRUE);
 }
 
+static void
+AvdPmgrPowerOffLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (!Dev->Pmgr || !Dev->Profile)
+        return;
+
+    if (Dev->Profile->UsePmgr2Psd) {
+        /* Respect AVD_QUIRK_NO_RECOVERY_RESET: do not power-cycle PSD #50. */
+        return;
+    }
+
+    /* Power-gate ONLY AVD_SYS; never touch shared FabricParentOff[] domains. */
+    uint32_t sysOff = Dev->Profile->AvdSysOff;
+    uint32_t reg = AvdRead32(Dev->Pmgr, sysOff);
+    reg &= ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED | AVD_PMGR_BUSY);
+
+    AvdWrite32(Dev->Pmgr, sysOff, reg | APPLE_PMGR_DEV_DISABLE);
+    for (uint32_t i = 0; i < APPLE_PMGR_POLL_TIMEOUT; ++i) {
+        if ((AvdRead32(Dev->Pmgr, sysOff) & AVD_PMGR_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+
+    uint32_t off = (reg & ~(APPLE_PMGR_PS_TARGET_MASK | APPLE_PMGR_DEV_DISABLE | AVD_PMGR_PS_RESET)) |
+                   APPLE_PMGR_PS_PWRGATE;
+    AvdWrite32(Dev->Pmgr, sysOff, off);
+    for (uint32_t i = 0; i < 2000u; ++i) {
+        if (apple_pmgr_ps_actual(AvdRead32(Dev->Pmgr, sysOff)) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    KeStallExecutionProcessor(100);
+}
+
 /* --------------------------------------------------------- IOVA allocator */
 
 static void
@@ -788,6 +832,9 @@ AvdDartTableDesc(_In_ uint64_t Phys)
 static void
 AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
+    if (!Dev->Powered || !Dev->Dart)
+        return;
+
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
 
@@ -818,7 +865,7 @@ AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
 {
     *OutErr = 0;
     *OutAddr = 0;
-    if (!Dev->Dart)
+    if (!Dev->Dart || !Dev->Powered)
         return;
 
     uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
@@ -1111,7 +1158,7 @@ AvdDartProgramStreamsLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdDartParkLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    if (!Dev->Dart || !Dev->DartEmptyRootPhys)
+    if (!Dev->Dart || !Dev->DartEmptyRootPhys || !Dev->Powered)
         return;
     /*
      * Switch SIDs 0..2 to the empty fault-only root table without disabling
@@ -1187,7 +1234,7 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
 static void
 AvdDartTeardown(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    if (Dev->Dart) {
+    if (Dev->Dart && Dev->Powered) {
         AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
         for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
             AvdWrite32(Dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
@@ -1802,6 +1849,109 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         Dev->LastError = (uint32_t)st;
     }
     return st;
+}
+
+/* Caller holds Dev->HwLock. Re-powers AVD, restores DART streams, and cold-boots FW after S4. */
+static NTSTATUS
+AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    if (!Dev->ColdSuspended)
+        return STATUS_SUCCESS;
+
+    NTSTATUS st = AvdPmgrPowerOn(Dev);
+    if (!NT_SUCCESS(st)) {
+        Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = TRUE;
+    Dev->DartParked = FALSE;
+    AvdDartProgramStreamsLocked(Dev);
+    ExReleaseFastMutex(&Dev->DartLock);
+
+    /* Clear any stale DART fault latches from cold power-on. */
+    uint32_t dErr = 0u;
+    uint64_t dAddr = 0ULL;
+    AvdDartCaptureFault(Dev, &dErr, &dAddr);
+
+    if (Dev->Profile && Dev->Profile->UseDirectHost) {
+        /* Guard ZwCreateFile against APC_LEVEL if tunable blob was not loaded at DriverEntry. */
+        if (!Dev->TunableLoaded && KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            st = AvdKopsiaBootLocked(Dev);
+        }
+    } else {
+        st = AvdFirmwareBootLocked(Dev);
+        if (!NT_SUCCESS(st)) {
+            st = AvdResetAndRebootLocked(Dev);
+        }
+    }
+
+    if (!NT_SUCCESS(st)) {
+        Dev->Ready = FALSE;
+        Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    Dev->ColdSuspended = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AvdPowerStateCallback(_In_opt_ PVOID CallbackContext,
+                      _In_opt_ PVOID Argument1,
+                      _In_opt_ PVOID Argument2)
+{
+    AVD_DEVICE_STATE *dev = (AVD_DEVICE_STATE *)CallbackContext;
+    if (!dev || (ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK)
+        return;
+
+    if (Argument2 == NULL) {
+        /* Leaving S0 (hibernate/Fast Startup/sleep): quiesce FW, park/disable DART, power-gate AVD. */
+        ExAcquireFastMutex(&dev->HwLock);
+        dev->Suspended = TRUE;
+        dev->ColdSuspended = TRUE;
+        dev->Ready = FALSE;
+        dev->QfwActive = 0u;
+        if (dev->Powered) {
+            AvdFirmwareShutdownLocked(dev);
+            KeStallExecutionProcessor(1000);
+
+            ExAcquireFastMutex(&dev->DartLock);
+            AvdDartParkLocked(dev);
+            ExReleaseFastMutex(&dev->DartLock);
+
+            AvdDelayMs(5u);
+
+            ExAcquireFastMutex(&dev->DartLock);
+            if (dev->Dart && dev->Powered) {
+                AvdWrite32(dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
+                for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+                    AvdWrite32(dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
+                    AvdWrite32(dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, 0u);
+                }
+                AvdDartFlushTlbLocked(dev);
+            }
+            dev->Powered = FALSE;
+            ExReleaseFastMutex(&dev->DartLock);
+
+            AvdPmgrPowerOffLocked(dev);
+        }
+        ExReleaseFastMutex(&dev->HwLock);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleAvd: quiesced and powered off for system suspend\n");
+    } else {
+        /* Returning to S0: clear Suspended; next IOCTL lazily re-powers and reboots AVD. */
+        ExAcquireFastMutex(&dev->HwLock);
+        dev->Suspended = FALSE;
+        ExReleaseFastMutex(&dev->HwLock);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleAvd: system resumed to S0 (lazy re-init armed)\n");
+    }
 }
 
 /* --------------------------------------------------------- AVD Submit */
@@ -2543,6 +2693,7 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         AVD_CAPS_OUT *out = (AVD_CAPS_OUT *)buf;
         RtlZeroMemory(out, sizeof(*out));
         ExAcquireFastMutex(&g_Avd.HwLock);
+        (void)AvdEnsureResumedLocked(&g_Avd);
         out->AbiVersion = 1u;
         out->HwVersion = g_Avd.HwVersion;
         out->Capabilities = g_Avd.Capabilities;
@@ -2576,7 +2727,12 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
         }
         AVD_ALLOC_BUF_IN req = *(const AVD_ALLOC_BUF_IN *)buf;
         AVD_ALLOC_BUF_OUT res;
-        status = AvdAllocUserBuf(&g_Avd, ctx, req.Size, &res);
+        ExAcquireFastMutex(&g_Avd.HwLock);
+        status = AvdEnsureResumedLocked(&g_Avd);
+        ExReleaseFastMutex(&g_Avd.HwLock);
+        if (NT_SUCCESS(status)) {
+            status = AvdAllocUserBuf(&g_Avd, ctx, req.Size, &res);
+        }
         if (NT_SUCCESS(status)) {
             *(AVD_ALLOC_BUF_OUT *)buf = res;
             info = sizeof(AVD_ALLOC_BUF_OUT);
@@ -2630,7 +2786,10 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 
         AVD_SUBMIT_OUT res;
         ExAcquireFastMutex(&g_Avd.HwLock);
-        status = AvdSubmitLocked(&g_Avd, inCopy, &res);
+        status = AvdEnsureResumedLocked(&g_Avd);
+        if (NT_SUCCESS(status)) {
+            status = AvdSubmitLocked(&g_Avd, inCopy, &res);
+        }
         ExReleaseFastMutex(&g_Avd.HwLock);
 
         ExFreePoolWithTag(inCopy, AVD_POOL_TAG);
@@ -2644,7 +2803,13 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 
     case IOCTL_AVD_RESET: {
         ExAcquireFastMutex(&g_Avd.HwLock);
-        status = AvdResetAndRebootLocked(&g_Avd);
+        if (g_Avd.Suspended) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (g_Avd.ColdSuspended) {
+            status = AvdEnsureResumedLocked(&g_Avd);
+        } else {
+            status = AvdResetAndRebootLocked(&g_Avd);
+        }
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;
     }
@@ -2691,9 +2856,20 @@ AvdUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
+    if (g_Avd.PowerCallbackReg) {
+        ExUnregisterCallback(g_Avd.PowerCallbackReg);
+        g_Avd.PowerCallbackReg = NULL;
+    }
+    if (g_Avd.PowerCallbackObj) {
+        ObDereferenceObject(g_Avd.PowerCallbackObj);
+        g_Avd.PowerCallbackObj = NULL;
+    }
+
     ExAcquireFastMutex(&g_Avd.HwLock);
     g_Avd.Ready = FALSE;
-    AvdFirmwareShutdownLocked(&g_Avd);
+    if (g_Avd.Powered) {
+        AvdFirmwareShutdownLocked(&g_Avd);
+    }
     AvdFreeTunableBlob(&g_Avd);
     ExReleaseFastMutex(&g_Avd.HwLock);
 
@@ -2842,6 +3018,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         AvdUnmapAllMmio(&g_Avd);
         return status;
     }
+    g_Avd.Powered = TRUE;
 
     /* Initialize dart-avd and internal 12 MiB instruction FIFO. */
     status = AvdDartInit(&g_Avd);
@@ -2921,6 +3098,27 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = AvdDispatchClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AvdDispatchDeviceControl;
     DriverObject->DriverUnload                         = AvdUnload;
+
+    /* Register \Callback\PowerState so AVD quiesces cleanly before S4/Fast Startup. */
+    {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES cbOa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
+        InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        NTSTATUS cbSt = ExCreateCallback(&g_Avd.PowerCallbackObj, &cbOa, FALSE, TRUE);
+        if (NT_SUCCESS(cbSt) && g_Avd.PowerCallbackObj) {
+            g_Avd.PowerCallbackReg = ExRegisterCallback(
+                g_Avd.PowerCallbackObj, AvdPowerStateCallback, &g_Avd);
+            if (!g_Avd.PowerCallbackReg) {
+                ObDereferenceObject(g_Avd.PowerCallbackObj);
+                g_Avd.PowerCallbackObj = NULL;
+            }
+        } else {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleAvd: \\Callback\\PowerState unavailable (st=0x%08x)\n",
+                       (unsigned)cbSt);
+        }
+    }
 
     g_Avd.DeviceObject->Flags |= DO_BUFFERED_IO;
     g_Avd.DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;

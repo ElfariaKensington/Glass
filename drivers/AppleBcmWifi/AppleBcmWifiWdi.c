@@ -2207,6 +2207,46 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     AppleBcmWifiHwResetPendingEapolTx(Context);
 }
 
+VOID
+AppleBcmWifiWdiReapplyMacAfterReattach(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || !Context->MacAddressValid)
+        return;
+
+    /* Freshly booted BCM4388 firmware invents a random locally-administered
+     * MAC; re-program our authoritative active MAC because EvtCreateAdapter
+     * will not re-run on an in-place S4 cold re-attach. */
+    (VOID)WdiApplyVerifiedMac(Context, Context->MacAddress,
+                              APPLE_BCM_WIFI_MAC_SOURCE_PERMANENT);
+}
+
+VOID
+AppleBcmWifiWdiNotifyPostReattachDisconnect(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    KIRQL irql;
+
+    if (Context == NULL)
+        return;
+
+    /* Reset staged RX & pre-auth EAPOL buffers from before S4. */
+    AppleBcmWifiClearBufferedEapol(Context, TRUE);
+    KeAcquireSpinLock(&Context->RxStageLock, &irql);
+    Context->RxStageHead = 0;
+    Context->RxStageTail = 0;
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
+
+    /* If the station was associated before S4, tell WlanSvc that the link
+     * dropped so it auto-reconnects immediately on the freshly booted radio. */
+    if (Context->Wdi.StationAssociated != 0u) {
+        (VOID)AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+            Context, APPLE_BCM_WIFI_UNSOLICITED_DISASSOC, NULL);
+    }
+    WdiResetPortStateToInit(Context);
+    AppleBcmWifiSetOperationalMedia(Context, MediaConnectStateDisconnected,
+                                    AppleBcmWifiMediaSetStageDisconnect, TRUE);
+}
+
 /*
  * The firmware-event connect completion (link-up success, or a firmware-
  * reported join failure).

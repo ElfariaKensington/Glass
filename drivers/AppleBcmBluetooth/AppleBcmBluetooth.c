@@ -2415,8 +2415,8 @@ AppleBcmBtIdentifyVariant(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
  * AppleBcmBtBar2Plan enforces and the one an unprobed BAR read cannot satisfy.
  * On a cold part this function issues no MMIO at all.
  */
-static VOID
-AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+static ULONG
+AppleBcmBtReadVendorWindowMask(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
     APPLE_BCM_BT_CONFIG_WINDOWS expected;
     static const ULONG offsets[APPLE_BCM_BT_CONFIG_WINDOW_COUNT] = {
@@ -2425,8 +2425,6 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     const uint32_t *values;
     ULONG mask = 0;
     ULONG index;
-    ULONG bootstage = 0xffffffffu;
-    ULONG rtiStatus = 0xffffffffu;
 
     AppleBcmBt4388GetConfigWindows(&expected);
     /* The struct's declaration order IS the offsets array's order; both are
@@ -2442,6 +2440,18 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         if (observed == values[index])
             mask |= 1u << index;
     }
+
+    return mask;
+}
+
+static VOID
+AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    ULONG mask;
+    ULONG bootstage = 0xffffffffu;
+    ULONG rtiStatus = 0xffffffffu;
+
+    mask = AppleBcmBtReadVendorWindowMask(Context);
 
     if (mask == APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
         /*
@@ -6286,6 +6296,214 @@ FailAfterDart:
     return status;
 }
 
+static NTSTATUS
+AppleBcmBtColdReattachInPlace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    NTSTATUS openStatus;
+    NTSTATUS acquireStatus = STATUS_UNSUCCESSFUL;
+    NTSTATUS status;
+
+    if (!Context->FirmwareVerified || Context->Bar0 == NULL ||
+        Context->Bar2 == NULL || !Context->BusInterfaceAcquired)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    InterlockedExchange(&Context->BarGateClosed, 1);
+    Context->VendorWindowsProgrammed = FALSE;
+    Context->TransportReady = FALSE;
+    Context->ExtendedRingsReady = FALSE;
+    Context->WarmTransportRetained = FALSE;
+    Context->WarmFirmwareRebind = FALSE;
+    Context->PollTimerBackedOff = FALSE;
+    Context->LastBootstage = 0;
+    Context->LastRtiStatus = 0;
+    Context->AclGeneration = 1;
+    Context->ScoGeneration = 1;
+
+    WdfSpinLockAcquire(Context->EventLock);
+    Context->EventQueue.Read = Context->EventQueue.Write = 0;
+    Context->AclRxQueue.Read = Context->AclRxQueue.Write = 0;
+    WdfSpinLockRelease(Context->EventLock);
+
+    WdfSpinLockAcquire(Context->InterruptLock);
+    Context->ControlAckPending = FALSE;
+    Context->ControlAckFailed = FALSE;
+    Context->CommandPending = FALSE;
+    Context->CommandPendingOpcode = 0;
+    Context->CommandResponseLength = 0;
+    Context->CommandSuppressPublish = FALSE;
+    Context->CommandSentQpc = 0;
+    Context->PendingEventLength = 0;
+    RtlZeroMemory(Context->HostCommands, sizeof(Context->HostCommands));
+    KeClearEvent(&Context->ControlAckEvent);
+    KeClearEvent(&Context->CommandEvent);
+    KeClearEvent(&Context->BootEvent);
+    WdfSpinLockRelease(Context->InterruptLock);
+
+    /*
+     * Cold S4 / D3cold PERST# stopped DMA and cleared the vendor config
+     * windows. Release the stale DART arena/client and re-acquire a fresh
+     * client so AppleDart restores the DART L1 tables on demand without
+     * surprise-removing fn1 (which shares the BCM4388 die with Wi-Fi fn0).
+     */
+    Context->DartReleaseSafe = TRUE;
+    AppleBcmBtReleaseDartResources(Context);
+
+    openStatus = AppleBcmDartClientOpen(Context->Device, &Context->DartClient,
+                                        "AppleBcmBluetooth");
+    status = openStatus;
+    if (NT_SUCCESS(status)) {
+        acquireStatus = AppleBcmDartClientAcquire(
+            &Context->DartClient, APPLE_BCM_BT_DART_RID,
+            APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
+        status = acquireStatus;
+    }
+    Context->DartClientAcquired = NT_SUCCESS(status);
+    AppleBcmBtTelemetrySetDartClient(&Context->Telemetry,
+                                     Context->DartClientAcquired);
+    AppleBcmBtTelemetrySetDartOutcome(
+        &Context->Telemetry, Context->DartClient.IoControlCode,
+        Context->DartClient.RequestedRid, Context->DartClient.RequestedSid,
+        Context->DartClient.LastStep,
+        Context->DartClient.ReplyReceived ? 1 : 0,
+        (int32_t)Context->DartClient.LastCoreStatus,
+        Context->DartClient.ProviderFlags, (uint32_t)openStatus,
+        (uint32_t)acquireStatus);
+    AppleBcmBtTelemetrySetDartPartition(
+        &Context->Telemetry, Context->DartClient.PartitionBase,
+        Context->DartClient.PartitionLength,
+        Context->DartClient.MsiDoorbellIova);
+    if (!Context->DartClientAcquired) {
+        AppleBcmBtReleaseDartResources(Context);
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=d0-cold-reattach DART re-acquire failed open=0x%x "
+               "acquire=0x%x\n",
+               openStatus, acquireStatus);
+        return status;
+    }
+
+    AppleBcmBtStallMs(50);
+
+    status = AppleBcmBtProgramConfigWindows(Context);
+    if (!NT_SUCCESS(status)) {
+        AppleBcmBtReleaseDartResources(Context);
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=d0-cold-reattach config windows failed 0x%x\n", status);
+        return status;
+    }
+
+    status = AppleBcmBtEnsureMemoryDecodeEnabled(Context, "d0-cold-reattach");
+    if (!NT_SUCCESS(status)) {
+        AppleBcmBtReleaseDartResources(Context);
+        return status;
+    }
+
+    InterlockedExchange(&Context->BarGateClosed, 0);
+    InterlockedExchange(&Context->PollStopping, 0);
+    Context->StartPath = AppleBcmBtStartPathCold;
+
+    status = AppleBcmBtStartInterruptDependentPhase(Context);
+    if (!NT_SUCCESS(status)) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=d0-cold-reattach interrupt-dependent phase failed 0x%x\n",
+               status);
+        return status;
+    }
+
+    BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+           "stage=d0-cold-reattach in-place S4 cold boot succeeded on existing "
+           "PDO without surprise removal\n");
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AppleBcmBtSanitizeS4LinkPm(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    ULONG capPtr = 0;
+    ULONG off;
+    ULONG steps;
+
+    if (!Context->BusInterfaceAcquired)
+        return;
+    if (!NT_SUCCESS(AppleBcmBtConfigRead32(Context, 0x34u, &capPtr)))
+        return;
+    off = capPtr & 0xfcu;
+    for (steps = 0; steps < 48u && off >= 0x40u && off < 0xfcu; steps++) {
+        ULONG hdr = 0xffffffffu;
+        ULONG capId;
+        ULONG nextOff;
+
+        if (!NT_SUCCESS(AppleBcmBtConfigRead32(Context, off, &hdr)) ||
+            hdr == 0u || hdr == 0xffffffffu)
+            break;
+        capId = hdr & 0xffu;
+        nextOff = (hdr >> 8) & 0xfcu;
+        if (capId == 0x01u) {
+            ULONG pmcsr = 0xffffffffu;
+            if (NT_SUCCESS(AppleBcmBtConfigRead32(Context, off + 4u, &pmcsr)) &&
+                pmcsr != 0xffffffffu && (pmcsr & 0x3u) == 0u &&
+                (pmcsr & 0x8100u) != 0u) {
+                ULONG cleared = (pmcsr & ~0x0103u) | 0x8000u;
+                (VOID)AppleBcmBtConfigWrite32(Context, off + 4u, cleared);
+            }
+        } else if (capId == 0x10u) {
+            ULONG linkCtrl = 0xffffffffu;
+            if (NT_SUCCESS(AppleBcmBtConfigRead32(Context, off + 0x10u,
+                                                  &linkCtrl)) &&
+                linkCtrl != 0xffffffffu && (linkCtrl & 0x3u) != 0u) {
+                (VOID)AppleBcmBtConfigWrite32(Context, off + 0x10u,
+                                              linkCtrl & ~0x3u);
+            }
+        }
+        if (nextOff == 0u || nextOff == off)
+            break;
+        off = nextOff;
+    }
+}
+
+NTSTATUS
+AppleBcmBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    if (context->SyntheticDevice || !context->BusInterfaceAcquired)
+        return STATUS_SUCCESS;
+
+    AppleBcmBtSanitizeS4LinkPm(context);
+
+    if (context->InterruptPhaseEligible && context->InterruptPhaseComplete &&
+        context->SuspendedByD0Exit) {
+        NTSTATUS presentStatus =
+            AppleBcmBtVerifyFunctionPresent(context, "d0-entry");
+        if (NT_SUCCESS(presentStatus))
+            presentStatus =
+                AppleBcmBtEnsureMemoryDecodeEnabled(context, "d0-entry");
+        if (NT_SUCCESS(presentStatus)) {
+            ULONG windowMask = AppleBcmBtReadVendorWindowMask(context);
+            if (windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+                /*
+                 * Cold S4 / D3cold PERST# cleared fn1's Broadcom vendor config
+                 * windows (0x70/0x74/0x78/0x80/0x84/0x88). Restore them early
+                 * in EvtDeviceD0Entry (before sibling fn0's post-interrupts
+                 * firmware download) while keeping BarGateClosed=1 until
+                 * AppleBcmBtColdReattachInPlace runs in
+                 * EvtDeviceD0EntryPostInterruptsEnabled.
+                 */
+                context->ColdS4ResumePending = TRUE;
+                if (NT_SUCCESS(AppleBcmBtProgramConfigWindows(context))) {
+                    BT_LOG(DPFLTR_INFO_LEVEL,
+                           "stage=d0-entry restored fn1 vendor config windows "
+                           "early after S4 (old mask=0x%02lx)\n",
+                           windowMask);
+                }
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                                           WDF_POWER_DEVICE_STATE PreviousState)
@@ -6300,15 +6518,22 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
     if (context->InterruptPhaseComplete) {
         if (context->SuspendedByD0Exit) {
             ULONG rtiStatus = 0;
+            ULONG windowMask = 0;
             NTSTATUS presentStatus;
+            BOOLEAN coldS4Pending = context->ColdS4ResumePending;
 
             context->SuspendedByD0Exit = FALSE;
+            context->ColdS4ResumePending = FALSE;
             presentStatus = AppleBcmBtVerifyFunctionPresent(
                 context, "d0-reentry");
             if (NT_SUCCESS(presentStatus))
                 presentStatus = AppleBcmBtEnsureMemoryDecodeEnabled(
                     context, "d0-reentry");
-            if (NT_SUCCESS(presentStatus)) {
+            if (NT_SUCCESS(presentStatus))
+                windowMask = AppleBcmBtReadVendorWindowMask(context);
+            if (!coldS4Pending && NT_SUCCESS(presentStatus) &&
+                windowMask == APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+                context->VendorWindowsProgrammed = TRUE;
                 InterlockedExchange(&context->BarGateClosed, 0);
                 if (AppleBcmBtBar2Read32(context, APPLE_BCM_BT_BAR2_RTI_STATUS,
                                          &rtiStatus) &&
@@ -6323,8 +6548,12 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                            "(rti=%lu)\n",
                            rtiStatus);
                     return STATUS_SUCCESS;
+                } else if (rtiStatus == 0 &&
+                           NT_SUCCESS(AppleBcmBtColdReattachInPlace(context))) {
+                    return STATUS_SUCCESS;
                 } else {
                     InterlockedExchange(&context->BarGateClosed, 1);
+                    context->VendorWindowsProgrammed = FALSE;
                     BT_LOG(DPFLTR_WARNING_LEVEL,
                            "stage=d0-reentry controller RTI not live after D3 "
                            "(rti=0x%lx); requesting device restart for cold boot\n",
@@ -6334,10 +6563,39 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                 }
             } else {
                 InterlockedExchange(&context->BarGateClosed, 1);
-                BT_LOG(DPFLTR_WARNING_LEVEL,
-                       "stage=d0-reentry function/decode unavailable after D3 "
-                       "(0x%x); requesting device restart for cold boot\n",
-                       presentStatus);
+                context->VendorWindowsProgrammed = FALSE;
+                if (NT_SUCCESS(presentStatus) &&
+                    (coldS4Pending ||
+                     windowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL)) {
+                    /*
+                     * Cold S4 / D3cold PERST# cleared the Broadcom vendor
+                     * config windows (0x70/0x74/0x78/0x80/0x84). Re-attach
+                     * in-place on the existing PDO so fn1 does NOT trigger
+                     * IRP_MN_SURPRISE_REMOVAL / pci.sys function teardown on
+                     * the combo die shared with Wi-Fi fn0 (which otherwise
+                     * causes fn0 firmware TRAP 4 ~10 s after S4 wake and
+                     * BthMini timeouts). Fall back to WdfDeviceSetFailed only
+                     * if in-place cold re-attach fails.
+                     */
+                    BT_LOG(DPFLTR_INFO_LEVEL,
+                           "stage=d0-reentry vendor config windows cleared "
+                           "after D3/S4 (mask=0x%02lx/0x%02x); performing "
+                           "in-place cold re-attach\n",
+                           windowMask, APPLE_BCM_BT_CONFIG_WINDOW_ALL);
+                    status = AppleBcmBtColdReattachInPlace(context);
+                    if (NT_SUCCESS(status))
+                        return STATUS_SUCCESS;
+                    context->DartReleaseSafe = TRUE;
+                    BT_LOG(DPFLTR_WARNING_LEVEL,
+                           "stage=d0-reentry in-place cold re-attach failed "
+                           "(0x%x); falling back to device restart\n",
+                           status);
+                } else {
+                    BT_LOG(DPFLTR_WARNING_LEVEL,
+                           "stage=d0-reentry function/decode unavailable after D3 "
+                           "(0x%x); requesting device restart for cold boot\n",
+                           presentStatus);
+                }
                 WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
                 return STATUS_SUCCESS;
             }
@@ -6409,6 +6667,7 @@ AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         (VOID)WdfTimerStop(context->PollTimer, TRUE);
     AppleBcmBtStopBthxIo(context);
     InterlockedExchange(&context->BarGateClosed, 1);
+    context->VendorWindowsProgrammed = FALSE;
     if (TargetState != WdfPowerDeviceD3Final)
         context->SuspendedByD0Exit = TRUE;
     return STATUS_SUCCESS;
@@ -7174,6 +7433,7 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      * polling, which is why "no MSI delivery within N ms" appeared on every
      * run whether or not MSI worked.
      */
+    callbacks.EvtDeviceD0Entry = AppleBcmBtEvtD0Entry;
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmBtEvtD0EntryPostInterruptsEnabled;
     callbacks.EvtDeviceD0Exit = AppleBcmBtEvtD0Exit;

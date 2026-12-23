@@ -709,6 +709,24 @@ static void test_resume_restore_t8110_and_t8020(void)
     check(fixture.registers[register_index(NTASI_DART_T8020_STREAM_COMMAND_OFFSET)] ==
               NTASI_DART_T8020_STREAM_COMMAND_INVALIDATE,
           "FM-DART-5: T8020 STREAM_COMMAND issued INVALIDATE");
+
+    /* FM-DART-6: T8110 TCR=1 with mismatched TTBR -> must still restore TTBR & flush */
+    fixture_init(&fixture);
+    fixture.registers[register_index(NTASI_DART_T8110_TCR_SID1_OFFSET)] =
+        NTASI_DART_T8110_TCR_TRANSLATE_ENABLE;
+    fixture.registers[register_index(NTASI_DART_T8110_TTBR_SID1_OFFSET)] =
+        TEST_TTBR_ENCODED ^ 0x10u;
+    io = fixture_io(&fixture);
+    restored = -1;
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T8110, &io, NTASI_DART_T8110_SID,
+              TEST_L1_PHYSICAL, 64u, test_t8110_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_OK,
+          "FM-DART-6: T8110 mismatched TTBR restore succeeds");
+    check(restored == 1 &&
+              fixture.registers[register_index(NTASI_DART_T8110_TTBR_SID1_OFFSET)] ==
+                  TEST_TTBR_ENCODED,
+          "FM-DART-6: T8110 mismatched TTBR restored to expected L1");
 }
 
 int main(void)

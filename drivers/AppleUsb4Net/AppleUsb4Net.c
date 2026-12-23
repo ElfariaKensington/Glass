@@ -949,7 +949,7 @@ static VOID MiniportSendNetBufferLists(
             }
 
             NTSTATUS txSt = STATUS_INSUFFICIENT_RESOURCES;
-            for (int retry = 0; retry < 100; retry++) {
+            for (int retry = 0; retry < 2; retry++) {
                 txSt = adp->Iface.SendEthernet(adp->Iface.Context, data, len);
                 if (txSt != STATUS_INSUFFICIENT_RESOURCES) {
                     break;

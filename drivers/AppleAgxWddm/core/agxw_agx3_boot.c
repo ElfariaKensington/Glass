@@ -2797,6 +2797,8 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
 
     if (b == NULL)
         return AGXW_G17_POWER_KEPT;
+    if (b->suspended_off && !b->faulted)
+        return AGXW_G17_POWER_LOST_DOMAIN;
     if (b->config.is_g15c != 0u)
         return agxw_g15_boot_power_lost(b);
     if (b->config.is_g14_v27_2 != 0u ||

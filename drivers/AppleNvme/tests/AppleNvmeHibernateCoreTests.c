@@ -52,6 +52,22 @@ int main(void)
     assert(opt_in && src == NTASI_APPLE_NVME_DUMP_FENCE_CONTEXT &&
            out_pol.write_range_count == 1u);
 
+    /* Power-action preservation policy (hibernate / standby / runtime D3 vs S5) */
+    assert(ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_HIBERNATE));
+    assert(ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_SLEEP));
+    assert(ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_NONE));
+    assert(!ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN));
+    assert(!ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN_RESET));
+    assert(!ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_SHUTDOWN_OFF));
+    assert(!ntasi_apple_nvme_power_action_preserves_coprocessor(
+        NTASI_APPLE_NVME_POWER_ACTION_WARM_EJECT));
+
     /* Power-down / power-up decision table */
     assert(ntasi_apple_nvme_power_down_action(true, true, false, true) ==
            NTASI_APPLE_NVME_POWER_DOWN_HIBERNATE_QUIESCE);

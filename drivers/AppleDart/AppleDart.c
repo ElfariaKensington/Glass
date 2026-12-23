@@ -884,6 +884,8 @@ DriverEntry(
                            &config, WDF_NO_HANDLE);
 }
 
+static VOID AppleDartEnsureHardwareRestored(PVOID Context);
+
 NTSTATUS
 AppleDartEvtDeviceAdd(
     WDFDRIVER Driver,
@@ -935,6 +937,8 @@ AppleDartEvtDeviceAdd(
                  status);
         return status;
     }
+    AppleDartClientServerSetHardwareRestoreCallback(
+        &context->ClientServer, AppleDartEnsureHardwareRestored, context);
 
     return STATUS_SUCCESS;
 }
@@ -1269,6 +1273,55 @@ Exit:
     return status;
 }
 
+static VOID
+AppleDartEnsureHardwareRestored(PVOID Context)
+{
+    PAPPLE_DART_DEVICE_CONTEXT context = (PAPPLE_DART_DEVICE_CONTEXT)Context;
+    struct ntasi_dart_t8110_io io = { 0 };
+    enum ntasi_dart_variant variant;
+    ntasi_dart_write_permitted_fn permit;
+    int restored = 0;
+    int rc;
+
+    if (context == NULL || !context->HardwareReady ||
+        context->Dart.Base == NULL ||
+        context->PageTables.PhysicalBase.QuadPart == 0) {
+        return;
+    }
+
+    variant = (context->DartParams == &ntasi_dart_params_t8020 ||
+               context->DartParams == &ntasi_dart_params_t6000)
+                  ? NTASI_DART_VARIANT_T8020
+                  : NTASI_DART_VARIANT_T8110;
+    permit = (variant == NTASI_DART_VARIANT_T8110)
+                 ? AppleDartResumeT8110WriteIsPermitted
+                 : NULL;
+
+    io.context = context;
+    io.read32 = AppleDartRead32;
+    io.write32 = AppleDartWrite32;
+    io.barrier = AppleDartBarrier;
+
+    rc = ntasi_dart_resume_restore(
+        variant,
+        &io,
+        NTASI_DART_WIRELESS_SID,
+        (uint64_t)context->PageTables.PhysicalBase.QuadPart,
+        1000u,
+        permit,
+        &restored);
+    if (rc != NTASI_DART_T8110_DOMAIN_OK) {
+        DART_LOG(DPFLTR_ERROR_LEVEL,
+                 "S4/D3 restore: variant=%u SID-%u failed rc=%d\n",
+                 (ULONG)variant, NTASI_DART_WIRELESS_SID, rc);
+    } else if (restored != 0) {
+        DART_LOG(DPFLTR_INFO_LEVEL,
+                 "S4/D3 restore: restored variant=%u SID-%u L1=0x%llx\n",
+                 (ULONG)variant, NTASI_DART_WIRELESS_SID,
+                 (unsigned long long)context->PageTables.PhysicalBase.QuadPart);
+    }
+}
+
 NTSTATUS
 AppleDartEvtD0Entry(
     WDFDEVICE Device,
@@ -1277,48 +1330,16 @@ AppleDartEvtD0Entry(
 {
     PAPPLE_DART_DEVICE_CONTEXT context = AppleDartGetContext(Device);
 
-    /* On S4 hibernate / cold D3 resume, hardware DART registers reset to 0 while
-     * the carved-out L1/L2 page tables remain intact in DRAM. Dispatch on DART
-     * variant (T8110 vs T8020/T6000) so warm S0ix performs zero writes and cold
-     * S4 restores the exact variant TTBR/TCR/TLB flush without touching PROTECT. */
+    /* On S4 hibernate / cold D3 resume, hardware DART registers reset to 0 and
+     * m1n1 re-initializes the carved-out L1[16]/ClientL2 pages. Route through
+     * AppleDartClientServerRestoreL1 so DART MMIO and L1/L2 recovery are
+     * serialized under Server->Lock against concurrent PCIe client IOCTLs. */
     if (PreviousState == WdfPowerDeviceD3 && context != NULL &&
-        context->HardwareReady && context->Dart.Base != NULL &&
-        context->PageTables.PhysicalBase.QuadPart != 0) {
-        struct ntasi_dart_t8110_io io = { 0 };
-        enum ntasi_dart_variant variant =
-            (context->DartParams == &ntasi_dart_params_t8020 ||
-             context->DartParams == &ntasi_dart_params_t6000)
-                ? NTASI_DART_VARIANT_T8020
-                : NTASI_DART_VARIANT_T8110;
-        ntasi_dart_write_permitted_fn permit =
-            (variant == NTASI_DART_VARIANT_T8110)
-                ? AppleDartResumeT8110WriteIsPermitted
-                : NULL;
-        int restored = 0;
-        int rc;
-
-        io.context = context;
-        io.read32 = AppleDartRead32;
-        io.write32 = AppleDartWrite32;
-        io.barrier = AppleDartBarrier;
-
-        rc = ntasi_dart_resume_restore(
-            variant,
-            &io,
-            NTASI_DART_WIRELESS_SID,
-            (uint64_t)context->PageTables.PhysicalBase.QuadPart,
-            1000u,
-            permit,
-            &restored);
-        if (rc != NTASI_DART_T8110_DOMAIN_OK) {
-            DART_LOG(DPFLTR_ERROR_LEVEL,
-                     "D0Entry(S4/D3): variant=%u SID-%u restore failed rc=%d\n",
-                     (ULONG)variant, NTASI_DART_WIRELESS_SID, rc);
-        } else if (restored != 0) {
-            DART_LOG(DPFLTR_INFO_LEVEL,
-                     "D0Entry(S4/D3): restored variant=%u SID-%u L1=0x%llx\n",
-                     (ULONG)variant, NTASI_DART_WIRELESS_SID,
-                     (unsigned long long)context->PageTables.PhysicalBase.QuadPart);
+        context->HardwareReady) {
+        if (context->ClientServer.Ready) {
+            (VOID)AppleDartClientServerRestoreL1(&context->ClientServer);
+        } else {
+            AppleDartEnsureHardwareRestored(context);
         }
     }
     return STATUS_SUCCESS;

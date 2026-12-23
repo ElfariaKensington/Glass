@@ -63,7 +63,7 @@ static VOID AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 static VOID AppleBcmWifiServicePendingPeer(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 static NTSTATUS AppleBcmWifiStartInterruptDependentPhase(
-    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, BOOLEAN IsReattach);
 static VOID AppleBcmWifiReleaseDartClient(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 
@@ -1786,7 +1786,8 @@ AppleBcmWifiDisplayStateCallback(
 
     if (off != 0) {
         if (prev == 0 && !context->SyntheticDevice && !context->PollStopping &&
-            context->Hardware.HostReady && context->Hardware.FirmwareRunning) {
+            context->FirmwareReady && context->Hardware.HostReady &&
+            context->Hardware.FirmwareRunning) {
             uint32_t pmFast = 2u; /* PM_FAST with 20 ms pm2_sleep_ret */
             (VOID)AppleBcmWifiHwSetIovarU32(context, "pm2_sleep_ret", 20u);
             (VOID)AppleBcmWifiHwIoctl(context, APPLE_BCM_WIFI_C_SET_PM,
@@ -1794,7 +1795,7 @@ AppleBcmWifiDisplayStateCallback(
         }
         if (context->PollTimer != NULL)
             (VOID)WdfTimerStop(context->PollTimer, FALSE);
-    } else if (prev != 0 && !context->PollStopping &&
+    } else if (prev != 0 && !context->PollStopping && context->FirmwareReady &&
                context->Hardware.FirmwareRunning) {
         if (context->PollTimer != NULL) {
             ULONG interval = context->PollTimerBackedOff
@@ -2569,29 +2570,76 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
     NTSTATUS status;
 
-    /*
-     * The function is in D0 again: reopen the BAR gate a previous D0Exit
-     * closed, BEFORE any early return, so every path out of here leaves the
-     * gate matching the power state.
-     */
-    if (AppleBcmWifiHwReopenBarGate(context))
-        context->StartTelemetry.d0_gate_reopen_count++;
+    if (!context->SyntheticDevice && context->InterruptPhaseEligible &&
+        context->InterruptPhaseComplete && context->FirmwareStoppedByD0Exit) {
+        /*
+         * In-place S4 / Fast Startup cold re-attach on the EXISTING PDO.
+         *
+         * Calling WdfDeviceSetFailed(WdfDeviceFailedAttemptRestart) triggers
+         * SURPRISE_REMOVAL + ReenumerateSelf (new PDO) while sibling fn1 (BT)
+         * stays live on the shared link, causing BCM4388 PCIe2 Error Attention
+         * (err_type_fn0:0x100, err_type_fn1:0x100 -> TRAP 4) at first idle
+         * dvfs:1->0. On S4 resume, pci.sys has ALREADY transitioned the
+         * existing PDO cleanly from D3cold -> D0 with coherent link/PM/MSI
+         * state, so re-acquiring the DART arena and cold-booting firmware in
+         * place avoids SURPRISE_REMOVAL entirely.
+         */
+        WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+                 "D0 re-entry after sleep/hibernate D0Exit: starting in-place "
+                 "cold re-attach on existing PDO\n");
+
+        if (AppleBcmWifiHwReopenBarGate(context))
+            context->StartTelemetry.d0_gate_reopen_count++;
+
+        context->QuiesceSiteThisStart = 0;
+        context->PollTimerBackedOff = FALSE;
+        context->PollLastInterruptsClaimed = 0;
+        context->StartTelemetry.d0_sys_mem_edge_performed = 0u;
+        context->StartTelemetry.tcm_reedge_performed = 0u;
+
+        /* Re-acquire DART client & fresh 4 MiB arena: AppleDart cold-cleared
+         * pre-S4 ClientL2 mappings, and Acquire triggers on-demand DART L1
+         * restore if AppleDart's D0Entry has not run yet. */
+        AppleBcmWifiReleaseDartClient(context);
+        status = AppleBcmWifiAcquireDartClient(context);
+        context->DartClientActive = NT_SUCCESS(status);
+        if (!NT_SUCCESS(status)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "in-place S4 re-attach: DART client re-acquire failed "
+                     "(0x%08lx); falling back to device restart\n",
+                     status);
+            AppleBcmWifiHwCloseBarGate(context);
+            return STATUS_SUCCESS;
+        }
+
+        status = AppleBcmWifiHwIdentify(context);
+        if (!NT_SUCCESS(status)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "in-place S4 re-attach: hardware identify failed "
+                     "(0x%08lx); falling back to device restart\n",
+                     status);
+            AppleBcmWifiHwCloseBarGate(context);
+            return STATUS_SUCCESS;
+        }
+
+        context->InPlaceReattachPending = TRUE;
+        context->InterruptPhaseComplete = FALSE;
+        /* Fall through directly to AppleBcmWifiHwSetPassive below. */
+    } else {
+        /*
+         * The function is in D0 again: reopen the BAR gate a previous D0Exit
+         * closed, BEFORE any early return, so every path out of here leaves the
+         * gate matching the power state.
+         */
+        if (AppleBcmWifiHwReopenBarGate(context))
+            context->StartTelemetry.d0_gate_reopen_count++;
+    }
 
     if (context->SyntheticDevice)
         return STATUS_SUCCESS;
     if (!context->InterruptPhaseEligible)
         return STATUS_SUCCESS;
     if (context->InterruptPhaseComplete) {
-        if (context->FirmwareStoppedByD0Exit) {
-            /* D0Exit quiesced the firmware on the way down (sleep,
-             * hibernate, Fast Startup); D0EntryPostInterruptsEnabled asks
-             * for a restart. Nothing to do to the device here. */
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                     "D0 re-entry after a sleep/hibernate D0Exit: the "
-                     "firmware was quiesced on the way down; a device restart "
-                     "will be requested\n");
-            return STATUS_SUCCESS;
-        }
         WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
                  "D0 re-entry without ReleaseHardware: preserving the live "
                  "firmware instead of repeating the non-idempotent attach "
@@ -2724,7 +2772,8 @@ AppleBcmWifiConfigReadThunk(PVOID Context, ULONG Offset, PULONG Value)
 }
 
 static NTSTATUS
-AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+AppleBcmWifiStartInterruptDependentPhase(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, BOOLEAN IsReattach)
 {
     NTSTATUS status;
 
@@ -3007,7 +3056,29 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * (e.g. EU ch 12-13) usable if 802.11d changes the firmware country later.
      * Non-fatal: a refused country leaves firmware's existing CLM table intact.
      */
-    {
+    if (IsReattach) {
+        if (Context->ActiveCountryValid &&
+            AppleWifiCountryIsValid(Context->ActiveCountry)) {
+            (VOID)AppleBcmWifiHwSetCountry(Context, Context->ActiveCountry);
+        }
+        /* Band/PHY capabilities persist in WiFiCx across D3->D0; do not call
+         * WifiDeviceSetBandCapabilities/SetPhyCapabilities again. */
+        AppleBcmWifiWdiReapplyMacAfterReattach(Context);
+        if (Context->Adapter != NULL) {
+            static const UCHAR broadcast[6] = { 0xff, 0xff, 0xff,
+                                                0xff, 0xff, 0xff };
+            NTSTATUS flowStatus = AppleBcmWifiHwCreateTxFlowRing(
+                Context, Context->MacAddress, broadcast);
+            if (!NT_SUCCESS(flowStatus)) {
+                WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                         "in-place S4 re-attach: TX flow ring creation failed "
+                         "(0x%08lx); failing attempt so in-place retry can "
+                         "recover without WiFiCx surprise-removal\n",
+                         flowStatus);
+                return flowStatus;
+            }
+        }
+    } else {
         struct apple_bcm_wifi_country fwCountry;
         struct apple_bcm_wifi_radio_caps *baselineCaps = NULL;
         char desiredCountry[2] = { 0, 0 };
@@ -3059,8 +3130,81 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         }
     }
 
+    Context->FirmwareStoppedByD0Exit = FALSE;
+    Context->InPlaceReattachPending = FALSE;
     Context->FirmwareReady = TRUE;
+    /* Close DisplayOff -> DisplayOn race: if DisplayOn arrived after line 2817
+     * but before FirmwareReady became TRUE, DisplayStateCallback skipped
+     * starting the poll timer. */
+    AppleBcmWifiStartPollTimer(Context);
+    if (IsReattach && Context->Adapter != NULL) {
+        AppleBcmWifiWdiNotifyPostReattachDisconnect(Context);
+    }
     return STATUS_SUCCESS;
+}
+
+static VOID
+AppleBcmWifiDelayMs(ULONG Milliseconds)
+{
+    LARGE_INTEGER interval;
+
+    interval.QuadPart = -((LONGLONG)Milliseconds * 10 * 1000);
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+/*
+ * De-conflict fn0 (Wi-Fi) and sibling fn1 (Bluetooth) on cold S4 / Fast
+ * Startup resume. When both functions cold-boot concurrently after PERST#,
+ * fn1's firmware boot transitions shared BCM4388 PMU/subsystem rails
+ * (config 0x88 bits 9:8 -> 0x300, PCIE2 PWR_CTL 0x230300 -> 0x3f0300), which
+ * can wedge fn0's concurrent msgbuf bring-up (GET_VERSION timeout, ridx=0).
+ * Wait briefly (bounded at 1500 ms so BT-absent systems never stall) for fn1
+ * to finish booting; if fn1 transitioned during the wait, return TRUE so the
+ * caller refreshes fn0's F0-scoped passive/SSRESET state before download.
+ */
+static BOOLEAN
+AppleBcmWifiWaitForSiblingBtSettle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    ULONG subsysInitial = 0xffffffffu;
+    ULONG subsysNow = 0xffffffffu;
+    ULONG waitedMs;
+
+    if (!NT_SUCCESS(AppleBcmWifiConfigRead32(
+            Context, APPLE_BCM_WIFI_PCI_CFG_SUBSYSTEM_CONTROL,
+            &subsysInitial)) ||
+        subsysInitial == 0xffffffffu)
+        return FALSE;
+
+    if ((subsysInitial & 0x300u) != 0u)
+        return FALSE;
+
+    for (waitedMs = 0; waitedMs < 1200u; waitedMs += 50u) {
+        AppleBcmWifiDelayMs(50);
+        if (!NT_SUCCESS(AppleBcmWifiConfigRead32(
+                Context, APPLE_BCM_WIFI_PCI_CFG_SUBSYSTEM_CONTROL,
+                &subsysNow)) ||
+            subsysNow == 0xffffffffu)
+            return TRUE;
+        if ((subsysNow & 0x300u) != 0u) {
+            AppleBcmWifiDelayMs(450);
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                     "in-place S4 re-attach: sibling fn1 settled after "
+                     "%lu ms (subsys 0x%08lx -> 0x%08lx); refreshing F0 "
+                     "passive state before firmware download\n",
+                     waitedMs + 50u, subsysInitial, subsysNow);
+            return TRUE;
+        }
+    }
+
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+             "in-place S4 re-attach: sibling fn1 stayed idle after 1200 ms "
+             "(subsys=0x%08lx); refreshing F0 passive/HT state before "
+             "firmware download\n",
+             subsysInitial);
+    /* Always return TRUE after waiting: sitting idle >1 s lets BCM4388 PMU
+     * drop backplane clock from HT (0x000b0040) to ALP (0x00050040), so
+     * caller must refresh HwSetPassive() before firmware download. */
+    return TRUE;
 }
 
 NTSTATUS
@@ -3117,31 +3261,111 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
         return STATUS_SUCCESS;
     }
 
-    status = AppleBcmWifiStartInterruptDependentPhase(context);
-    context->InterruptPhaseComplete = TRUE;
+    {
+        BOOLEAN isReattach = context->InPlaceReattachPending;
+        const ULONG maxAttempts = isReattach ? 3u : 1u;
+        BOOLEAN needRetryPrep = FALSE;
+        ULONG attempt;
 
-    AppleBcmInterruptDiagSummarize(&context->InterruptFacts,
-                                   context->Hardware.InterruptsClaimed,
-                                   "AppleBcmWifi");
+        if (isReattach && AppleBcmWifiWaitForSiblingBtSettle(context)) {
+            NTSTATUS settleStatus = AppleBcmWifiHwSetPassive(context);
+            if (!NT_SUCCESS(settleStatus)) {
+                WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                         "in-place S4 re-attach: post-fn1-settle HwSetPassive "
+                         "failed (0x%08lx); scheduling full in-place re-prep\n",
+                         settleStatus);
+                needRetryPrep = TRUE;
+            }
+        }
 
-    if (!NT_SUCCESS(status)) {
-        AppleBcmWifiStopPollTimer(context);
-        /*
-         * Quiesce in place while the function still decodes (0.149.0.0):
-         * whether or not the framework runs D0Exit after this failure, it
-         * powers the function down before ReleaseHardware. The drain comes
-         * first so no WDI command is mid-wait when the rings stop; the gate
-         * then closes, and a D0Exit that does follow plans no device access.
-         */
-        AppleBcmWifiHwDrainAccessors(context);
-        AppleBcmWifiHwStop(context);
-        AppleBcmWifiHwQuiesceForRelease(
-            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
-        AppleBcmWifiHwCloseBarGate(context);
-        context->StartTelemetry.terminal_status = (int32_t)status;
-        AppleBcmWifiPublishTelemetry(context, TRUE,
-                                     APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED);
-        return status;
+        status = STATUS_UNSUCCESSFUL;
+        for (attempt = 0; attempt < maxAttempts; attempt++) {
+            context->ReattachAttempt = isReattach ? (attempt + 1u) : 0u;
+            context->SuppressGetVerSetFailed =
+                (BOOLEAN)(isReattach && (attempt + 1u < maxAttempts));
+
+            if (attempt > 0 || needRetryPrep) {
+                needRetryPrep = FALSE;
+                WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                         "in-place S4 re-attach: preparing clean in-place "
+                         "retry on existing PDO (attempt %lu of %lu)\n",
+                         attempt + 1u, maxAttempts);
+                AppleBcmWifiStopPollTimer(context);
+                AppleBcmWifiHwDrainAccessors(context);
+                AppleBcmWifiHwStop(context);
+                AppleBcmWifiHwQuiesceForRelease(
+                    context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
+                AppleBcmWifiDelayMs(500);
+
+                (VOID)AppleBcmWifiHwReopenBarGate(context);
+                context->QuiesceSiteThisStart = 0;
+                context->PollTimerBackedOff = FALSE;
+                context->PollLastInterruptsClaimed = 0;
+                context->StartTelemetry.d0_sys_mem_edge_performed = 0u;
+                context->StartTelemetry.tcm_reedge_performed = 0u;
+
+                AppleBcmWifiReleaseDartClient(context);
+                status = AppleBcmWifiAcquireDartClient(context);
+                context->DartClientActive = NT_SUCCESS(status);
+                if (NT_SUCCESS(status))
+                    status = AppleBcmWifiHwIdentify(context);
+                if (NT_SUCCESS(status))
+                    status = AppleBcmWifiHwSetPassive(context);
+                if (!NT_SUCCESS(status)) {
+                    WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                             "in-place S4 re-attach retry %lu prep failed "
+                             "(0x%08lx)\n",
+                             attempt + 1u, status);
+                    continue;
+                }
+            }
+
+            status =
+                AppleBcmWifiStartInterruptDependentPhase(context, isReattach);
+            if (NT_SUCCESS(status))
+                break;
+            WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                     "in-place S4 re-attach attempt %lu of %lu failed "
+                     "(0x%08lx)\n",
+                     attempt + 1u, maxAttempts, status);
+        }
+
+        context->SuppressGetVerSetFailed = FALSE;
+        context->ReattachAttempt = 0;
+        context->InterruptPhaseComplete = TRUE;
+        context->InPlaceReattachPending = FALSE;
+
+        AppleBcmInterruptDiagSummarize(&context->InterruptFacts,
+                                       context->Hardware.InterruptsClaimed,
+                                       "AppleBcmWifi");
+
+        if (!NT_SUCCESS(status)) {
+            AppleBcmWifiStopPollTimer(context);
+            /*
+             * Quiesce in place while the function still decodes (0.149.0.0):
+             * whether or not the framework runs D0Exit after this failure, it
+             * powers the function down before ReleaseHardware. The drain comes
+             * first so no WDI command is mid-wait when the rings stop; the gate
+             * then closes, and a D0Exit that does follow plans no device access.
+             */
+            AppleBcmWifiHwDrainAccessors(context);
+            AppleBcmWifiHwStop(context);
+            AppleBcmWifiHwQuiesceForRelease(
+                context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
+            AppleBcmWifiHwCloseBarGate(context);
+            context->StartTelemetry.terminal_status = (int32_t)status;
+            AppleBcmWifiPublishTelemetry(
+                context, TRUE, APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED);
+            if (isReattach) {
+                WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                         "in-place S4 re-attach exhausted %lu attempts "
+                         "(0x%08lx); requesting device restart fallback\n",
+                         maxAttempts, status);
+                WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+                return STATUS_SUCCESS;
+            }
+            return status;
+        }
     }
     AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_COMPLETE, status);
     AppleBcmWifiPublishTelemetry(context, TRUE,
@@ -3241,8 +3465,10 @@ AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
                                         APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT);
         steps |= APPLE_BCM_WIFI_D0_EXIT_QUIESCE;
     }
-    if ((plan & APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY) != 0)
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY) != 0) {
         context->FirmwareStoppedByD0Exit = TRUE;
+        context->FirmwareReady = FALSE;
+    }
     if ((plan & APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE) != 0) {
         AppleBcmWifiHwCloseBarGate(context);
         steps |= APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;

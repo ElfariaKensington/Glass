@@ -162,6 +162,14 @@ ntasi_apple_nvme_dump_policy_select(
     return NTASI_APPLE_NVME_DUMP_POLICY_OK;
 }
 
+bool
+ntasi_apple_nvme_power_action_preserves_coprocessor(uint32_t power_action)
+{
+    return power_action == NTASI_APPLE_NVME_POWER_ACTION_HIBERNATE ||
+           power_action == NTASI_APPLE_NVME_POWER_ACTION_SLEEP ||
+           power_action == NTASI_APPLE_NVME_POWER_ACTION_NONE;
+}
+
 enum ntasi_apple_nvme_power_down_action
 ntasi_apple_nvme_power_down_action(
     bool hiber_opt_in,

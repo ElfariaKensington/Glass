@@ -239,6 +239,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint64_t        EthRxBytes;
     uint64_t        RxDrops;
 
+    BOOLEAN         PeerEnumerated;
+    volatile LONG   QuiesceGen;
     BOOLEAN         ManualOverride;
 } APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
 

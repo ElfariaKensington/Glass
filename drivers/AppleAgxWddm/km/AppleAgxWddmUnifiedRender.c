@@ -9403,7 +9403,7 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
+NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     ULONGLONG deadline;
@@ -9421,6 +9421,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
     while (KeQueryInterruptTime() < deadline)
     {
         BOOLEAN idle;
+        NTSTATUS offStatus = STATUS_SUCCESS;
 
         AgxwG17RenderService(Adapter);
         KeEnterCriticalRegion();
@@ -9436,6 +9437,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
                 (VOID)agxw_g17_boot_poll(st->Boot);
             }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+            if (PowerOffGpu)
+                offStatus = AgxwG17SessionSuspendGpuOffLocked(Adapter);
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
@@ -9443,7 +9446,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         {
             AgxwG17rNotifyPmpBusy(st, FALSE);
             AgxwCompletionPausePollForSuspend(Adapter);
-            return STATUS_SUCCESS;
+            return offStatus;
         }
         {
             LARGE_INTEGER step;
@@ -9454,6 +9457,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
 
     {
         BOOLEAN idle;
+        NTSTATUS offStatus = STATUS_SUCCESS;
 
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
@@ -9463,11 +9467,13 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
             st->Boot->current_effort != 0u)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
+        if (idle && PowerOffGpu)
+            offStatus = AgxwG17SessionSuspendGpuOffLocked(Adapter);
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         if (idle)
             AgxwCompletionPausePollForSuspend(Adapter);
-        return idle ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+        return idle ? offStatus : STATUS_IO_TIMEOUT;
     }
 }
 

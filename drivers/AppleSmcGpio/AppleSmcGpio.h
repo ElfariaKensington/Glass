@@ -113,6 +113,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     volatile LONG DisplayOff;
     PKTHREAD ThermalThread;
     ULONGLONG LastThermalRegWrite100ns;
+    /* Set in StopController (under AppleSmcGpioHwLock) so preprocessed SMC
+     * diag IOCTLs cannot re-boot Hw.SessionUp in D3 before hibernate power-off. */
+    BOOLEAN ControllerStopped;
 } APPLE_SMCGPIO_CONTEXT, *PAPPLE_SMCGPIO_CONTEXT;
 
 DRIVER_INITIALIZE DriverEntry;

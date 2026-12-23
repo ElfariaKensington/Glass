@@ -76,7 +76,7 @@ Provider = %ProviderName%
 ;   the key family the board publishes in the SMCG _DSD
 ;   ("ntasp,smc-gpio-key-format": "gP%02x" apple,smc-gpio, or "gp%02x"
 ;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
-DriverVer = 12/10/2026,0.7.8.0
+DriverVer = 12/19/2026,0.7.10.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 
