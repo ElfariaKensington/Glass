@@ -4461,6 +4461,18 @@ typedef struct _AGXW_ADAPTER {
     /* Current PKTHREAD running AgxwCompletionHardwarePollExecutePass (NULL
      * when idle); lets waits detect self-execution on the completion worker. */
     volatile PVOID HardwareCompletionPollOwnerThread;
+    /* Interrupt-time timestamp (100 ns units) of the newest BuildPagingBuffer
+     * operation so CompletionThread does not fire DMA_COMPLETED ahead of
+     * dxgmms2's trailing CPU-only ops or monitored-fence attachment. */
+    volatile LONG64 PagingLastActivityTick;
+    /* Overflow entries beyond the frozen 64-slot PagingCtxReg[] so high
+     * device-count sessions never drop companion contexts to UNKNOWN. */
+#define AGXW_PAGING_CTX_REG_OVERFLOW_CAP 448u
+    struct {
+        PVOID Context;
+        BOOLEAN IsCompanion;
+    } PagingCtxRegOverflow[AGXW_PAGING_CTX_REG_OVERFLOW_CAP];
+    ULONG PagingCtxRegOverflowCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u

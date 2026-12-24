@@ -690,6 +690,9 @@ static __forceinline BOOLEAN AgxwAllocationShadowSourceLiveLocked(
 NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
+NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount);
 NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);

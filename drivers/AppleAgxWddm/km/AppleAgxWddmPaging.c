@@ -4480,6 +4480,13 @@ UINT AgxwPagingClassifySystemContextLocked(
                        : AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
         }
     }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            return Adapter->PagingCtxRegOverflow[index].IsCompanion
+                       ? AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION
+                       : AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
+        }
+    }
     return AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
 }
 
@@ -4491,28 +4498,41 @@ static PAGXW_DEVICE AgxwPagingDeviceFromSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    BOOLEAN found = FALSE;
+    BOOLEAN is_companion = FALSE;
     ULONG index;
 
     if (Adapter == NULL || Context == NULL)
         return NULL;
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
-        if (Adapter->PagingCtxReg[index].Context != Context)
-            continue;
-        if (!Adapter->PagingCtxReg[index].IsCompanion ||
-            context->Magic != AGXW_CONTEXT_MAGIC ||
-            context->Adapter != Adapter || !context->SystemContext ||
-            context->Device == NULL ||
-            context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->Adapter != Adapter ||
-            context->Device->SystemDevice ||
-            context->Device->KmdProcess == NULL ||
-            context->Device->VmId == 0u ||
-            context->Device->VmId >= AGXW_VM_CONTEXT_COUNT ||
-            Adapter->UserDevices[context->Device->VmId] != context->Device)
-            return NULL;
-        return context->Device;
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            found = TRUE;
+            is_companion = Adapter->PagingCtxReg[index].IsCompanion;
+            break;
+        }
     }
-    return NULL;
+    if (!found) {
+        for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+            if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+                found = TRUE;
+                is_companion = Adapter->PagingCtxRegOverflow[index].IsCompanion;
+                break;
+            }
+        }
+    }
+    if (!found || !is_companion ||
+        context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || !context->SystemContext ||
+        context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != Adapter ||
+        context->Device->SystemDevice ||
+        context->Device->KmdProcess == NULL ||
+        context->Device->VmId == 0u ||
+        context->Device->VmId >= AGXW_VM_CONTEXT_COUNT ||
+        Adapter->UserDevices[context->Device->VmId] != context->Device)
+        return NULL;
+    return context->Device;
 }
 
 /* DeviceLock owns the live SystemContext registry and device lifetime. Return
@@ -4532,22 +4552,33 @@ static HANDLE AgxwPagingProcessFromSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    BOOLEAN found = FALSE;
     ULONG index;
 
     if (Adapter == NULL || Context == NULL)
         return NULL;
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
-        if (Adapter->PagingCtxReg[index].Context != Context)
-            continue;
-        if (context->Magic != AGXW_CONTEXT_MAGIC ||
-            context->Adapter != Adapter || !context->SystemContext ||
-            context->Device == NULL ||
-            context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->Adapter != Adapter)
-            return NULL;
-        return context->Device->KmdProcess;
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            found = TRUE;
+            break;
+        }
     }
-    return NULL;
+    if (!found) {
+        for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+            if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    if (!found ||
+        context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || !context->SystemContext ||
+        context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != Adapter)
+        return NULL;
+    return context->Device->KmdProcess;
 }
 
 _Use_decl_annotations_
@@ -4565,15 +4596,23 @@ VOID AgxwPagingRegisterSystemContextLocked(
             return;
         }
     }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            Adapter->PagingCtxRegOverflow[index].IsCompanion = IsCompanion;
+            return;
+        }
+    }
     if (Adapter->PagingCtxRegCount < AGXW_PAGING_CTX_REG_CAP) {
         Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].Context = Context;
         Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].IsCompanion =
             IsCompanion;
         Adapter->PagingCtxRegCount++;
+    } else if (Adapter->PagingCtxRegOverflowCount <
+               AGXW_PAGING_CTX_REG_OVERFLOW_CAP) {
+        ULONG slot = Adapter->PagingCtxRegOverflowCount++;
+        Adapter->PagingCtxRegOverflow[slot].Context = Context;
+        Adapter->PagingCtxRegOverflow[slot].IsCompanion = IsCompanion;
     }
-    /* Overflow (>AGXW_PAGING_CTX_REG_CAP live SystemContexts) leaves the newest
-     * unclassified; classify then returns UNKNOWN -> the aligned-start rule,
-     * the safe conservative default. */
 }
 
 _Use_decl_annotations_
@@ -4587,9 +4626,26 @@ VOID AgxwPagingUnregisterSystemContextLocked(
     }
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
         if (Adapter->PagingCtxReg[index].Context == Context) {
-            Adapter->PagingCtxReg[index] =
-                Adapter->PagingCtxReg[Adapter->PagingCtxRegCount - 1u];
-            Adapter->PagingCtxRegCount--;
+            if (Adapter->PagingCtxRegOverflowCount > 0u) {
+                ULONG last = --Adapter->PagingCtxRegOverflowCount;
+                Adapter->PagingCtxReg[index].Context =
+                    Adapter->PagingCtxRegOverflow[last].Context;
+                Adapter->PagingCtxReg[index].IsCompanion =
+                    Adapter->PagingCtxRegOverflow[last].IsCompanion;
+            } else {
+                Adapter->PagingCtxReg[index] =
+                    Adapter->PagingCtxReg[Adapter->PagingCtxRegCount - 1u];
+                Adapter->PagingCtxRegCount--;
+            }
+            return;
+        }
+    }
+    for (index = 0u; index < Adapter->PagingCtxRegOverflowCount; index++) {
+        if (Adapter->PagingCtxRegOverflow[index].Context == Context) {
+            Adapter->PagingCtxRegOverflow[index] =
+                Adapter->PagingCtxRegOverflow[
+                    Adapter->PagingCtxRegOverflowCount - 1u];
+            Adapter->PagingCtxRegOverflowCount--;
             return;
         }
     }

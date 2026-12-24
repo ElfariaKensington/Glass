@@ -1566,24 +1566,26 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
             put32u(g, 0x99cu, 1500u);
             put32u(g, 0x9a0u, 1000u);
             /* Raise compute progress_check_interval_cl from 250 ms (500 ms 2-tick kill)
-             * to 1500 ms on G15C (3.0 s) and 3500 ms on G15S (7.0 s, 14-core GPU) so heavy
-             * outdoor Gen1 RT / multi-hundred-dispatch compute batches are not killed
-             * prematurely while genuine infinite loops still trigger Phase 1 in-place
-             * recovery well inside 16 s 0x9cc and 30 s COMPUTE_TIMEOUT_US. */
-            put32u(g, 0x9a4u, is_g15s ? 3500u : 1500u);
+             * to 1500 ms (3.0 s 2-tick kill) so heavy outdoor Gen1 RT / multi-dispatch
+             * compute batches are not killed prematurely while genuine infinite loops
+             * still trigger Phase 1 in-place recovery strictly inside 20 s handoff and
+             * 30 s COMPUTE_TIMEOUT_US. */
+            put32u(g, 0x9a4u, 1500u);
             /* Core / Fender idle-off timers (40 ms core-on, 2 ms fender; avoids 2 ms power-cycling
              * between frames while preserving the same 42 ms total idle window). */
             put32u(g, 0x9bcu, 40u);
             put32u(g, 0x9c0u, 2u);
             put32u(g, 0x9c4u, 5u);
-            /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds
-             * (~4 ms/tick, matching Linux 26B123 g16/fw/initdata.rs): 4000/4400 (~16.0s/~17.6s)
-             * so heavy 4.5s-9.2s first-3D-frame BVH/RT/FSR warmup passes complete without
-             * premature firmware kill while genuine hangs still trigger Phase 1 in-place
-             * recovery well inside COMPUTE_TIMEOUT_US (30s) and WDDM TdrDelay (60s). */
-            put32u(g, 0x9ccu, 4000u);
-            put32u(g, 0x9d0u, 4400u);
-            put32u(g, 0x9dcu, 4400u);
+            /* Firmware DM2 (compute) & DM1/DM0 (fragment/tiler) progress-watchdog thresholds:
+             * Keep G15C at 4000/4400/4400 for heavy 4.5s-9.2s BVH/RT/FSR warmup passes.
+             * On G15S (T6030), 4400 at 0x9d0/0x9dc exceeded both AGXW_G15_HANG_HANDOFF_MS (20s)
+             * and NEXT_RENDER_TIMEOUT_US (30s) on a silent TA hang, leaving FWDATA_PHASE==0
+             * so in-place recovery failed and AgxwG17rLose() powered off the GPU until reboot;
+             * use 1500/1600 (2x G14/Linux 750/800) and 150 at 0x9dc (3x macOS/G14/G16X/G17 50)
+             * so genuine G15S hangs enter Phase 1 in-place recovery before 20 s. */
+            put32u(g, 0x9ccu, is_g15s ? 1500u : 4000u);
+            put32u(g, 0x9d0u, is_g15s ? 1600u : 4400u);
+            put32u(g, 0x9dcu, is_g15s ? 150u : 4400u);
             /* +0xa05..+0x1215 left zeroed (G15C 4-cluster / G15S 2-cluster tables; NEVER write G16G +0xe0c!). */
             /* Unaligned soft-fault word (+0x1235 / +0x0e2d = 3) and companion policy word
              * (+0x1239 / +0x0e31 = 1), matching Linux g16/fw/initdata.rs:499,535. */

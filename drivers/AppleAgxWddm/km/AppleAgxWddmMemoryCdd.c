@@ -4742,27 +4742,52 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     if (!NT_SUCCESS(status)) return status; /* caller quarantines all */
     KeMemoryBarrier();
     if (set->HasNonPrimaryShadowWrites) {
-        for (uint32_t i = 0; i < set->Count; i++) {
+        for (uint32_t i = 0; i < set->Count; ) {
             PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
             PAGXW_ALLOCATION_FALLBACK_RECORD r;
-            if (!set->Pages[i].NonPrimaryShadowWrite || a == NULL)
+            SIZE_T first_page;
+            uint32_t run_end;
+            if (!set->Pages[i].NonPrimaryShadowWrite || a == NULL) {
+                i++;
                 continue;
-            r = AgxwMemoryFallbackAtLocked(a, set->Pages[i].Reference.PageIndex);
-            if (r != NULL && r->Page.bound != 0u) {
-                if (AgxwAllocationShadowSourceLiveLocked(Adapter, a, r)) {
-                    (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
-                        Adapter, a, set->Pages[i].Reference.PageIndex);
-                }
-                if (r->NonPrimaryWriteRefs > 0u)
-                    r->NonPrimaryWriteRefs--;
-                if (r->NonPrimaryWriteRefs == 0u && r->Page.gpu_dirty != 0u &&
-                    ntasi_agx_bo_shadow_complete_copy_out(&r->Page) ==
-                        NTASI_AGX_BO_BACKING_OK) {
-                    (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
-                }
             }
-            set->Pages[i].NonPrimaryShadowWrite = FALSE;
-            set->Pages[i].Write = FALSE;
+            first_page = set->Pages[i].Reference.PageIndex;
+            run_end = i + 1u;
+            r = AgxwMemoryFallbackAtLocked(a, first_page);
+            if (r != NULL && r->Page.bound != 0u &&
+                AgxwAllocationShadowSourceLiveLocked(Adapter, a, r)) {
+                while (run_end < set->Count &&
+                       set->Pages[run_end].NonPrimaryShadowWrite &&
+                       set->Pages[run_end].Reference.Allocation == a &&
+                       set->Pages[run_end].Reference.PageIndex ==
+                           first_page + (SIZE_T)(run_end - i)) {
+                    PAGXW_ALLOCATION_FALLBACK_RECORD nr =
+                        AgxwMemoryFallbackAtLocked(
+                            a, set->Pages[run_end].Reference.PageIndex);
+                    if (nr == NULL || nr->Page.bound == 0u ||
+                        !AgxwAllocationShadowSourceLiveLocked(Adapter, a, nr))
+                        break;
+                    run_end++;
+                }
+                (VOID)AgxwMemoryCopyShadowRunToSourceLocked(
+                    Adapter, a, first_page, (SIZE_T)(run_end - i));
+            }
+            for (uint32_t j = i; j < run_end; j++) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD jr =
+                    AgxwMemoryFallbackAtLocked(a, set->Pages[j].Reference.PageIndex);
+                if (jr != NULL && jr->Page.bound != 0u) {
+                    if (jr->NonPrimaryWriteRefs > 0u)
+                        jr->NonPrimaryWriteRefs--;
+                    if (jr->NonPrimaryWriteRefs == 0u && jr->Page.gpu_dirty != 0u &&
+                        ntasi_agx_bo_shadow_complete_copy_out(&jr->Page) ==
+                            NTASI_AGX_BO_BACKING_OK) {
+                        (VOID)InterlockedDecrement(&Adapter->AllocationShadowDirtyPages);
+                    }
+                }
+                set->Pages[j].NonPrimaryShadowWrite = FALSE;
+                set->Pages[j].Write = FALSE;
+            }
+            i = run_end;
         }
     }
     if (!set->Acquired || set->HasStandardPrimaryPages) {
@@ -9587,14 +9612,25 @@ NTSTATUS AgxwExecuteUserBltPresent(
     if (src_mode == AGXW_USER_BLT_MODE_APERTURE &&
         source->FallbackRecords != NULL) {
         SIZE_T spg;
-        for (spg = 0u; spg < source->ShadowPageCount; spg++) {
+        for (spg = 0u; spg < source->ShadowPageCount; ) {
             PAGXW_ALLOCATION_FALLBACK_RECORD sr =
                 AgxwMemoryFallbackAtLocked(source, spg);
-            if (sr != NULL && sr->Page.bound != 0u &&
-                sr->Page.gpu_dirty != 0u) {
-                (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
-                    Adapter, source, spg);
+            SIZE_T send;
+            if (sr == NULL || sr->Page.bound == 0u || sr->Page.gpu_dirty == 0u) {
+                spg++;
+                continue;
             }
+            send = spg + 1u;
+            while (send < source->ShadowPageCount) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD nsr =
+                    AgxwMemoryFallbackAtLocked(source, send);
+                if (nsr == NULL || nsr->Page.bound == 0u || nsr->Page.gpu_dirty == 0u)
+                    break;
+                send++;
+            }
+            (VOID)AgxwMemoryCopyShadowRunToSourceLocked(
+                Adapter, source, spg, send - spg);
+            spg = send;
         }
     }
 
@@ -9638,14 +9674,27 @@ NTSTATUS AgxwExecuteUserBltPresent(
             SIZE_T dpg;
             if (dpg_end > destination->ShadowPageCount)
                 dpg_end = destination->ShadowPageCount;
-            for (dpg = dpg_start; dpg < dpg_end; dpg++) {
+            for (dpg = dpg_start; dpg < dpg_end; ) {
                 PAGXW_ALLOCATION_FALLBACK_RECORD dr =
                     AgxwMemoryFallbackAtLocked(destination, dpg);
-                if (dr != NULL && dr->Page.bound != 0u &&
-                    dr->Page.gpu_dirty != 0u && dr->NonPrimaryWriteRefs == 0u) {
-                    (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
-                        Adapter, destination, dpg);
+                SIZE_T dend;
+                if (dr == NULL || dr->Page.bound == 0u ||
+                    dr->Page.gpu_dirty == 0u || dr->NonPrimaryWriteRefs != 0u) {
+                    dpg++;
+                    continue;
                 }
+                dend = dpg + 1u;
+                while (dend < dpg_end) {
+                    PAGXW_ALLOCATION_FALLBACK_RECORD ndr =
+                        AgxwMemoryFallbackAtLocked(destination, dend);
+                    if (ndr == NULL || ndr->Page.bound == 0u ||
+                        ndr->Page.gpu_dirty == 0u || ndr->NonPrimaryWriteRefs != 0u)
+                        break;
+                    dend++;
+                }
+                (VOID)AgxwMemoryCopyShadowRunToSourceLocked(
+                    Adapter, destination, dpg, dend - dpg);
+                dpg = dend;
             }
         }
     }

@@ -4056,6 +4056,62 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount)
+{
+    SIZE_T limit;
+    SIZE_T index;
+    BOOLEAN batch_usable = TRUE;
+
+    if (Adapter == NULL || Allocation == NULL || PageCount == 0u ||
+        FirstPage >= Allocation->ShadowPageCount ||
+        PageCount > Allocation->ShadowPageCount - FirstPage)
+        return STATUS_INVALID_PARAMETER;
+    if (PageCount < 2u || Allocation->FallbackRecords == NULL)
+        return AgxwMemoryCopyShadowBytesToSourcePageLocked(
+            Adapter, Allocation, FirstPage);
+
+    limit = FirstPage + PageCount;
+    for (index = FirstPage; index < limit;) {
+        AGXW_SOURCE_ALIAS_BATCH batch;
+        SIZE_T run = 0u;
+
+        if (batch_usable && (limit - index) >= 2u) {
+            run = AgxwMemorySourceAliasBatchMapLocked(
+                Adapter, Allocation->FallbackRecords, index, limit,
+                &batch, &batch_usable);
+        }
+        if (run >= 2u) {
+            SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+
+            KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+            if (batch.Alias.CacheType != MmCached)
+                KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
+            KeMemoryBarrier();
+            RtlCopyMemory(batch.Mapping, batch.BackingMapping, bytes);
+            if (batch.Alias.CacheType != MmCached) {
+                KeFlushWriteBuffer();
+                KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
+            } else {
+                KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+            }
+            KeMemoryBarrier();
+            AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyOutBytes, (LONG64)bytes);
+            index += run;
+            continue;
+        }
+        if (run != 0u)
+            AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+        (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
+            Adapter, Allocation, index);
+        index++;
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex)

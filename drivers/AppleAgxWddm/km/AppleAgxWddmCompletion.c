@@ -24,6 +24,7 @@
 #define AGXW_100NS_PER_MS 10000ll
 /* 500us: off the caller's stack without gating the frame. */
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
+#define AGXW_PAGING_QUIET_WINDOW_100NS (AGXW_100NS_PER_MS / 4ll)
 /* 100us: high-resolution retry when DxgkCbQueueDpc returns FALSE in the
  * callback-tail window. */
 #define AGXW_SCHEDULER_DPC_RETRY_DELAY_100NS (1000ll)
@@ -2322,16 +2323,18 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
      * UpdateGpuVirtualAddress's monitored-fence attachment and strand DMM
      * even though every page-table store has completed. */
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
-        !Adapter->Started ||
-        (AgxwUsesAgx3Backend(Adapter) && AgxwCompletionThreadRunning(Adapter)) ||
-        InterlockedCompareExchange(
+        !Adapter->Started)
+        return;
+    (void)InterlockedExchange64(
+        &Adapter->PagingLastActivityTick, (LONG64)KeQueryInterruptTime());
+    if (InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
         return;
     ex_timer = Adapter->SchedulerCompletionExTimer;
     if (ex_timer != NULL) {
-        (void)ExSetTimer(ex_timer, -AGXW_SCHEDULER_COMPLETION_DELAY_100NS, 0, NULL);
+        (void)ExSetTimer(ex_timer, -AGXW_PAGING_QUIET_WINDOW_100NS, 0, NULL);
     } else {
-        due.QuadPart = -AGXW_SCHEDULER_COMPLETION_DELAY_100NS;
+        due.QuadPart = -AGXW_PAGING_QUIET_WINDOW_100NS;
         (void)KeSetTimer(
             &Adapter->SchedulerCompletionTimer, due,
             &Adapter->SchedulerCompletionTimerDpc);
@@ -4177,6 +4180,7 @@ _Use_decl_annotations_
 BOOLEAN AgxwCompletionEnqueuePagingFence(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault)
 {
+    BOOLEAN armed;
     BOOLEAN drain_owned;
     uint64_t packed;
 
@@ -4188,6 +4192,8 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
         return FALSE;
+    (void)InterlockedExchange64(
+        &Adapter->PagingLastActivityTick, (LONG64)KeQueryInterruptTime());
     packed = AgxwLegacyNotificationPack(
         SubmissionFenceId, Fault, TRUE);
     if (!AgxwLegacyNotificationEnqueue(
@@ -4195,7 +4201,14 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
         return FALSE;
     if (!drain_owned)
         return TRUE;
-    return AgxwCompletionWakeLegacyAndRelease(Adapter);
+    /* Keep paging completions behind the quiet-window timer rather than
+     * immediately waking the high-priority completion thread, so DMA_COMPLETED
+     * cannot race dxgmms2's trailing CPU-only paging ops or monitored-fence
+     * attachment. */
+    armed = AgxwCompletionArmDeferredWithDelay(
+        Adapter, FALSE, AGXW_PAGING_QUIET_WINDOW_100NS);
+    AgxwLegacyDrainRelease(Adapter);
+    return armed;
 }
 
 static NTSTATUS AgxwLegacyNotificationTry(
@@ -4270,22 +4283,32 @@ static VOID AgxwLegacyDrainRelease(PAGXW_ADAPTER Adapter)
             }
             if (ReadULongAcquire(&Adapter->LegacySchedulerCount) == 0u)
                 continue;
-            if (AgxwUsesAgx3Backend(Adapter) &&
-                AgxwCompletionThreadRunning(Adapter)) {
-                AGXW_POLL_WORK_CLAIM claim =
-                    AgxwCompletionClaimHardwarePollWorker(Adapter);
-                if (claim != AGXW_POLL_WORK_NONE) {
-                    BOOLEAN more_wake =
-                        AgxwLegacyDrainReleaseCheckWake(Adapter);
-                    AgxwCompletionDispatchHardwarePollClaim(
-                        Adapter, claim, IO_NO_INCREMENT);
-                    if (more_wake &&
-                        ReadULongAcquire(&Adapter->LegacySchedulerCount) != 0u)
-                        (void)AgxwCompletionQueueHardwarePollWorker(Adapter);
-                    return;
+            {
+                uint64_t head = 0u;
+                BOOLEAN head_is_paging =
+                    AgxwLegacyNotificationPeek(Adapter, &head) &&
+                    agxw_scheduler_notification_is_paging(head);
+                if (!head_is_paging &&
+                    AgxwUsesAgx3Backend(Adapter) &&
+                    AgxwCompletionThreadRunning(Adapter)) {
+                    AGXW_POLL_WORK_CLAIM claim =
+                        AgxwCompletionClaimHardwarePollWorker(Adapter);
+                    if (claim != AGXW_POLL_WORK_NONE) {
+                        BOOLEAN more_wake =
+                            AgxwLegacyDrainReleaseCheckWake(Adapter);
+                        AgxwCompletionDispatchHardwarePollClaim(
+                            Adapter, claim, IO_NO_INCREMENT);
+                        if (more_wake &&
+                            ReadULongAcquire(&Adapter->LegacySchedulerCount) != 0u)
+                            (void)AgxwCompletionQueueHardwarePollWorker(Adapter);
+                        return;
+                    }
                 }
+                (void)AgxwCompletionArmDeferredWithDelay(
+                    Adapter, FALSE,
+                    head_is_paging ? AGXW_PAGING_QUIET_WINDOW_100NS
+                                   : AGXW_SCHEDULER_COMPLETION_DELAY_100NS);
             }
-            (void)AgxwCompletionArmDeferred(Adapter);
             continue;
         }
         if (InterlockedCompareExchange(
@@ -4334,6 +4357,7 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
         AgxwLegacyDrainRelease(Adapter);
         return FALSE;
     }
+    LONGLONG paging_defer_100ns = 0ll;
     while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
            AgxwLegacyNotificationPeek(Adapter, &packed)) {
         NTSTATUS notify_status;
@@ -4346,6 +4370,23 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
         if (AgxwUsesAgx3Backend(Adapter) &&
             AgxwG17RenderHoldsFence(Adapter, (UINT)(uint32_t)packed))
             break;
+        /* Do not let a concurrent render IRQ wake on CompletionThread report
+         * a paging DMA_COMPLETED before the quiet window elapses (unless TDR
+         * MailboxQuiescing is active and RestoreFromPurge needs immediate
+         * paging drainage). */
+        if (agxw_scheduler_notification_is_paging(packed) &&
+            InterlockedCompareExchange(&Adapter->MailboxQuiescing, 0, 0) == 0) {
+            LONG64 last_tick =
+                InterlockedCompareExchange64(&Adapter->PagingLastActivityTick, 0, 0);
+            LONG64 now_tick = (LONG64)KeQueryInterruptTime();
+            if (last_tick > 0 && now_tick >= last_tick &&
+                (now_tick - last_tick) < AGXW_PAGING_QUIET_WINDOW_100NS) {
+                LONGLONG rem =
+                    AGXW_PAGING_QUIET_WINDOW_100NS - (now_tick - last_tick);
+                paging_defer_100ns = (rem < 200ll) ? 200ll : rem;
+                break;
+            }
+        }
         for (sync_try = 0u; ; sync_try++) {
             notify_status = AgxwLegacyNotificationTry(Adapter, packed);
             if (notify_status != STATUS_DEVICE_BUSY || sync_try >= 24u ||
@@ -4382,8 +4423,13 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
         *PublishedCount = completed;
     if (notified && QueueSchedulerDpc)
         (void)AgxwCompletionQueueDpc(Adapter);
-    if (pending)
-        (void)AgxwCompletionArmDeferred(Adapter);
+    if (pending) {
+        if (paging_defer_100ns > 0ll)
+            (void)AgxwCompletionArmDeferredWithDelay(
+                Adapter, FALSE, paging_defer_100ns);
+        else
+            (void)AgxwCompletionArmDeferred(Adapter);
+    }
     /* Queue/timer publication is part of this owner's lifetime. Releasing
      * before it lets Stop observe an idle owner and cross the power boundary
      * while this callback is still creating deferred work. */
