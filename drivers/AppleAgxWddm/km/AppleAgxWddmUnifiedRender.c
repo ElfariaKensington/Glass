@@ -8630,26 +8630,6 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                  (Private->flags & AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) != 0u)
                     ? TRUE
                     : FALSE;
-            /* On G15C under G17PrimaryWriteContract (v6), validate_render_cmd /
-             * validate_compute_cmd check only UAT mappings (never stream bytes),
-             * and UMD's v6 read_ranges already declare the exact written page
-             * spans of every VDM, CDM (including linked chunks), scissor, and
-             * depth-bias buffer. Skip the redundant blind 128 KiB per-render VDM
-             * sweep and per-compute-kick shadow flushes so all shadow copies in
-             * the submit coalesce into one flush at line 8711 (still queueing
-             * cc.cdm_ctrl_stream_base..end without flushing so static queue-owned
-             * carrier/packed compute streams stay coherent). */
-            BOOLEAN v6CoversStreams =
-                (Adapter->G17PrimaryWriteContract &&
-                 !syncExplicit &&
-                 Private != NULL &&
-                 PrivateBytes >= sizeof(struct agxw_submit_private) &&
-                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
-                 agxw_submit_private_read_range_count(Private) != 0u &&
-                 st->Boot != NULL &&
-                 st->Boot->config.is_g15c != 0u)
-                    ? TRUE
-                    : FALSE;
             {
                 if (syncExplicit)
                     (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInSyncExplicitHits);
@@ -8679,24 +8659,12 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                     if (cc.cdm_ctrl_stream_base != 0u &&
                         cc.cdm_ctrl_stream_end > cc.cdm_ctrl_stream_base)
                     {
-                        if (v6CoversStreams)
-                        {
-                            uint64_t cdmLen = cc.cdm_ctrl_stream_end - cc.cdm_ctrl_stream_base;
-                            if (cdmLen > UINT64_C(0x100000))
-                                cdmLen = UINT64_C(0x100000);
-                            status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
-                                Adapter, VmId, cc.cdm_ctrl_stream_base, cdmLen,
-                                &shadowWalkCache);
-                        }
-                        else
-                        {
-                            ULONG linksSynced = 0u;
-                            status = AgxwSyncLinkedCdmStreamForGpuLocked(
-                                Adapter, VmId, cc.cdm_ctrl_stream_base,
-                                cc.cdm_ctrl_stream_end, &linksSynced);
-                            if (linksSynced != 0u)
-                                (VOID)InterlockedExchangeAdd(&st->CdmLinkSyncs, (LONG)linksSynced);
-                        }
+                        ULONG linksSynced = 0u;
+                        status = AgxwSyncLinkedCdmStreamForGpuLocked(
+                            Adapter, VmId, cc.cdm_ctrl_stream_base,
+                            cc.cdm_ctrl_stream_end, &linksSynced);
+                        if (linksSynced != 0u)
+                            (VOID)InterlockedExchangeAdd(&st->CdmLinkSyncs, (LONG)linksSynced);
                     }
                     if (NT_SUCCESS(status) &&
                         pc->Header.size >= AGXW_G17_UAPI_COMPUTE_UNSUPPORTED + 24u)
@@ -8721,40 +8689,42 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 {
                     struct ntasi_kmd_uapi_cmd_render rc;
                     RtlCopyMemory(&rc, pc->Payload, sizeof(rc));
-                    if (!v6CoversStreams)
+                    /* Always sync shadow-backed VDM, scissor, and depth-bias control
+                     * streams when this VM has live non-primary shadow leaves, even
+                     * under v6 read_ranges. Copies coalesce into the active preEpoch
+                     * and skip already-synced pages in O(1), preventing TA timeouts if
+                     * any UMD omits or caps a stream range. */
+                    if (rc.vdm_ctrl_stream_base != 0u)
                     {
-                        if (rc.vdm_ctrl_stream_base != 0u)
+                        uint64_t vdmPage = rc.vdm_ctrl_stream_base & ~UINT64_C(0x3fff);
+                        if (vdmPage != prevVdmBase)
                         {
-                            uint64_t vdmPage = rc.vdm_ctrl_stream_base & ~UINT64_C(0x3fff);
-                            if (vdmPage != prevVdmBase)
-                            {
-                                status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
-                                    Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000),
-                                    &shadowWalkCache);
-                                prevVdmBase = vdmPage;
-                            }
+                            status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+                                Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000),
+                                &shadowWalkCache);
+                            prevVdmBase = vdmPage;
                         }
-                        if (NT_SUCCESS(status) && rc.isp_scissor_base != 0u)
+                    }
+                    if (NT_SUCCESS(status) && rc.isp_scissor_base != 0u)
+                    {
+                        uint64_t scPage = rc.isp_scissor_base & ~UINT64_C(0x3fff);
+                        if (scPage != prevScissorPage)
                         {
-                            uint64_t scPage = rc.isp_scissor_base & ~UINT64_C(0x3fff);
-                            if (scPage != prevScissorPage)
-                            {
-                                status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
-                                    Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE,
-                                    &shadowWalkCache);
-                                prevScissorPage = scPage;
-                            }
+                            status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+                                Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE,
+                                &shadowWalkCache);
+                            prevScissorPage = scPage;
                         }
-                        if (NT_SUCCESS(status) && rc.isp_dbias_base != 0u)
+                    }
+                    if (NT_SUCCESS(status) && rc.isp_dbias_base != 0u)
+                    {
+                        uint64_t dbPage = rc.isp_dbias_base & ~UINT64_C(0x3fff);
+                        if (dbPage != prevDbiasPage)
                         {
-                            uint64_t dbPage = rc.isp_dbias_base & ~UINT64_C(0x3fff);
-                            if (dbPage != prevDbiasPage)
-                            {
-                                status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
-                                    Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE,
-                                    &shadowWalkCache);
-                                prevDbiasPage = dbPage;
-                            }
+                            status = AgxwSyncNonPrimaryShadowRangeCachedForGpuLocked(
+                                Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE,
+                                &shadowWalkCache);
+                            prevDbiasPage = dbPage;
                         }
                     }
                     for (uint32_t rqStage = 0u; NT_SUCCESS(status) && rqStage < 2u; rqStage++)

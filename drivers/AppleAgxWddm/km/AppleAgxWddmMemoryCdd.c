@@ -9023,36 +9023,59 @@ static VOID AgxwUserBltMarkDirtyRange(
 static NTSTATUS AgxwUserBltResolveVirtualUatPageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     const AGXW_USER_BLT_WINDOW *Win, SIZE_T UatPageIndex,
-    uint64_t *OutPhysical, MEMORY_CACHING_TYPE *OutCacheType)
+    PPFN_NUMBER OutPfns, MEMORY_CACHING_TYPE *OutCacheType)
 {
+    const SIZE_T subpages = NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE;
     uint64_t page_offset = (uint64_t)UatPageIndex * NTASI_AGX_BO_UAT_PAGE_SIZE;
     uint64_t physical = 0u;
     MEMORY_CACHING_TYPE cache_type =
         Allocation->Plan.cached != 0u ? MmCached : MmWriteCombined;
     NTSTATUS status = STATUS_NOT_FOUND;
+    SIZE_T s;
 
-    *OutPhysical = 0u;
+    for (s = 0u; s < subpages; s++)
+        OutPfns[s] = 0u;
     if (OutCacheType != NULL)
         *OutCacheType = cache_type;
     if (Allocation->FallbackRecords != NULL &&
         UatPageIndex < Allocation->ShadowPageCount) {
         PAGXW_ALLOCATION_FALLBACK_RECORD rec =
             AgxwMemoryFallbackAtLocked(Allocation, UatPageIndex);
-        if (rec != NULL && rec->Page.bound != 0u &&
-            rec->Backing.PhysicalPages != NULL &&
-            rec->Backing.PhysicalPages[0] != 0u) {
-            /* If Alias holds canonical bytes (gpu_dirty == 0), sync Alias ->
-             * Backing before mapping Backing so reads see current pixels and
-             * partial writes never flush stale shadow bytes back over Alias. */
-            if (rec->Page.gpu_dirty == 0u) {
-                NTSTATUS sync_status = AgxwSyncAllocationShadowRunForGpuLocked(
-                    Adapter, Allocation, UatPageIndex, 1u);
-                if (!NT_SUCCESS(sync_status))
-                    return sync_status;
+        if (rec != NULL && rec->Page.bound != 0u) {
+            /* Fast path for read-only Blt sources whose canonical pixels are
+             * already in the VidMm 4 KiB source pages (gpu_dirty == 0, e.g.
+             * after AgxwPrimaryWritesComplete copied Backing -> Alias): map
+             * the 4 source PFNs directly instead of copying 16 KiB back from
+             * Alias -> Backing one page at a time for every scanline band. */
+            if (!Win->IsWrite && rec->Page.gpu_dirty == 0u &&
+                rec->Alias.Mdl != NULL &&
+                (rec->Alias.Mdl->MdlFlags & MDL_PAGES_LOCKED) != 0 &&
+                rec->Page.source_count == subpages &&
+                AgxwMemorySourceAliasMatches(&rec->Alias, rec->Page.source_pa)) {
+                const PFN_NUMBER *src_pfns = MmGetMdlPfnArray(rec->Alias.Mdl);
+                if (src_pfns != NULL) {
+                    for (s = 0u; s < subpages; s++)
+                        OutPfns[s] = src_pfns[s];
+                    if (OutCacheType != NULL)
+                        *OutCacheType = rec->Alias.CacheType;
+                    return STATUS_SUCCESS;
+                }
             }
-            physical = rec->Backing.PhysicalPages[0];
-            cache_type = rec->Backing.CacheType;
-            status = STATUS_SUCCESS;
+            if (rec->Backing.PhysicalPages != NULL &&
+                rec->Backing.PhysicalPages[0] != 0u) {
+                /* If Alias holds canonical bytes (gpu_dirty == 0), sync Alias ->
+                 * Backing before mapping Backing so partial writes never flush
+                 * stale shadow bytes back over Alias. */
+                if (rec->Page.gpu_dirty == 0u) {
+                    NTSTATUS sync_status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, Allocation, UatPageIndex, 1u);
+                    if (!NT_SUCCESS(sync_status))
+                        return sync_status;
+                }
+                physical = rec->Backing.PhysicalPages[0];
+                cache_type = rec->Backing.CacheType;
+                status = STATUS_SUCCESS;
+            }
         }
     }
     if (!NT_SUCCESS(status) && Win->RootPhysical != 0u &&
@@ -9078,7 +9101,11 @@ static NTSTATUS AgxwUserBltResolveVirtualUatPageLocked(
         (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
         physical > AGXW_PHYSICAL_ADDRESS_LIMIT - NTASI_AGX_BO_UAT_PAGE_SIZE)
         return STATUS_INVALID_ADDRESS;
-    *OutPhysical = physical;
+    {
+        PFN_NUMBER base_pfn = (PFN_NUMBER)(physical >> PAGE_SHIFT);
+        for (s = 0u; s < subpages; s++)
+            OutPfns[s] = base_pfn + (PFN_NUMBER)s;
+    }
     if (OutCacheType != NULL)
         *OutCacheType = cache_type;
     return STATUS_SUCCESS;
@@ -9210,13 +9237,13 @@ static AGXW_USER_BLT_NO_SIMD NTSTATUS AgxwUserBltWindowEnsureLocked(
         RtlZeroMemory(&Win->Span, sizeof(Win->Span));
         pfns = MmGetMdlPfnArray(Win->Mdl);
         for (u = 0u; u < uat_pages; u++) {
-            uint64_t pa = 0u;
+            PFN_NUMBER page_pfns[NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE];
             MEMORY_CACHING_TYPE page_cache = MmWriteCombined;
-            PFN_NUMBER base_pfn;
             SIZE_T s;
 
             status = AgxwUserBltResolveVirtualUatPageLocked(
-                Adapter, Allocation, Win, first_uat + u, &pa, &page_cache);
+                Adapter, Allocation, Win, first_uat + u, page_pfns,
+                &page_cache);
             if (!NT_SUCCESS(status)) {
                 if (u == 0u)
                     return status;
@@ -9229,9 +9256,8 @@ static AGXW_USER_BLT_NO_SIMD NTSTATUS AgxwUserBltWindowEnsureLocked(
                  * pages inside one MDL mapping. Stop the window cleanly here. */
                 break;
             }
-            base_pfn = (PFN_NUMBER)(pa >> PAGE_SHIFT);
             for (s = 0u; s < (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE); s++) {
-                pfns[dst_idx++] = base_pfn + (PFN_NUMBER)s;
+                pfns[dst_idx++] = page_pfns[s];
             }
             packed_uat++;
         }
@@ -9737,7 +9763,7 @@ NTSTATUS AgxwExecuteUserBltPresent(
                     SIZE_T dst_rows;
                     SIZE_T src_rows;
                     uint64_t band_end_off;
-                    BOOLEAN cleaned_in_band = FALSE;
+                    BOOLEAN band_copied = FALSE;
 
                     if ((int64_t)max_rows > (int64_t)source->Height - sy)
                         max_rows = (SIZE_T)((int64_t)source->Height - sy);
@@ -9764,6 +9790,7 @@ NTSTATUS AgxwExecuteUserBltPresent(
                                               : slice_rows;
                             BOOLEAN clean_poc =
                                 (dst_win.Mode != AGXW_USER_BLT_MODE_LOCAL &&
+                                 dst_win.Mode != AGXW_USER_BLT_MODE_VIRTUAL &&
                                  dst_win.MappedCacheType == MmCached)
                                     ? TRUE
                                     : FALSE;
@@ -9807,11 +9834,19 @@ NTSTATUS AgxwExecuteUserBltPresent(
                                 &pool->SnapDoneEvent, Executive,
                                 KernelMode, FALSE, NULL);
                             pool->SnapBltActive = FALSE;
-                            cleaned_in_band = TRUE;
+                            band_copied = TRUE;
+                            if (!clean_poc) {
+                                AgxwUserBltMarkDirtyRange(
+                                    &dst_win, dst_off,
+                                    (max_rows - 1u) * (SIZE_T)dst_pitch +
+                                        row_bytes);
+                            } else {
+                                dst_win.Dirty = TRUE;
+                            }
                         }
                     }
 #endif
-                    if (!cleaned_in_band) {
+                    if (!band_copied) {
                         AgxwUserBltCopyBand(
                             dst_ptr, (SIZE_T)dst_pitch,
                             src_ptr, (SIZE_T)src_pitch,
@@ -9819,8 +9854,6 @@ NTSTATUS AgxwExecuteUserBltPresent(
                         AgxwUserBltMarkDirtyRange(
                             &dst_win, dst_off,
                             (max_rows - 1u) * (SIZE_T)dst_pitch + row_bytes);
-                    } else {
-                        dst_win.Dirty = TRUE;
                     }
                     wrote_any = TRUE;
                     band_end_off =
