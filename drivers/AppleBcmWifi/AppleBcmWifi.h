@@ -290,6 +290,13 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN InPlaceReattachPending;
     BOOLEAN SuppressGetVerSetFailed;
     ULONG ReattachAttempt;
+    WDFWORKITEM RuntimeRecoveryWorkItem;
+    volatile LONG RuntimeRecoveryScheduled;
+    volatile LONG RuntimeRecoveryInProgress;
+    volatile LONG D0ExitInProgress;
+    volatile LONG ConsecutiveIoctlTimeouts;
+    ULONG RuntimeRecoveryCount;
+    PVOID RuntimeRecoveryThread;
     volatile LONG HwBarGateRefusals;
     ULONG QuiesceSiteThisStart;
 
@@ -532,6 +539,7 @@ EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
 EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
+EVT_WDF_WORKITEM AppleBcmWifiEvtRuntimeRecoveryWorkItem;
 
 VOID AppleBcmWifiSetOperationalMedia(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -547,5 +555,8 @@ VOID AppleBcmWifiClearBufferedEapol(
     BOOLEAN CountAsEpochChange);
 VOID AppleBcmWifiPublishCountryState(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiScheduleRuntimeRecovery(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    ULONG TrapAddress);
 
 #endif

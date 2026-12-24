@@ -2026,6 +2026,21 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         /* The poll fallback that drains completions when that interrupt
          * never fires -- which on this platform is the measured norm. */
         AppleBcmWifiCreatePollTimer(context, device);
+
+        {
+            WDF_WORKITEM_CONFIG wiConfig;
+            WDF_OBJECT_ATTRIBUTES wiAttributes;
+
+            WDF_WORKITEM_CONFIG_INIT(&wiConfig,
+                                     AppleBcmWifiEvtRuntimeRecoveryWorkItem);
+            WDF_OBJECT_ATTRIBUTES_INIT(&wiAttributes);
+            wiAttributes.ParentObject = device;
+            if (!NT_SUCCESS(WdfWorkItemCreate(
+                    &wiConfig, &wiAttributes,
+                    &context->RuntimeRecoveryWorkItem))) {
+                context->RuntimeRecoveryWorkItem = NULL;
+            }
+        }
     }
 
     WIFI_DEVICE_CONFIG_INIT(&wifiConfig, WDI_VERSION_LATEST,
@@ -2569,6 +2584,11 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
     NTSTATUS status;
+
+    InterlockedExchange(&context->D0ExitInProgress, 0);
+    InterlockedExchange(&context->ConsecutiveIoctlTimeouts, 0);
+    InterlockedExchange(&context->RuntimeRecoveryScheduled, 0);
+    context->RuntimeRecoveryCount = 0;
 
     if (!context->SyntheticDevice && context->InterruptPhaseEligible &&
         context->InterruptPhaseComplete && context->FirmwareStoppedByD0Exit) {
@@ -3133,6 +3153,8 @@ AppleBcmWifiStartInterruptDependentPhase(
     Context->FirmwareStoppedByD0Exit = FALSE;
     Context->InPlaceReattachPending = FALSE;
     Context->FirmwareReady = TRUE;
+    Context->RuntimeRecoveryThread = NULL;
+    InterlockedExchange(&Context->RuntimeRecoveryInProgress, 0);
     /* Close DisplayOff -> DisplayOn race: if DisplayOn arrived after line 2817
      * but before FirmwareReady became TRUE, DisplayStateCallback skipped
      * starting the poll timer. */
@@ -3141,6 +3163,159 @@ AppleBcmWifiStartInterruptDependentPhase(
         AppleBcmWifiWdiNotifyPostReattachDisconnect(Context);
     }
     return STATUS_SUCCESS;
+}
+
+static VOID
+AppleBcmWifiDelayMs(ULONG Milliseconds);
+static BOOLEAN
+AppleBcmWifiWaitForSiblingBtSettle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+
+VOID
+AppleBcmWifiScheduleRuntimeRecovery(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                    ULONG TrapAddress)
+{
+    if (Context == NULL || Context->SyntheticDevice ||
+        Context->RuntimeRecoveryWorkItem == NULL ||
+        InterlockedCompareExchange(&Context->D0ExitInProgress, 0, 0) != 0 ||
+        Context->RuntimeRecoveryCount >= 3u) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&Context->RuntimeRecoveryScheduled, 1, 0) !=
+        0) {
+        return;
+    }
+
+    WIFI_LOG(DPFLTR_WARNING_LEVEL,
+             "firmware fault detected on live adapter (trap=0x%08lx, "
+             "timeouts=%ld, recovery=%lu/3): scheduling in-place F0 cold "
+             "re-attach\n",
+             TrapAddress,
+             InterlockedCompareExchange(&Context->ConsecutiveIoctlTimeouts, 0,
+                                        0),
+             Context->RuntimeRecoveryCount + 1u);
+
+    /* Mark firmware not ready immediately so queued WDI IOCTLs fail fast
+     * instead of stacking 2-second timeouts while recovery runs. */
+    Context->FirmwareReady = FALSE;
+    Context->Hardware.FirmwareRunning = FALSE;
+    WdfWorkItemEnqueue(Context->RuntimeRecoveryWorkItem);
+}
+
+VOID
+AppleBcmWifiEvtRuntimeRecoveryWorkItem(WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(device);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    const ULONG maxAttempts = 2u;
+    ULONG attempt;
+
+    if (context == NULL || context->SyntheticDevice ||
+        InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0 ||
+        context->FirmwareStoppedByD0Exit) {
+        if (context != NULL)
+            InterlockedExchange(&context->RuntimeRecoveryScheduled, 0);
+        return;
+    }
+
+    context->RuntimeRecoveryCount++;
+    context->RuntimeRecoveryThread = PsGetCurrentThread();
+    InterlockedExchange(&context->RuntimeRecoveryInProgress, 1);
+    InterlockedExchange(&context->ConsecutiveIoctlTimeouts, 0);
+    context->InPlaceReattachPending = TRUE;
+
+    WIFI_LOG(DPFLTR_WARNING_LEVEL,
+             "runtime firmware recovery %lu/3: starting in-place F0 cold "
+             "re-attach on existing PDO\n",
+             context->RuntimeRecoveryCount);
+
+    for (attempt = 0; attempt < maxAttempts; attempt++) {
+        if (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0)
+            break;
+
+        context->ReattachAttempt = attempt + 1u;
+        context->SuppressGetVerSetFailed = (BOOLEAN)(attempt + 1u < maxAttempts);
+
+        AppleBcmWifiStopPollTimer(context);
+        AppleBcmWifiHwDrainAccessors(context);
+        AppleBcmWifiHwStop(context);
+        AppleBcmWifiHwQuiesceForRelease(
+            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
+        AppleBcmWifiDelayMs(500);
+
+        if (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0)
+            break;
+
+        (VOID)AppleBcmWifiHwReopenBarGate(context);
+        context->QuiesceSiteThisStart = 0;
+        context->PollTimerBackedOff = FALSE;
+        context->PollLastInterruptsClaimed = 0;
+        context->StartTelemetry.d0_sys_mem_edge_performed = 0u;
+        context->StartTelemetry.tcm_reedge_performed = 0u;
+
+        AppleBcmWifiReleaseDartClient(context);
+        status = AppleBcmWifiAcquireDartClient(context);
+        context->DartClientActive = NT_SUCCESS(status);
+        if (NT_SUCCESS(status))
+            status = AppleBcmWifiHwIdentify(context);
+        if (NT_SUCCESS(status))
+            status = AppleBcmWifiHwSetPassive(context);
+        if (!NT_SUCCESS(status)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "runtime firmware recovery attempt %lu/%lu prep failed "
+                     "(0x%08lx)\n",
+                     attempt + 1u, maxAttempts, status);
+            continue;
+        }
+
+        if (AppleBcmWifiWaitForSiblingBtSettle(context)) {
+            status = AppleBcmWifiHwSetPassive(context);
+            if (!NT_SUCCESS(status)) {
+                WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                         "runtime firmware recovery post-fn1-settle "
+                         "HwSetPassive failed (0x%08lx)\n",
+                         status);
+                continue;
+            }
+        }
+
+        if (InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) != 0)
+            break;
+
+        status = AppleBcmWifiStartInterruptDependentPhase(context, TRUE);
+        if (NT_SUCCESS(status)) {
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                     "runtime firmware recovery succeeded on attempt %lu/%lu\n",
+                     attempt + 1u, maxAttempts);
+            break;
+        }
+        WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                 "runtime firmware recovery attempt %lu/%lu failed (0x%08lx)\n",
+                 attempt + 1u, maxAttempts, status);
+    }
+
+    context->SuppressGetVerSetFailed = FALSE;
+    context->ReattachAttempt = 0;
+    context->InPlaceReattachPending = FALSE;
+    context->RuntimeRecoveryThread = NULL;
+    InterlockedExchange(&context->RuntimeRecoveryInProgress, 0);
+    InterlockedExchange(&context->RuntimeRecoveryScheduled, 0);
+
+    if (!NT_SUCCESS(status) &&
+        InterlockedCompareExchange(&context->D0ExitInProgress, 0, 0) == 0) {
+        AppleBcmWifiStopPollTimer(context);
+        AppleBcmWifiHwDrainAccessors(context);
+        AppleBcmWifiHwStop(context);
+        AppleBcmWifiHwQuiesceForRelease(
+            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
+        AppleBcmWifiHwCloseBarGate(context);
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                 "runtime firmware recovery exhausted %lu attempts (0x%08lx); "
+                 "requesting device restart fallback\n",
+                 maxAttempts, status);
+        WdfDeviceSetFailed(device, WdfDeviceFailedAttemptRestart);
+    }
 }
 
 static VOID
@@ -3448,6 +3623,15 @@ AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
              (ULONG)context->StartTelemetry.d0_exit_pnp_state,
              (ULONG)context->StartTelemetry.d0_exit_power_policy_state);
 
+    if (!context->SyntheticDevice &&
+        TargetState != WdfPowerDevicePrepareForHibernation) {
+        InterlockedExchange(&context->D0ExitInProgress, 1);
+        if ((plan & APPLE_BCM_WIFI_D0_EXIT_DRAIN) != 0)
+            InterlockedExchange(&context->HwClosing, 1);
+        if (context->RuntimeRecoveryWorkItem != NULL)
+            WdfWorkItemFlush(context->RuntimeRecoveryWorkItem);
+    }
+
     if ((plan & APPLE_BCM_WIFI_D0_EXIT_STOP_POLL) != 0) {
         AppleBcmWifiStopPollTimer(context);
         steps |= APPLE_BCM_WIFI_D0_EXIT_STOP_POLL;
@@ -3530,7 +3714,14 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
     }
 
     if (!context->SyntheticDevice) {
-        BOOLEAN gateClosed = AppleBcmWifiHwBarGateIsClosed(context);
+        BOOLEAN gateClosed;
+
+        InterlockedExchange(&context->D0ExitInProgress, 1);
+        InterlockedExchange(&context->HwClosing, 1);
+        if (context->RuntimeRecoveryWorkItem != NULL)
+            WdfWorkItemFlush(context->RuntimeRecoveryWorkItem);
+
+        gateClosed = AppleBcmWifiHwBarGateIsClosed(context);
 
         /*
          * The poll timer first: its callback touches the rings and (on the
@@ -4000,24 +4191,20 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
              g_AppleBcmWifiDiag.WifiCxPortId);
 
     /*
-     * Declare media-change and WiFiCx wake capabilities before starting the
-     * adapter -- the reference IHV driver's AdapterStart (WiFiCx sample
-     * adapter.cpp) does exactly this, between WifiAdapterInitialize and
-     * NetAdapterStart, and we were the only one skipping it. MediaConnect/
-     * MediaDisconnect declare that this adapter reports media connect/
-     * disconnect transitions; without the declaration NetAdapterCx/WiFiCx may
-     * decline to surface the WDI-driven media-connect at all (a candidate for
-     * why the medium never latched despite a well-formed LINK_STATE_CHANGE).
-     * Both structures are zero-initialized by their _INIT macros, so this is
-     * additive and cannot regress the paths that already work.
+     * Register zero-initialized media-change and WiFiCx wake capabilities
+     * before NetAdapterStart, matching the reference IHV startup order while
+     * explicitly advertising NO D3 PME# wake support. MediaConnect and
+     * MediaDisconnect here are NetAdapterCx D3 wake-arming bits (not runtime
+     * link-state reporting): D0Exit SSRESETs function 0, so arming PME across
+     * Modern Standby -> Hibernate leaves sticky PMCSR.PME_Status=1
+     * (0x0000c008) on S4 resume and triggers BCM4388 PCIe2 Error Attention /
+     * TRAP 4.
      */
     {
         NET_ADAPTER_WAKE_MEDIA_CHANGE_CAPABILITIES wakeMediaCaps;
         WIFI_ADAPTER_WAKE_CAPABILITIES wakeCaps;
 
         NET_ADAPTER_WAKE_MEDIA_CHANGE_CAPABILITIES_INIT(&wakeMediaCaps);
-        wakeMediaCaps.MediaConnect = TRUE;
-        wakeMediaCaps.MediaDisconnect = TRUE;
         NetAdapterWakeSetMediaChangeCapabilities(adapter, &wakeMediaCaps);
 
         WIFI_ADAPTER_WAKE_CAPABILITIES_INIT(&wakeCaps);
@@ -5120,6 +5307,23 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     /* v61: proof the OS is polling this queue at all. */
     context->StartTelemetry.dp_tx_advance_calls++;
 
+    if (InterlockedCompareExchange(&context->RuntimeRecoveryInProgress, 0, 0) !=
+            0 ||
+        !context->FirmwareReady || !AppleBcmWifiHwAccessBegin(context)) {
+        for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
+             index = NetRingIncrementIndex(packetRing, index)) {
+            NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
+            if (packet->Ignore == 0)
+                InterlockedIncrement(&context->TxDropped);
+        }
+        InterlockedExchange(&context->TxBackpressured, 0);
+        packetRing->BeginIndex = packetRing->EndIndex;
+        packetRing->NextIndex = packetRing->EndIndex;
+        fragmentRing->BeginIndex = fragmentRing->EndIndex;
+        fragmentRing->NextIndex = fragmentRing->EndIndex;
+        return;
+    }
+
     for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
          index = NetRingIncrementIndex(packetRing, index)) {
         NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
@@ -5149,6 +5353,8 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
 
     if (batchSubmitted != 0)
         AppleBcmWifiHwRingDoorbell(context);
+
+    AppleBcmWifiHwAccessEnd(context);
 
     if (backpressured) {
         packetRing->BeginIndex = index;

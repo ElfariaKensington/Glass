@@ -9863,6 +9863,12 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
 {
     NTSTATUS status;
 
+    if (InterlockedCompareExchange(&Context->RuntimeRecoveryInProgress, 0, 0) !=
+            0 &&
+        PsGetCurrentThread() != Context->RuntimeRecoveryThread) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
     if (!AppleBcmWifiHwAccessBegin(Context)) {
         HW_LOG(DPFLTR_WARNING_LEVEL,
                "command %u refused: the device is leaving D0 (D0Exit has "
@@ -10154,7 +10160,9 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             ULONG pwrCtl = 0xffffffffu;
             ULONG mbInt = 0xffffffffu;
             ULONG mbMask = 0xffffffffu;
-            char hdr[448];
+            ULONG trapAddr = 0u;
+            ULONG consecTimeouts;
+            char hdr[480];
 
             (VOID)AppleBcmWifiConfigRead32(
                 Context, APPLE_BCM_WIFI_PCI_CFG_COMMAND_STATUS, &cmdSts);
@@ -10176,6 +10184,11 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             (VOID)Pcie2Read32(Context, APPLE_BCM_WIFI_PCIE2_PWR_CTL, &pwrCtl);
             (VOID)Pcie2Read32(Context, hw->Reg.MailboxInt, &mbInt);
             (VOID)Pcie2Read32(Context, hw->Reg.MailboxMask, &mbMask);
+            if (hw->SharedAddress != 0u) {
+                (VOID)TcmRead32(Context, hw->SharedAddress + 4u, &trapAddr);
+            }
+            consecTimeouts = (ULONG)InterlockedIncrement(
+                &Context->ConsecutiveIoctlTimeouts);
             hdr[0] = '\0';
             (VOID)RtlStringCbPrintfA(
                 hdr, sizeof(hdr),
@@ -10183,7 +10196,7 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "d2h_w=%lu cmdsts=0x%08lx pmcsr=0x%08lx subsys=0x%08lx "
                 "clk=0x%08lx pwr=0x%08lx devctl=0x%08lx linkctl=0x%08lx "
                 "devctl2=0x%08lx mbint=0x%08lx mbmask=0x%08lx "
-                "irq=%ld spur=%ld dpc=%ld reattach=%u try=%lu\n",
+                "irq=%ld spur=%ld dpc=%ld reattach=%u try=%lu trap=0x%08lx\n",
                 (ULONG)Context->StartTelemetry.start_generation,
                 (UINT)Command, (UINT)hw->NextTransactionId, waited,
                 (ULONG)Context->StartTelemetry.h2d_ctl_dev_ridx_at_timeout,
@@ -10192,12 +10205,20 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 cmdSts, pmcsr, subsys, clkCtl, pwrCtl, devCtl, linkCtl, devCtl2,
                 mbInt, mbMask, hw->InterruptsClaimed, hw->InterruptsSpurious,
                 hw->DpcRuns, Context->InPlaceReattachPending ? 1u : 0u,
-                Context->ReattachAttempt);
+                Context->ReattachAttempt, trapAddr);
             AppleBcmWifiDumpFirmwareConsoleEx(Context, hdr);
+            if (!Context->SyntheticDevice && Context->FirmwareReady &&
+                !Context->InPlaceReattachPending &&
+                !AppleBcmWifiHwClosing(Context) &&
+                (trapAddr != 0u || consecTimeouts >= 2u)) {
+                AppleBcmWifiScheduleRuntimeRecovery(Context, trapAddr);
+            }
         }
         status = STATUS_IO_TIMEOUT;
         goto Exit;
     }
+
+    InterlockedExchange(&Context->ConsecutiveIoctlTimeouts, 0);
 
     if (ResponseLength != NULL)
         *ResponseLength = hw->IoctlResponseLength;
@@ -11145,6 +11166,10 @@ AppleBcmWifiHwCreateTxFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 {
     NTSTATUS status;
 
+    if (InterlockedCompareExchange(&Context->RuntimeRecoveryInProgress, 0, 0) !=
+            0 &&
+        PsGetCurrentThread() != Context->RuntimeRecoveryThread)
+        return STATUS_DEVICE_NOT_READY;
     if (!AppleBcmWifiHwAccessBegin(Context))
         return STATUS_POWER_STATE_INVALID;
     status = AppleBcmWifiHwCreateTxFlowRingHeld(Context, SourceAddress,
@@ -11310,7 +11335,10 @@ AppleBcmWifiHwTeardownUnicastFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     APPLE_BCM_WIFI_FLOWRING_DELETE_REQUEST delReq;
     ULONG waited;
 
-    if (Context == NULL)
+    if (Context == NULL ||
+        (InterlockedCompareExchange(&Context->RuntimeRecoveryInProgress, 0,
+                                    0) != 0 &&
+         PsGetCurrentThread() != Context->RuntimeRecoveryThread))
         return;
     hw = &Context->Hardware;
 
@@ -11368,11 +11396,17 @@ VOID
 AppleBcmWifiHwConfigureConnectedLink(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                      const UCHAR Bssid[6])
 {
-    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    PAPPLE_BCM_WIFI_HARDWARE hw;
     uint32_t pmOff = 0u;
     BOOLEAN bssidValid = FALSE;
     ULONG i;
 
+    if (Context == NULL ||
+        (InterlockedCompareExchange(&Context->RuntimeRecoveryInProgress, 0,
+                                    0) != 0 &&
+         PsGetCurrentThread() != Context->RuntimeRecoveryThread))
+        return;
+    hw = &Context->Hardware;
     if (KeGetCurrentIrql() > PASSIVE_LEVEL || !hw->HostReady ||
         !hw->FirmwareRunning)
         return;

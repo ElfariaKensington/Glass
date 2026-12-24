@@ -6383,7 +6383,13 @@ AppleBcmBtColdReattachInPlace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 
     AppleBcmBtStallMs(50);
 
-    status = AppleBcmBtProgramConfigWindows(Context);
+    if (AppleBcmBtReadVendorWindowMask(Context) ==
+        APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
+        Context->VendorWindowsProgrammed = TRUE;
+        status = STATUS_SUCCESS;
+    } else {
+        status = AppleBcmBtProgramConfigWindows(Context);
+    }
     if (!NT_SUCCESS(status)) {
         AppleBcmBtReleaseDartResources(Context);
         BT_LOG(DPFLTR_ERROR_LEVEL,
