@@ -445,8 +445,9 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG BindsDroppedRefused;
     /* Boot 2, item 18 (interlocked): the routine churn records seen, by kind
      * (AgxwG17rChurnCount): CREATE_PROCESS's PENDING reservation entry and
-     * its OK, CREATE_DEVICE's OK, DESTROY_DEVICE's OK. */
-    volatile LONG ChurnCounts[5];
+     * its OK, CREATE_DEVICE's OK, DESTROY_DEVICE's OK, SET_ROOT's OK, and
+     * NOTIFY's routine A8 FENCE_HELD hold. */
+    volatile LONG ChurnCounts[6];
     /* Boot 2, L8 (DeviceLock): a published job's trace was opened or scheduled
      * in this session; the refused opens' traces kept from replacing it. */
     BOOLEAN PublishedJobSeen;
@@ -494,6 +495,9 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG ContainedLastSite;
     /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
     KEVENT WorkRetiredEvent;
+    /* Event-driven wake set by G17 IRQ DPC when a hardware report arrives, so
+     * completion-worker inline fence drains never busy-spin or sleep a full tick. */
+    KEVENT IrqProgressEvent;
     /* Live G17 per-submit performance telemetry (persisted in driver key). */
     ULONG TaInlineMaxUs;     /* AgxwTaInlineUs (default 80 when PendingCount == 0) */
     ULONG TaThreadPollMaxUs; /* AgxwTaPollMaxUs (default 300, max 10000) */
@@ -1040,6 +1044,9 @@ static volatile LONG *AgxwG17rChurnCount(AGXW_G17R_STATE *St, USHORT Ddi, USHORT
     if (Ddi == AGXW_G17_DDI_CREATE_PROCESS && Reason == AGXW_G17_REASON_RESERVATION &&
         Status == STATUS_PENDING)
         return &St->ChurnCounts[0];
+    if (Ddi == AGXW_G17_DDI_NOTIFY && Reason == AGXW_G17_REASON_FENCE_REFUSED &&
+        Status == AGXW_G17_FENCE_HELD)
+        return &St->ChurnCounts[5];
     if (Reason != AGXW_G17_REASON_OK)
         return NULL;
     return Ddi == AGXW_G17_DDI_CREATE_PROCESS   ? &St->ChurnCounts[1]
@@ -1093,6 +1100,7 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
          * background writer so CriticalWorkQueue never stalls in the hive. */
         const BOOLEAN routine_ok =
             Reason == AGXW_G17_REASON_OK ||
+            (Reason == AGXW_G17_REASON_FENCE_REFUSED && Status == AGXW_G17_FENCE_HELD) ||
             (NT_SUCCESS(Status) &&
              (Reason == AGXW_G17_REASON_REASSERTED ||
               Reason == AGXW_G17_REASON_RESERVATION ||
@@ -1102,6 +1110,8 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
               Reason == AGXW_G17_REASON_SCRUB ||
               Reason == AGXW_G17_REASON_BINDING ||
               Reason == AGXW_G17_REASON_SINGLE_PAGE ||
+              Reason == AGXW_G17_REASON_PARTIAL_LEAF ||
+              Reason == AGXW_G17_REASON_DRIVER_RANGE_SKIP ||
               Reason == AGXW_G17_REASON_TIB ||
               Reason == AGXW_G17_REASON_PRESENT_PACKET));
         if (!routine_ok)
@@ -2567,6 +2577,8 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         if (coolTimer != NULL)
             (VOID)ExDeleteTimer(coolTimer, TRUE, TRUE, NULL);
         (VOID)KeSetEvent(&st->ThermalCoolEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeSetEvent(&st->IrqProgressEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeSetEvent(&st->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -4421,6 +4433,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     }
     KeInitializeSpinLock(&st->JournalLock);
     KeInitializeEvent(&st->WorkRetiredEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&st->IrqProgressEvent, NotificationEvent, FALSE);
     agxw_g17_ddi_journal_init(&st->Journal);
     st->Journal.root_bits = bits;
     /* P5: AgxwRefusalCount = 0 at the start's flush; a record beside a
@@ -5783,6 +5796,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     (VOID)InterlockedExchange(&St->FastPollNeeded, 0);
     AgxwG17rSyncHeadNotifyLocked(St);
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
+    (VOID)KeSetEvent(&St->IrqProgressEvent, IO_NO_INCREMENT, FALSE);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         for (ULONG k = 0; k < AGXW_G17R_MAX_INFLIGHT; k++)
@@ -8018,6 +8032,109 @@ VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
         (VOID)KeWaitForSingleObject(&st->WorkRetiredEvent, Executive, KernelMode, FALSE, &due);
     else
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderNotifyIrqProgress(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st != NULL)
+        (VOID)KeSetEvent(&st->IrqProgressEvent, IO_NO_INCREMENT, FALSE);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderWaitFenceClear(PAGXW_ADAPTER Adapter, UINT Fence, ULONGLONG Deadline100ns)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    /* Lockless fast path when no older G17 fence is held (records A8 hold once). */
+    if (!AgxwG17RenderHoldsFence(Adapter, Fence))
+        return;
+
+    while (!Adapter->Stopping && Adapter->Started &&
+           InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+    {
+        uint64_t snapshot =
+            (uint64_t)InterlockedCompareExchange64(&st->FenceSnapshot, 0, 0);
+        if (!agxw_vm_g17_fence_holds(snapshot, (uint32_t)Fence))
+            break;
+        if (KeQueryInterruptTime() >= Deadline100ns)
+            break;
+
+        if (AgxwCompletionIsCurrentWorker(Adapter))
+        {
+            /* Running on CompletionThread / HardwareCompletionPollWorker (e.g.
+             * PreemptHeldSubmitList replay): sleeping for WorkRetiredEvent
+             * would self-deadlock until Deadline100ns because this thread is
+             * the sole servicer of G17 completions. Service directly here and
+             * wake immediately on IrqProgressEvent when the GPU IRQ arrives. */
+            AgxwG17RenderService(Adapter);
+            snapshot = (uint64_t)InterlockedCompareExchange64(&st->FenceSnapshot, 0, 0);
+            if (!agxw_vm_g17_fence_holds(snapshot, (uint32_t)Fence))
+                break;
+            if (Adapter->Stopping || !Adapter->Started ||
+                InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
+                KeQueryInterruptTime() >= Deadline100ns)
+                break;
+            if (AgxwG17RenderHasTaWatch(Adapter))
+            {
+                ULONG taUs = 0u;
+                while (taUs < 200u)
+                {
+                    if (Adapter->Stopping || !Adapter->Started ||
+                        AgxwG17IrqRingHasPending(Adapter) ||
+                        !AgxwG17RenderHasTaWatch(Adapter) ||
+                        AgxwG17RenderPeekTaReady(Adapter))
+                        break;
+                    KeStallExecutionProcessor(10u);
+                    taUs += 10u;
+                }
+                if (AgxwG17IrqRingHasPending(Adapter) ||
+                    AgxwG17RenderPeekTaReady(Adapter))
+                    continue;
+            }
+            (VOID)KeClearEvent(&st->IrqProgressEvent);
+            KeMemoryBarrier();
+            if (AgxwG17IrqRingHasPending(Adapter) ||
+                (st->Boot != NULL && agxw_g17_boot_reports_need_wake(st->Boot)))
+                continue;
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = (AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
+                                AgxwG17RenderNeedsFastPoll(Adapter))
+                                   ? -2500ll
+                                   : -10000ll;
+                (VOID)KeWaitForSingleObject(
+                    &st->IrqProgressEvent, Executive, KernelMode, FALSE, &due);
+            }
+        }
+        else
+        {
+            BOOLEAN stillHeld;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            snapshot = (uint64_t)InterlockedCompareExchange64(&st->FenceSnapshot, 0, 0);
+            stillHeld = agxw_vm_g17_fence_holds(snapshot, (uint32_t)Fence) ? TRUE : FALSE;
+            if (stillHeld)
+                AgxwG17RenderPrepareIdleWaitLocked(Adapter);
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            if (!stillHeld)
+                break;
+            if (AgxwG17IrqRingHasPending(Adapter) ||
+                AgxwG17RenderNeedsFastPoll(Adapter) ||
+                AgxwG17RenderNeedsTimerFastPoll(Adapter))
+                (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
+            else if (InterlockedCompareExchange(
+                         &Adapter->HardwareCompletionPollTimerArmed, 0, 0) == 0)
+                (VOID)AgxwCompletionArmPoll(Adapter);
+            AgxwG17RenderWaitIdleEvent(Adapter, -10000ll);
+        }
+    }
 }
 
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
@@ -10777,6 +10894,7 @@ static BOOLEAN AgxwG17rNextReportableLocked(AGXW_G17R_STATE *St,
         {
             (VOID)agxw_vm_g17_fence_pop(&St->Fences, HeadOut->fence);
             AgxwG17rSyncOutstanding(St);
+            (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
             if (PoppedOut != NULL)
                 *PoppedOut = TRUE;
             if (report == AGXW_VM_G17_REPORT_STALE)
@@ -10916,6 +11034,7 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
                 {
                     AgxwG17rSyncOutstanding(St);
                     AgxwG17rSyncHeadNotifyLocked(St);
+                    (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
                     popped = TRUE;
                     if (St->Fences.count == 0u)
                         (VOID)InterlockedExchange(&St->JournalDirty, 1); /* quiescent: background flush */
@@ -11146,6 +11265,10 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
             if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
                 (VOID)AgxwCompletionArmFastPoll(Adapter);
             else if (AgxwG17RenderNeedsFastPoll(Adapter))
+                (VOID)AgxwCompletionArmPoll(Adapter);
+            else if (AgxwG17RenderFencesOutstanding(Adapter) &&
+                     InterlockedCompareExchange(
+                         &Adapter->HardwareCompletionPollTimerArmed, 0, 0) == 0)
                 (VOID)AgxwCompletionArmPoll(Adapter);
         }
     }

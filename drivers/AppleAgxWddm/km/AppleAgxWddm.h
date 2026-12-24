@@ -4458,6 +4458,9 @@ typedef struct _AGXW_ADAPTER {
      * COPY_PAGE_TABLE_ENTRIES direct-WB mark propagation (appended at tail so
      * all earlier crash-forensics offsets remain frozen). */
     uint64_t PagingStagingDirectWbMarks[AGXW_DIRECT_WB_MARK_WORDS];
+    /* Current PKTHREAD running AgxwCompletionHardwarePollExecutePass (NULL
+     * when idle); lets waits detect self-execution on the completion worker. */
+    volatile PVOID HardwareCompletionPollOwnerThread;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5806,6 +5809,9 @@ VOID AgxwG17RenderDestroyProcessLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HAND
 /* Event-driven idle wait for BuildPagingBuffer walked waits (avoids 10 ms blind sleep). */
 VOID AgxwG17RenderPrepareIdleWaitLocked(_In_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderWaitIdleEvent(_In_ PAGXW_ADAPTER Adapter, _In_ LONGLONG Timeout100ns);
+VOID AgxwG17RenderNotifyIrqProgress(_In_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderWaitFenceClear(_In_ PAGXW_ADAPTER Adapter, _In_ UINT Fence,
+                                 _In_ ULONGLONG Deadline100ns);
 /* Cumulative shadow-page leases and live shadow bindings (0 outside G17). */
 VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
@@ -5814,6 +5820,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionIsCurrentWorker(_In_ PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,

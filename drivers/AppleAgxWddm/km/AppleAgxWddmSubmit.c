@@ -744,14 +744,13 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
                 NTSTATUS blt_status;
 
                 /* Drain older held G17 GPU work before CPU-reading source /
-                 * CPU-writing destination so the Blt never races GPU writes. */
-                while (AgxwG17RenderHoldsFence(Adapter,
-                                               Submit->SubmissionFenceId)) {
-                    if (Adapter->Stopping || !Adapter->Started ||
-                        KeQueryInterruptTime() >= wait_deadline)
-                        break;
-                    AgxwG17RenderWaitIdleEvent(Adapter, -10000ll);
-                }
+                 * CPU-writing destination so the Blt never races GPU writes.
+                 * Use AgxwG17RenderWaitFenceClear so replay on CompletionThread
+                 * (via PreemptHeldSubmitList) services G17 directly instead of
+                 * self-deadlocking for 2 s, and off-worker callers sleep on
+                 * WorkRetiredEvent instead of busy-spinning. */
+                AgxwG17RenderWaitFenceClear(
+                    Adapter, Submit->SubmissionFenceId, wait_deadline);
 
                 blt_status = AgxwExecuteUserBltPresent(
                     Adapter, kmd_proc, vm_id, blt_record);

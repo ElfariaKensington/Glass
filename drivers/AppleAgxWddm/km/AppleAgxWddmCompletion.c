@@ -1455,8 +1455,20 @@ static VOID AgxwCompletionG17WakeDpc(
     if (adapter == NULL || adapter->Stopping || adapter->PnpRetainedStop ||
         !adapter->Started)
         return;
-    if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqRingHasPending(adapter))
+    if (AgxwUsesAgx3Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
+        AgxwG17RenderNotifyIrqProgress(adapter);
         (void)AgxwCompletionWakeFromG17Irq(adapter);
+    }
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionIsCurrentWorker(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    return InterlockedCompareExchangePointer(
+               &Adapter->HardwareCompletionPollOwnerThread, NULL, NULL) ==
+           (PVOID)KeGetCurrentThread();
 }
 
 _Use_decl_annotations_
@@ -1836,6 +1848,9 @@ static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
         &adapter->HardwareCompletionPollWorkActivePeak, active);
     (void)InterlockedIncrement(
         &adapter->HardwareCompletionPollWorkEntryCount);
+    (void)InterlockedExchangePointer(
+        &adapter->HardwareCompletionPollOwnerThread,
+        (PVOID)KeGetCurrentThread());
 
     /* NotifyInterrupt may enter dxgkrnl's interrupt synchronization only from
      * PASSIVE_LEVEL.  CPU-completed paging/present fences and preemption
@@ -1866,6 +1881,8 @@ static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
     }
     status = worker_context.Status;
 
+    (void)InterlockedExchangePointer(
+        &adapter->HardwareCompletionPollOwnerThread, NULL);
     (void)InterlockedExchange(
         &adapter->HardwareCompletionPollWorkLastStatus, (LONG)status);
     (void)InterlockedIncrement(
