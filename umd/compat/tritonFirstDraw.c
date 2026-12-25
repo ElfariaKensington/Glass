@@ -46,6 +46,7 @@ static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
 static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
+static DWORD g_fd_shared_bgra_only;      /* AgxwSharedBgraOnly, 0 if absent */
 
 /* One admission switch: the input tritonFdGateDecide() takes. */
 static struct triton_fd_dword
@@ -118,10 +119,21 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                        &g_fd_test_status, &g_fd_test_raw);
         g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
                                       &g_fd_all_status, &g_fd_all_raw);
+        size = sizeof(g_fd_shared_bgra_only);
+        if (RegGetValueW(key, NULL, L"AgxwSharedBgraOnly", RRF_RT_REG_DWORD,
+                         NULL, &g_fd_shared_bgra_only, &size) != ERROR_SUCCESS)
+            g_fd_shared_bgra_only = 0u;
         RegCloseKey(key);
     }
     g_fd_status = status;
     return TRUE;
+}
+
+int
+tritonFdSharedBgraOnly(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    return g_fd_shared_bgra_only == 1u;
 }
 
 void

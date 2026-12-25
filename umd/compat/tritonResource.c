@@ -260,6 +260,18 @@ tritonTranslateUsage(const D3D11DDIARG_CREATERESOURCE *a,
     *misc = m;
 }
 
+/* The D3DDDIFORMAT recorded in a shareable allocation's standard descriptor
+ * is the only format the opening process learns: OpenResource rebuilds the
+ * texture from it. A format missing here cannot cross a process boundary.
+ *
+ * DComp creates its surfaces MISC_SHARED in the application and DWM opens
+ * them. Besides BGRA it uses A8_UNORM surfaces as alpha masks (every
+ * ShellHost/Explorer/StartMenu device creates one at start-up), and FP16 /
+ * 10-bit surfaces for HDR/WCG content. Those used to be declined by the
+ * aliased path and silently created process-local: CreateResource succeeded,
+ * but the runtime's shared handle named no allocation, so DWM could not open
+ * the surface and drew nothing for it. Driver key AgxwSharedBgraOnly=1
+ * (REG_DWORD) restores the 32-bit-only rule. */
 static BOOL
 tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
 {
@@ -278,15 +290,33 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, uint32_t *out)
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         *out = (uint32_t)D3DDDIFMT_A8B8G8R8;
         return TRUE;
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
+    case DXGI_FORMAT_A8_UNORM:
+        if (tritonFdSharedBgraOnly())
+            return FALSE;
+        *out = (uint32_t)D3DDDIFMT_A8;
         return TRUE;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        if (tritonFdSharedBgraOnly())
+            return FALSE;
         *out = (uint32_t)D3DDDIFMT_A16B16G16R16F;
+        return TRUE;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        if (tritonFdSharedBgraOnly())
+            return FALSE;
+        *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
         return TRUE;
     default:
         return FALSE;
     }
+}
+
+/* Formats admitted to the shared path in addition to the 32-bit ones. */
+static BOOL
+tritonIsWidenedSharedFormat(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_A8_UNORM ||
+           format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+           format == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
 static DXGI_FORMAT
@@ -296,9 +326,10 @@ tritonD3dToDxgiFormat(uint32_t format)
     case D3DDDIFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
     case D3DDDIFMT_A8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DDDIFMT_A8: return DXGI_FORMAT_A8_UNORM;
+    case D3DDDIFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case D3DDDIFMT_A2B10G10R10:
     case D3DDDIFMT_A2R10G10B10: return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case D3DDDIFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -1921,6 +1952,17 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
                         (unsigned)pArgs->MiscFlags, (unsigned long)hr,
                         (unsigned)r->hKMAllocation,
                         r->IsLinearScanout ? 1u : 0u);
+        if (FAILED(hr) && hr != E_NOTIMPL && pArgs->pPrimaryDesc == NULL &&
+            tritonIsWidenedSharedFormat(pArgs->Format)) {
+            /* A newly admitted shared format that the native path could not
+             * build must not turn into a device error: keep the previous
+             * outcome, a process-local texture. */
+            tritonFdLog("shared: fmt=%u %ux%u native create failed hr=0x%08lx; "
+                        "process-local fallback",
+                        (unsigned)pArgs->Format, (unsigned)r->Width,
+                        (unsigned)r->Height, (unsigned long)hr);
+            hr = E_NOTIMPL;
+        }
         if (hr == E_NOTIMPL) {
             /* The aliased path declined this shape.  It is an optimization --
              * KMD-visible storage for scanout and cross-process sharing -- not
