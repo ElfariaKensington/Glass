@@ -3776,6 +3776,17 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             Adapter, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE,
             AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
     }
+    /* A non-primary here is a DirectFlip/independent flip of an ordinary
+     * shared allocation (AgxwDisplayAllocationIsPrimary): counted always;
+     * with AgxwScanoutPrimaryOnly=2 refused as an unscannable view. */
+    if (!AgxwDisplayAllocationIsPrimary(Adapter, View->Allocation)) {
+        (VOID)InterlockedIncrement(&Adapter->DisplayNonPrimaryScanoutCount);
+        if (InterlockedCompareExchange(
+                &Adapter->TunableScanoutPrimaryOnly, 0, 0) >= 2)
+            return AgxwDisplayGetOrMapResult(
+                Adapter, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE,
+                AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
+    }
     /* Fix (b), SF1/SF5/SF11: a standard primary is scanned only from the two
      * snapshot slots: never matched by (allocation, address) below, never
      * mapped here. */
@@ -6263,8 +6274,17 @@ static BOOLEAN AgxwMpoRectIsFullMode(
         Rect->right > Rect->left && Rect->bottom > Rect->top;
 }
 
+/* A primary (direct-scanout or standard) is the only allocation shape the
+ * display path can put in front of DCP truthfully: tight-linear BGRA whose
+ * bytes it resolves (canonical direct pages, or the snapshot slots). Any
+ * other Describable allocation -- an application's shared flip-model buffer
+ * offered for independent flip -- is optimal/twiddled and possibly lossless-
+ * compressed, and its GPU output lives in shadow pages the aperture lookup
+ * may not find; DCP would scan tile-shaped garbage and stale page contents
+ * while every capture (DWM composes for it) looks clean. */
 static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
-    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation)
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation,
+    _In_ BOOLEAN RequirePrimary)
 {
     AGXW_DISPLAY_ALLOCATION_VIEW view;
     uint32_t mode_w = 0u;
@@ -6275,9 +6295,14 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
         !AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
         return FALSE;
     }
+    /* view holds a display reference, so the allocation is live here. */
+    if (RequirePrimary &&
+        !AgxwDisplayAllocationIsPrimary(Adapter, view.Allocation)) {
+        AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
+        return FALSE;
+    }
     AgxwDisplayGetActiveMode(Adapter, &mode_w, &mode_h);
     compatible =
-        AgxwDisplayAllocationIsPrimary(Adapter, Allocation) &&
         view.Width == mode_w &&
         view.Height == mode_h &&
         (view.Format == D3DDDIFMT_A8R8G8B8 ||
@@ -6490,10 +6515,21 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport3(
     }
     if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes) ||
         !AgxwMpoAllocationIsScanoutCompatible(
-            adapter, plane->hAllocation)) {
+            adapter, plane->hAllocation, FALSE)) {
         Check->ReturnInfo.FailingPlane = 0u;
         Check->ReturnInfo.TryAgain = 0u;
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+        return STATUS_SUCCESS;
+    }
+    /* Independent flip of anything but a primary puts bytes DCP cannot read
+     * correctly on the panel (AgxwDisplayAllocationIsPrimary). Refusing makes
+     * DWM compose it instead. Reject code 7 says this gate refused. */
+    if (InterlockedCompareExchange(&adapter->TunableScanoutPrimaryOnly, 0, 0) != 0 &&
+        !AgxwMpoAllocationIsScanoutCompatible(
+            adapter, plane->hAllocation, TRUE)) {
+        Check->ReturnInfo.FailingPlane = 0u;
+        Check->ReturnInfo.TryAgain = 0u;
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 7);
         return STATUS_SUCCESS;
     }
     Check->Supported = TRUE;
@@ -6566,7 +6602,9 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
         return STATUS_INVALID_PARAMETER;
     context = plane->ppContextData[0];
     if (!AgxwMpoAllocationIsScanoutCompatible(
-            adapter, context->hAllocation))
+            adapter, context->hAllocation,
+            InterlockedCompareExchange(
+                &adapter->TunableScanoutPrimaryOnly, 0, 0) != 0))
         return STATUS_INVALID_PARAMETER;
 
     /* Reuse the one scanout mechanism this driver has.  An MPO plane names the
@@ -6806,6 +6844,13 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport2(
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
         return STATUS_SUCCESS;
     }
+    /* As in Support3: only a primary may become the plane. */
+    if (InterlockedCompareExchange(&adapter->TunableScanoutPrimaryOnly, 0, 0) != 0 &&
+        !AgxwMpoAllocationIsScanoutCompatible(
+            adapter, plane->hAllocation, TRUE)) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 7);
+        return STATUS_SUCCESS;
+    }
     Check->Supported = TRUE;
     (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
     (VOID)InterlockedIncrement(&adapter->MpoCheckSupportedCount);
@@ -6891,8 +6936,15 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport(
         return STATUS_SUCCESS;
     }
     if (!AgxwMpoAllocationIsScanoutCompatible(
-            adapter, plane->hAllocation)) {
+            adapter, plane->hAllocation, FALSE)) {
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+        return STATUS_SUCCESS;
+    }
+    /* As in Support3: only a primary may become the plane. */
+    if (InterlockedCompareExchange(&adapter->TunableScanoutPrimaryOnly, 0, 0) != 0 &&
+        !AgxwMpoAllocationIsScanoutCompatible(
+            adapter, plane->hAllocation, TRUE)) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 7);
         return STATUS_SUCCESS;
     }
     attributes = &plane->PlaneAttributes;
