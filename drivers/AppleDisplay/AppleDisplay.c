@@ -1277,7 +1277,7 @@ static VOID AppleDisplayInitializeStartTelemetry(
  * BasicDisplay/next-owner handoff must never inherit a powered-off panel or
  * a half-booted firmware epoch. Boot and SetPanelPower both republish the
  * configured inherited surface before RTKit is quiesced for release. */
-static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
+NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
     NTSTATUS Status;
@@ -1296,21 +1296,13 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
         }
     }
     if (!Device->DcpPlatform.Rtkit.IbootReady || Crashed) {
-        /* Re-read the knob for this recovery re-boot too, so the mode is
-         * never cached across a boot boundary.  The breadcrumb sink is
-         * installed as well, though at APC_LEVEL (this path holds the fast
-         * mutex) its writes skip silently -- the deadline still bounds the
-         * bring-up. */
+        /* BasicDisplay/next-owner handoff only needs the inherited framebuffer
+         * republished before RTKit quiesces. Always use the proven iBoot path
+         * at 60 Hz rather than re-entering IOMFB/A412 on recovery or teardown. */
         Device->DcpPlatform.Rtkit.DcpClientMode =
-            AppleDisplayDcpClientMode(Device);
-#if AGXW_ENABLE_IOMFB_CLIENT
-        Device->DcpPlatform.Rtkit.IomfbBreadcrumb =
-            AppleDisplayIomfbBreadcrumbSink;
-        Device->DcpPlatform.Rtkit.IomfbBreadcrumbContext = Device;
-#endif
+            APPLE_DISPLAY_DCP_CLIENT_IBOOT;
         Status = AppleDisplayRtkitPlatformBoot(
-            &Device->DcpPlatform.Rtkit,
-            AppleDisplayFixed120Enabled(Device));
+            &Device->DcpPlatform.Rtkit, FALSE);
     } else if (!Device->DcpPlatform.Rtkit.PanelPowered ||
                !Device->DcpPlatform.Rtkit.SurfacePublished) {
         Status = AppleDisplayRtkitPlatformSetPanelPower(
@@ -1376,9 +1368,15 @@ static NTSTATUS AppleDisplayPrepareFinalHandoffLocked(
 {
     BOOLEAN HandoffCommitted;
     BOOLEAN HadTakeover;
+    BOOLEAN HadIomfbClient;
+    BOOLEAN HadSurfacePublished;
     NTSTATUS Status;
 
     HadTakeover = Device->DcpTakeoverActive;
+    /* A failed A401 can already have changed firmware state before open. */
+    HadIomfbClient = Device->DcpPlatform.Rtkit.IomfbClientActive ||
+                     Device->DcpPlatform.Rtkit.IomfbClientOpen;
+    HadSurfacePublished = Device->DcpPlatform.Rtkit.SurfacePublished;
     /* ScanoutQuiesced is set by the first panel-off barrier and is not reset
      * until a new Start epoch. Combined with takeover ownership being cleared,
      * it records that a prior attempt already published the inherited surface
@@ -1399,9 +1397,19 @@ static NTSTATUS AppleDisplayPrepareFinalHandoffLocked(
         if (!NT_SUCCESS(Status))
             return Status;
     }
-    Status = AppleDisplayRestoreInheritedForHandoffLocked(Device);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (AllowFailedStartStop && !BlackInherited &&
+        !HadIomfbClient && !HadSurfacePublished &&
+        Device->DcpPlatform.Rtkit.InheritedScanoutRetained &&
+        Device->DcpPlatform.Rtkit.QuiesceComplete) {
+        /* Failed-Start quiesce already stopped firmware with the inherited
+         * scanout retained on the lit panel before IOMFB/A412 touched the
+         * display pipe. Skip the redundant recovery re-boot. */
+        asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
+    } else {
+        Status = AppleDisplayRestoreInheritedForHandoffLocked(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
     /* The inherited surface is now the physical owner. Commit that handoff
      * before the final quiesce, because the transport may stop successfully
      * and still retain DART cleanup after an invalidate failure. A retry must
@@ -2105,11 +2113,41 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             STATUS_PENDING, TRUE);
     }
     if (Device->DcpPlatform.Present) {
+        PHYSICAL_ADDRESS AdoptedPhysical;
+
+        AdoptedPhysical.QuadPart = 0;
         Status = AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
             &Device->DcpPlatform, Device->PostDisplayInfo.PhysicAddress,
             Device->FrameBufferLength, Device->PostDisplayInfo.Pitch,
-            Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height);
+            Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
+            &AdoptedPhysical);
         Device->StartTelemetry.dart_adopt_status = (int32_t)Status;
+        if (NT_SUCCESS(Status)) {
+            Device->StartTelemetry.retained_device_address =
+                Device->DcpPlatform.InheritedFramebufferDva;
+            Device->StartTelemetry.retained_mapped_length =
+                Device->DcpPlatform.InheritedFramebufferLength;
+            /* If T6000 DART discovery resolved a different physical scanout
+             * address than PostDisplayInfo.PhysicAddress, remap the CPU view
+             * to match the actual buffer DCP scans while keeping PostDisplayInfo
+             * intact for WDDM ownership release. */
+            if (AdoptedPhysical.QuadPart > 0 &&
+                AdoptedPhysical.QuadPart !=
+                    Device->PostDisplayInfo.PhysicAddress.QuadPart &&
+                Device->FrameBufferLength != 0u) {
+                VOID *RemappedVa = MmMapIoSpaceEx(
+                    AdoptedPhysical, Device->FrameBufferLength,
+                    PAGE_READWRITE | PAGE_WRITECOMBINE);
+                if (RemappedVa != NULL) {
+                    if (Device->FrameBufferVa != NULL) {
+                        MmUnmapIoSpace(Device->FrameBufferVa,
+                                       Device->FrameBufferLength);
+                    }
+                    Device->FrameBufferVa = RemappedVa;
+                    Device->FrameBuffer.base = (uint8_t *)RemappedVa;
+                }
+            }
+        }
         AppleDisplayPublishStartTelemetry(
             Device, APPLE_DISPLAY_START_STAGE_DART_ADOPT,
             STATUS_PENDING, FALSE);
@@ -2129,6 +2167,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     }
     if (Device->DcpPlatform.InheritedFramebufferReady &&
         AppleDisplayDcpTakeoverEnabled(Device)) {
+        NTSTATUS ProbeStatus = STATUS_NOT_SUPPORTED;
+        NTSTATUS FallbackStatus = STATUS_NOT_SUPPORTED;
+
         /* Read the client-mode knob fresh every StartDevice so IBOOT/IOMFB is
          * selectable per boot without reinstalling.  Default IBOOT keeps the
          * proven completion path; the boot below never touches IOMFB code
@@ -2154,7 +2195,15 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         Device->DcpTakeoverActive = TRUE;
         Status = AppleDisplayRtkitPlatformBoot(
             &Device->DcpPlatform.Rtkit, Fixed120Enabled);
+        if (NT_SUCCESS(Status) && Device->DcpPlatform.Rtkit.IomfbClientOpen) {
+            ProbeStatus = AppleDisplayProbeSwapCompletionLocked(Device);
+            Status = ProbeStatus;
+        }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagD589ProbeStatus", (ULONG)ProbeStatus, FALSE);
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagFirstTakeoverStatus", (ULONG)Status, TRUE);
         /* Bring-up outcome, durable even when a later start stage fails:
          * with the breadcrumbs above, one boot distinguishes "died at step
          * N" (BringUpFailed absent/0 and OpenStep short of 6) from "failed
@@ -2371,6 +2420,27 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         Device->StartTelemetry.dcp_takeover_status = (int32_t)Status;
         AppleDisplayWriteDiagValue(Device, L"AgxDiagTakeoverStep",
                                    AppleDisplayRtkitTakeoverStepRead(), TRUE);
+        /* The DCP client may have changed the panel even on failure.
+         * Retry once before selecting the VidPN timing. Retain both DARTs
+         * and require a physical firmware stop before reusing the FIFO. */
+        if (!NT_SUCCESS(Status) && Device->DcpPlatform.Rtkit.DcpClientMode ==
+                                       APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
+            ExAcquireFastMutex(&Device->DcpRuntimeLock);
+            FallbackStatus = AppleDisplayRtkitPlatformQuiesceFailedStart(
+                &Device->DcpPlatform.Rtkit);
+            if (NT_SUCCESS(FallbackStatus)) {
+                Device->DcpPlatform.Rtkit.DcpClientMode =
+                    APPLE_DISPLAY_DCP_CLIENT_IBOOT;
+                Fixed120Enabled = FALSE;
+                FallbackStatus = AppleDisplayRtkitPlatformBoot(
+                    &Device->DcpPlatform.Rtkit, FALSE);
+            }
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            Status = FallbackStatus;
+            Device->StartTelemetry.dcp_takeover_status = (int32_t)Status;
+        }
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagIbootFallbackStatus", (ULONG)FallbackStatus, TRUE);
         if (NT_SUCCESS(Status)) {
             TakeoverActive = TRUE;
             /* Boot can advance through several firmware stages after the
@@ -2670,6 +2740,10 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     if (TakeoverActive && Device->DcpPlatform.Rtkit.IomfbClientOpen) {
         Status = AppleDisplayAllocateCursorLocked(Device);
+        /* A clean allocation rollback needs only a software cursor. Keep
+         * uncertain DART ownership on the existing hard-failure path. */
+        if (Status == STATUS_NO_MEMORY)
+            Status = STATUS_SUCCESS;
         if (!NT_SUCCESS(Status)) {
             NTSTATUS CleanupStatus;
 
@@ -2725,7 +2799,11 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
     }
 #endif
-    AppleDisplayProbeSwapCompletion(Device);
+    if (Device->D589CompletionProven) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayQueueRingWorkerLocked(Device);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    }
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     {
@@ -6694,7 +6772,7 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
  * miniport's interrupt routine only begins forwarding to ours once IT marks
  * the display started, and that happens after our start returns. Arming any
  * earlier leaves a window where this side is ring-only and nothing is pushing:
- * measured on 0.1.732, AppleDisplayProbeSwapCompletion runs in exactly that
+ * measured on 0.1.732, AppleDisplayProbeSwapCompletionLocked runs in exactly that
  * window, starved, and the whole devnode failed with STATUS_DEVICE_NOT_READY
  * and CM_PROB_FAILED_POST_START.
  *
