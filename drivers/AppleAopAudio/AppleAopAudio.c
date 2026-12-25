@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.
+ * AppleAopAudio -- internal PDM microphone array.
  *
  * KMDF + ACX driver for ACPI\NTAS0081.  See AppleAopAudio.h for the posture and
  * README.md for what is verified, what is assumed, and what has never run.
@@ -90,13 +90,31 @@ static VOID AppleAopFillPdmReport(PNTASI_AOP_ADAPTER Adapter,
 
 /* ------------------------------------------------------------ resources -- */
 
+/* J316s IODeviceMemory ranges, ordered as in J316sBoardPkg/AcpiTables/AOPA.asl.
+ * The Asahi T6000 AOP and ADMAC bindings use only the primary DART bank.
+ * Validate the auxiliary bank's reservation without mapping its registers.
+ */
+static const struct {
+    ULONGLONG Base;
+    ULONG Length;
+} AppleAopJ316sResources[] = {
+    { 0x293400000ull, 0x6c000u },
+    { 0x493c00000ull, 0x250000u },
+    { 0x293808000ull, 0x4000u },
+    { 0x293980000ull, 0x34000u },
+    { 0x29380c000ull, 0x4000u } /* NTASI_AOP_RES_DART_AUX */
+};
+C_ASSERT(RTL_NUMBER_OF(AppleAopJ316sResources) == NTASI_AOP_RES_MAX);
+
 static NTSTATUS AppleAopMapResources(PNTASI_AOP_ADAPTER Adapter,
                                      WDFCMRESLIST ResourcesTranslated)
 {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR memory[NTASI_AOP_RES_MAX];
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
     ULONG memIndex = 0;
     ULONG i;
 
+    Adapter->IsT6000 = FALSE;
     for (i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -106,40 +124,55 @@ static NTSTATUS AppleAopMapResources(PNTASI_AOP_ADAPTER Adapter,
         if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
             continue;
         if (memIndex >= NTASI_AOP_RES_MAX)
-            break;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-        Adapter->Mapped[memIndex] =
-            MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
-                           PAGE_NOCACHE | PAGE_READWRITE);
-        if (Adapter->Mapped[memIndex] == NULL)
-            return STATUS_INSUFFICIENT_RESOURCES;
-
-        Adapter->MappedLength[memIndex] = desc->u.Memory.Length;
-        memIndex++;
+        memory[memIndex++] = desc;
     }
 
-    Adapter->ResourceCount = memIndex;
-
-    /*
-     * The _CRS order is a contract with
-     * integration/hardware/m2-pro/aop-audio/AOPA.asl.  A short list means the
-     * SSDT and the driver disagree; guessing which window is missing would be
-     * worse than refusing to start.
-     */
+    /* Select the J316s MMIO layout by its ASC base. Validate the whole
+     * ordered resource set before touching any of its registers. */
     if (memIndex < NTASI_AOP_RES_REQUIRED)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    /*
-     * The SRAM window must be big enough for the bootargs pointer pair to mean
-     * anything.  A truncated window is a mis-sized _CRS, not a hardware fault,
-     * and writing into it would be writing somewhere unknown.
-     */
-    if (Adapter->MappedLength[NTASI_AOP_RES_SRAM] <= NTASI_AOP_BOOTARGS_PTR_SIZE)
+    Adapter->IsT6000 =
+        (ULONGLONG)memory[NTASI_AOP_RES_ASC]->u.Memory.Start.QuadPart ==
+        AppleAopJ316sResources[NTASI_AOP_RES_ASC].Base;
+    if (Adapter->IsT6000) {
+        if (memIndex != RTL_NUMBER_OF(AppleAopJ316sResources))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (i = 0; i < memIndex; i++) {
+            if (memory[i]->Type != CmResourceTypeMemory ||
+                (ULONGLONG)memory[i]->u.Memory.Start.QuadPart !=
+                    AppleAopJ316sResources[i].Base ||
+                memory[i]->u.Memory.Length != AppleAopJ316sResources[i].Length)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    } else if (memIndex != NTASI_AOP_RES_REQUIRED ||
+               memory[NTASI_AOP_RES_ASC]->u.Memory.Start.QuadPart != 0x2a6400000ll) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (Adapter->MappedLength[NTASI_AOP_RES_ASC] <
-        NTASI_AOP_MBOX_OFFSET + NTASI_AOP_ASC_MMIO_SIZE)
+    }
+
+    if (memory[NTASI_AOP_RES_SRAM]->u.Memory.Length <
+            NTASI_AOP_BOOTARGS_PTR_SIZE + sizeof(ULONG) ||
+        memory[NTASI_AOP_RES_ASC]->u.Memory.Length <
+            NTASI_AOP_MBOX_OFFSET + NTASI_AOP_ASC_MMIO_SIZE ||
+        memory[NTASI_AOP_RES_DART]->u.Memory.Length < 0x4000u ||
+        memory[NTASI_AOP_RES_ADMAC]->u.Memory.Length < 0x34000u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
+    for (i = 0; i < NTASI_AOP_RES_REQUIRED; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = memory[i];
+
+        Adapter->Mapped[i] =
+            MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
+                           PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[i] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        Adapter->MappedLength[i] = desc->u.Memory.Length;
+    }
+
+    Adapter->ResourceCount = memIndex;
     return STATUS_SUCCESS;
 }
 
@@ -159,44 +192,30 @@ static VOID AppleAopUnmapResources(PNTASI_AOP_ADAPTER Adapter)
 }
 
 /*
- * The boot policy.  AUTO is the default and is what the shipped INF writes.
- * The other three exist so a hardware session can pin the behaviour without a
- * rebuild:
- *   1 FORCE_ATTACH  never write CPU_CONTROL or the bootargs
- *   2 FORCE_COLD    always patch and start, even if CPU_RUN is already set
- *   3 PROBE_ONLY    take the five measurements and stop
+ * J316s defaults to AUTO after the distinct _CRS profile is validated.
+ * Its override is independent of the INF's legacy J414s probe policy.
  */
 static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
 {
     WDFKEY key = NULL;
     ULONG value = 0;
     DECLARE_CONST_UNICODE_STRING(name, L"BootPolicy");
+    DECLARE_CONST_UNICODE_STRING(j316sName, L"J316sBootPolicy");
     NTSTATUS status;
 
     Adapter->BootPolicy = NTASI_AOP_BOOT_POLICY_AUTO;
 
     status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                       WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return;
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryQueryULong(key, Adapter->IsT6000 ? &j316sName : &name, &value);
+        if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
+            Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
+        WdfRegistryClose(key);
+    }
 
-    status = WdfRegistryQueryULong(key, &name, &value);
-    if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
-        Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
-
-    /*
-     * Mirror the effective policy into the telemetry block HERE, next to the
-     * bit that vouches for it.  AppleAopProbeBoot also writes this field, but
-     * it does not run on every path (a boot that dies in MAP_RESOURCES never
-     * reaches it) -- so setting the sampled bit here while leaving the value to
-     * ProbeBoot would vouch for a zero that means AUTO by default rather than
-     * by measurement.  A missing registry value legitimately means AUTO, and
-     * that is what is recorded.
-     */
     Adapter->Telemetry.BootPolicy = (ULONG)Adapter->BootPolicy;
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOT_POLICY;
-
-    WdfRegistryClose(key);
 }
 
 /* --------------------------------------------- persistent start evidence -- */
@@ -268,6 +287,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
                                     WDFCMRESLIST ResourcesTranslated)
 {
     PNTASI_AOP_ADAPTER adapter = AppleAopGetContext(Device);
+    NTSTATUS dartStatus;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
@@ -305,17 +325,17 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     }
 
     adapter->Mailbox = (PUCHAR)adapter->Mapped[NTASI_AOP_RES_ASC] + NTASI_AOP_MBOX_OFFSET;
+    AppleAopReadBootPolicy(adapter, Device);
 
     /*
-     * Inspect aop_dart FIRST and unconditionally, because its answer is worth a
-     * boot on its own and does not depend on the coprocessor coming up.  A
-     * translating DART is not fatal here: the AOP still gets brought up, the
-     * capture path just never arms.
+     * AFK begins DMA during its own handshake, before ADMAC starts. Keep
+     * the devnode available for boot telemetry if either DART stream lacks
+     * the physical addressing required by this driver.
      */
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_DART_INSPECT);
-    (VOID)AppleAopDartInspect(adapter);
+    dartStatus = AppleAopDartInspect(adapter);
 
-    if (adapter->BootPolicy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
+    if (adapter->BootPolicy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY || !NT_SUCCESS(dartStatus)) {
         /*
          * Measure and stop.  This is the mode that answers "was the AOP already
          * running?" with certainty and without writing a single register.
@@ -387,7 +407,7 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
         return STATUS_SUCCESS;
     }
 
-    if (adapter->HardwareReady) {
+    if (adapter->AscReady) {
         AppleAopTearDown(adapter);
         adapter->HardwareReady = FALSE;
     }

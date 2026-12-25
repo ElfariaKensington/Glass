@@ -215,6 +215,11 @@ struct ntasi_mca_render_desc {
 };
 
 extern const struct ntasi_mca_render_desc ntasi_mca_j414s_render;
+extern const struct ntasi_mca_render_desc ntasi_mca_j316s_headphone_render;
+
+/* Only the immutable J316s jack descriptor may consume this token. */
+int ntasi_mca_render_authorise_headphones(bool amp_shutdown_confirmed,
+                                           struct ntasi_mca_render_auth *out);
 
 /* The TX SERDES unit offset within the cluster. */
 uint32_t ntasi_mca_render_serdes_offset(const struct ntasi_mca_render_desc *d);
@@ -433,16 +438,13 @@ enum ntasi_mca_render_packet_verdict {
  * `current_packet` is the packet being rendered now; `packet_count` is how
  * many packets the WaveRT buffer holds.
  *
- * The "currently transferring" half of the late test is suppressed while
- * current_packet is 0, and that is not an off-by-one: the OS pre-rolls packet
- * 0 before the stream runs, so treating equality as late unconditionally would
- * report a glitch on the first packet of every stream.  The case given up is a
- * client that rewrites packet 0 while packet 0 is playing.
+ * Equality is valid until the first byte transfers. The sequence number
+ * alone cannot distinguish pre-roll, a refill boundary and a late write.
  */
 int ntasi_mca_render_packet_verdict(uint32_t current_packet,
                                     uint32_t packet_count,
                                     bool eos_already_seen, uint32_t packet,
-                                    uint32_t flags);
+                                    uint32_t flags, bool current_started);
 
 /* ------------------------------------------------------------------------ */
 /*  Format                                                                  */

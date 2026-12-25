@@ -82,7 +82,9 @@ AddReg = AppleAopAudio_Service_AddReg
 ; Operating DVC stays permanently hard-clamped >= 40 (-20.0 dB) with 800 Hz tweeter HPF and thermal supervisor.
 HKR, Parameters, SpeakerAudible, %REG_DWORD%, 1
 
-; BootPolicy selects how the driver treats the AOP coprocessor's state:
+; BootPolicy selects how the legacy J414s path treats the AOP coprocessor's state.
+; The validated J316s layout uses J316sBootPolicy and defaults to AUTO after
+; checking both DART streams. The policy values are the same for both boards:
 ;   0 AUTO          read CPU_CONTROL and decide (default)
 ;   1 FORCE_ATTACH  never write CPU_CONTROL or the bootargs
 ;   2 FORCE_COLD    always patch the bootargs and set CPU_RUN
