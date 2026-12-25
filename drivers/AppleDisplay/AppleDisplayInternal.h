@@ -125,6 +125,7 @@ VOID AppleDisplayBrightnessMarkPendingLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayBrightnessRecordAcceptedLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+VOID AppleDisplayBrightnessRampShutdown(VOID);
 NTSTATUS AppleDisplayBrightnessApplyDesiredLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 VOID AppleDisplayRuntimeTelemetrySnapshotLocked(

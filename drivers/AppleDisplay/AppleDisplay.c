@@ -3050,6 +3050,8 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
 
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             return STATUS_INVALID_DEVICE_STATE;
+        /* The brightness ramp thread holds this device: stop it first. */
+        AppleDisplayBrightnessRampShutdown();
 #if APPLE_DISPLAY_DIRECT_SESSION
         Status = AppleDisplayDirectEmbeddedRemoveBegin(Device);
         if (!NT_SUCCESS(Status))
