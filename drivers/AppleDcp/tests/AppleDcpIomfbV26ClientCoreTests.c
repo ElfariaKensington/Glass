@@ -81,7 +81,7 @@ static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v
 static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* Index of storm results by name, filled during A401. */
-static struct cb_result *r_d121, *r_d582, *r_d000, *r_d100, *r_d206, *r_d207,
+static struct cb_result *r_d121, *r_d582, *r_d000, *r_d206, *r_d207,
     *r_d003, *r_d003null, *r_d006, *r_d114, *r_d411[8], *r_d451, *r_d201,
     *r_d201bad, *r_d454, *r_d452, *r_d452out, *r_d125, *r_d127, *r_d127again,
     *r_d128, *r_d129, *r_d130, *r_d209, *r_d408[3], *r_d414, *r_d575,
@@ -95,7 +95,7 @@ static void run_storm(void)
     memset(in, 0, sizeof(in));
     r_d582 = storm_cb("D582", in, 8, 4);
     r_d000 = storm_cb("D000", NULL, 0, 4);
-    r_d100 = storm_cb("D100", NULL, 0, 0);
+    (void)storm_cb("D100", NULL, 0, 0);
     r_d206 = storm_cb("D206", NULL, 0, 4);
     r_d207 = storm_cb("D207", NULL, 0, 4);
     memset(in, 0, 4);

@@ -347,7 +347,9 @@ int asi_dcp_dcpep_runtime_push(
     slot->input_len = input_len;
     slot->call_offset = call_offset;
     slot->deadline_us = runtime->ops.now_us(runtime->opaque);
-    if (slot->deadline_us > UINT64_MAX - ASI_DCP_DCPEP_ASYNC_TIMEOUT_US)
+    if (runtime->call_deadline_us != 0u)
+        slot->deadline_us = runtime->call_deadline_us;
+    else if (slot->deadline_us > UINT64_MAX - ASI_DCP_DCPEP_ASYNC_TIMEOUT_US)
         slot->deadline_us = UINT64_MAX;
     else
         slot->deadline_us += ASI_DCP_DCPEP_ASYNC_TIMEOUT_US;
