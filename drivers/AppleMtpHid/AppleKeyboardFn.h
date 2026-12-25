@@ -49,6 +49,8 @@
 
 typedef struct _APPLE_KBD_FN_STATE {
     uint8_t FnMode;
+    uint8_t SwapOptCmd;                         /* 0=Mac (Opt=Alt,Cmd=Win), 1=Win (Cmd=Alt,Opt=Win) */
+    uint8_t SwapFnCtrl;                         /* 0=normal (Ctrl=Ctrl,Fn=Fn), 1=Fn<->LCtrl */
     uint8_t FkeyLatch[APPLE_KBD_FN_FKEY_COUNT]; /* 0=up, 1=raw, 2=media */
     uint8_t NavLatch[APPLE_KBD_FN_NAV_COUNT];   /* 0=up, 1=raw, 2=translated */
     uint16_t LastConsumerMask;
@@ -69,6 +71,12 @@ typedef struct _APPLE_KBD_FN_OUTPUT {
 } APPLE_KBD_FN_OUTPUT;
 
 void AppleKeyboardFnReset(APPLE_KBD_FN_STATE *State, uint8_t FnMode);
+void AppleKeyboardFnSetModifierPolicy(
+    APPLE_KBD_FN_STATE *State,
+    uint8_t SwapOptCmd,
+    uint8_t SwapFnCtrl
+    );
+void AppleKeyboardFnSetMode(APPLE_KBD_FN_STATE *State, uint8_t FnMode);
 
 /* Appends the Report ID 0x53 Consumer Control TLC to a raw keyboard HID
  * descriptor.  Returns 1 on success, 0 if arguments are invalid or the buffer
