@@ -527,7 +527,7 @@ static void test_output_authorisation_still_shipped_closed(void)
 /* ----------------------------------------------------- packet arbitration -- */
 
 #define VERDICT(cur, count, eos, pkt, flags) \
-    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags))
+    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags), (cur) != 0u)
 
 static void test_packet_preroll(void)
 {
@@ -728,6 +728,34 @@ static void test_slot_levels_argument_checks(void)
     CHECK(peak[0] == 0u && energy[0] == 0u, "and it clears the outputs");
 }
 
+static void test_j316s_headphone_authorisation(void)
+{
+    struct ntasi_mca_render_auth auth;
+    ntasi_mca_render_write write;
+    struct ntasi_mca_render_desc copied = ntasi_mca_j316s_headphone_render;
+
+    CHECK(ntasi_mca_render_authorise_headphones(false, &auth) != NTASI_MCA_RENDER_OK,
+          "a missing amplifier shutdown readback cannot authorize output");
+    CHECK(ntasi_mca_render_build_port_connect(auth, &ntasi_mca_j316s_headphone_render,
+                                               &write) != NTASI_MCA_RENDER_OK,
+          "refused headphone token cannot connect jack pins");
+    CHECK(ntasi_mca_render_authorise_headphones(true, &auth) == NTASI_MCA_RENDER_OK,
+          "verified amplifier shutdown allows the headphone token");
+    CHECK(!ntasi_mca_render_auth_valid(&auth, 0), "headphone token cannot drive an amp");
+    CHECK(ntasi_mca_render_build_port_connect(auth, &ntasi_mca_j414s_render, &write) !=
+              NTASI_MCA_RENDER_OK,
+          "headphone token cannot connect speaker pins");
+    CHECK(ntasi_mca_render_build_port_connect(auth, &copied, &write) != NTASI_MCA_RENDER_OK,
+          "headphone token requires the immutable board descriptor");
+    CHECK(ntasi_mca_render_build_port_connect(auth, &ntasi_mca_j316s_headphone_render,
+                                               &write) == NTASI_MCA_RENDER_OK,
+          "headphone token connects the codec pins");
+    CHECK(ntasi_mca_j316s_headphone_render.cluster == 2u &&
+              ntasi_mca_j316s_headphone_render.admac_channel == 8u &&
+              ntasi_mca_render_frame_bytes(&ntasi_mca_j316s_headphone_render) == 8u,
+          "the jack is stereo 32-bit-container PCM on MCA2 TXA and ADMAC 8");
+}
+
 int main(void)
 {
     test_descriptor_and_topology();
@@ -742,6 +770,10 @@ int main(void)
     test_format_is_one_format();
     test_stereo_to_amp_mapping();
     test_output_authorisation_still_shipped_closed();
+    CHECK(ntasi_mca_render_packet_verdict(7, 1, false, 7, 0, false) ==
+              NTASI_MCA_RENDER_PACKET_OK, "fresh single-packet release after refill");
+    CHECK(ntasi_mca_render_packet_verdict(0, 2, false, 0, 0, true) ==
+              NTASI_MCA_RENDER_PACKET_LATE, "packet zero can be in flight after wrap");
     test_packet_preroll();
     test_packet_steady_state();
     test_packet_counter_wrap();
@@ -749,6 +781,7 @@ int main(void)
     test_packet_flags_and_arguments();
     test_slot_levels();
     test_slot_levels_argument_checks();
+    test_j316s_headphone_authorisation();
 
     if (g_failures != 0) {
         printf("apple-mca-render: %d failure(s)\n", g_failures);

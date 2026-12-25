@@ -123,6 +123,8 @@ static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
         default: return 0;
         }
     }
+    if (Adapter->J316s)
+        return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
     if (Adapter->IsT6030) {
         switch (Cluster) {
         case 0: return NTASI_MCA_T6030_PS_MCA0;
@@ -259,6 +261,10 @@ VOID AppleMcaClusterDisableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
      * ps_mca0..3 are apple,externally-clocked.
      */
     if (ps_offset != 0 && AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        if (Adapter->J316s) {
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+        }
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
                          NTASI_MCA_SYNCGEN_STATUS_EN, 0);
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,
