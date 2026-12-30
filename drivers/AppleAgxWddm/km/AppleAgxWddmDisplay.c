@@ -26,6 +26,7 @@
 #include "AppleAgxWddmFlipSwitch.h"
 #include "agxw_unified_snapshot_copy.h"
 #include "agxw_unified_refill_origin.h"
+#include "agxw_vsync_schedule.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
 #include "AppleDcpIomfbV26Core.h"
@@ -2619,6 +2620,111 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
+/* FAILURE-MODES-vsync-schedule.md: the CRTC_VSYNC timer is a ONE-SHOT armed
+ * for an absolute due point on the performance counter (AgxwQpcAnyIrql).
+ * A periodic high-resolution ExTimer re-queued from its late expiry measured
+ * 8.4-8.9 ms per 8.333 ms period on J316c (114-117 Hz).  Arming only while
+ * enabled and re-checking after ExSetTimer keeps disable/stop authoritative
+ * (V1); the delay is clamped so a past due point cannot storm (V3). */
+#define AGXW_VSYNC_MIN_DELAY_100NS 1000ll
+
+static volatile LONG64 g_AgxwVsyncNextDueQpc;
+static volatile LONG64 g_AgxwVsyncQpcFrequency;
+static KSPIN_LOCK g_AgxwVsyncScheduleLock;
+
+VOID AgxwDisplayVsyncScheduleInit(VOID)
+{
+    KeInitializeSpinLock(&g_AgxwVsyncScheduleLock);
+}
+
+static LONG64 AgxwVsyncQpcFrequency(VOID)
+{
+    LONG64 freq = InterlockedCompareExchange64(&g_AgxwVsyncQpcFrequency, 0, 0);
+
+    if (freq <= 0) {
+        LARGE_INTEGER f;
+
+        (VOID)KeQueryPerformanceCounter(&f);
+        freq = f.QuadPart;
+        if (freq > 0) {
+            (VOID)InterlockedExchange64(&g_AgxwVsyncQpcFrequency, freq);
+        }
+    }
+    return freq;
+}
+
+static LONGLONG AgxwVsyncPeriodQpc(LONG Period100ns, LONG64 Freq)
+{
+    return ((LONGLONG)Period100ns * Freq) / 10000000ll;
+}
+
+static VOID AgxwDisplayVsyncArmAtLocked(_Inout_ PAGXW_ADAPTER Adapter,
+                                        LONGLONG DueQpc, LONGLONG NowQpc,
+                                        LONG64 Freq)
+{
+    EXT_SET_PARAMETERS timerParams;
+    LONGLONG delayQpc = DueQpc - NowQpc;
+    LONGLONG delay;
+
+    if (Adapter->DisplayVsyncTimer == NULL || Freq <= 0 ||
+        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        return;
+    }
+    if (delayQpc > Freq) {
+        delayQpc = Freq;
+        DueQpc = NowQpc + Freq;
+    }
+    delay = delayQpc > 0 ? (delayQpc * 10000000ll) / Freq : 0;
+    if (delay < AGXW_VSYNC_MIN_DELAY_100NS) {
+        delay = AGXW_VSYNC_MIN_DELAY_100NS;
+    }
+    (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, DueQpc);
+    ExInitializeSetTimerParameters(&timerParams);
+    timerParams.NoWakeTolerance = 0;
+    (VOID)ExSetTimer(Adapter->DisplayVsyncTimer, -delay, 0, &timerParams);
+    if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+    }
+}
+
+static VOID AgxwDisplayVsyncArmFromNow(_Inout_ PAGXW_ADAPTER Adapter,
+                                       LONG Period100ns)
+{
+    const LONG64 freq = AgxwVsyncQpcFrequency();
+    KIRQL oldIrql;
+    LONGLONG nowQpc;
+
+    KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
+    nowQpc = AgxwQpcAnyIrql();
+    AgxwDisplayVsyncArmAtLocked(Adapter,
+                                nowQpc + AgxwVsyncPeriodQpc(Period100ns, freq),
+                                nowQpc, freq);
+    KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
+}
+
+static VOID AgxwDisplayVsyncArmNextTick(_Inout_ PAGXW_ADAPTER Adapter,
+                                        LONG Period100ns)
+{
+    const LONG64 freq = AgxwVsyncQpcFrequency();
+    const LONGLONG periodQpc =
+        Period100ns > 0 ? AgxwVsyncPeriodQpc(Period100ns, freq) : 0;
+    KIRQL oldIrql;
+    LONGLONG nowQpc;
+    int64_t nextQpc = 0;
+
+    if (periodQpc <= 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
+    nowQpc = AgxwQpcAnyIrql();
+    if (agxw_vsync_callback_next_due(
+            InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0),
+            nowQpc, periodQpc, &nextQpc)) {
+        AgxwDisplayVsyncArmAtLocked(Adapter, nextQpc, nowQpc, freq);
+    }
+    KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
+}
+
 /* Phase-lock the fallback periodic VSync timer to DCP's real hardware VBlank
  * (D590 swap completion) and immediately wake the VSync worker to publish the
  * newly-latched retirement cookie.  Eliminates the ~9.3 ms double-VBlank stall
@@ -2648,17 +2754,7 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
          * the fallback software timer fires, eliminating spurious double-VSync
          * storms without introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync
          * sawtooth on idle or non-flipping frames. */
-        const LONGLONG initialDue100ns = (LONGLONG)period100ns + 7500ll;
-        EXT_SET_PARAMETERS timerParams;
-
-        ExInitializeSetTimerParameters(&timerParams);
-        timerParams.NoWakeTolerance = 0;
-        (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                         -initialDue100ns,
-                         (LONGLONG)period100ns, &timerParams);
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
-            (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
-        }
+        AgxwDisplayVsyncArmFromNow(Adapter, period100ns + 7500);
     }
     KeReleaseSpinLock(&Adapter->DisplayVsyncTimerLock, oldIrql);
     cur = InterlockedCompareExchange(&Adapter->DisplayVsyncWorkQueued, 0, 0);
@@ -2695,6 +2791,10 @@ static VOID AgxwDisplayVsyncTimerCallback(
         !ExAcquireRundownProtection(&adapter->DisplayVsyncRundown)) {
         return;
     }
+    /* V2: schedule the next tick before any early return below. */
+    AgxwDisplayVsyncArmNextTick(
+        adapter,
+        InterlockedCompareExchange(&adapter->DisplayVsyncPeriod100ns, 0, 0));
     (VOID)InterlockedIncrement64(&adapter->DisplayVsyncCallbackCount);
     AgxwDisplayResyncFallbackScanout(adapter);
     if (!AgxwDisplayVsyncCanNotify(adapter)) {
@@ -2787,7 +2887,12 @@ NTSTATUS AgxwControlDisplayVsync(
          * with the timer still running and has to be re-taken.
          */
         if (Adapter->DisplayVsyncTimer != NULL) {
+            KIRQL schedIrql;
+
+            KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &schedIrql);
+            (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, 0);
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+            KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, schedIrql);
         }
         KeReleaseSpinLock(&Adapter->DisplayVsyncTimerLock, oldIrql);
         return STATUS_SUCCESS;
@@ -2850,13 +2955,7 @@ NTSTATUS AgxwControlDisplayVsync(
                 &Adapter->DisplayVsyncMpo2Enabled, 1);
         }
         if (InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1) == 0) {
-            EXT_SET_PARAMETERS timerParams;
-
-            ExInitializeSetTimerParameters(&timerParams);
-            timerParams.NoWakeTolerance = 0;
-            (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                             -(LONGLONG)period100ns,
-                             (LONGLONG)period100ns, &timerParams);
+            AgxwDisplayVsyncArmFromNow(Adapter, period100ns);
         }
     } else {
         if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
@@ -2881,7 +2980,12 @@ NTSTATUS AgxwControlDisplayVsync(
         (VOID)InterlockedExchange(
             &Adapter->DisplayVsyncEnabled, any_enabled != 0 ? 1 : 0);
         if (any_enabled == 0 && Adapter->DisplayVsyncTimer != NULL) {
+            KIRQL schedIrql;
+
+            KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &schedIrql);
+            (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, 0);
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+            KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, schedIrql);
         }
     }
     KeReleaseSpinLock(&Adapter->DisplayVsyncTimerLock, oldIrql);

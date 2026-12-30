@@ -4421,7 +4421,9 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
     (VOID)InterlockedExchange(&Adapter->TdrInPlaceRecoveryReady, 0);
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    if (RetainPagingTerminals) {
+        (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    }
     AgxwMailboxClose(Adapter);
     (VOID)InterlockedExchange(
         &Adapter->LifecycleRestartStage,
@@ -4471,15 +4473,27 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
         return FALSE;
     ascInitialized = !pmgrPhysicallyOff &&
                      (Adapter->AscCpuStarted || Adapter->RtkitInitialized);
-    if (!pmgrPhysicallyOff && workerIdle && Adapter->RtkitInitialized &&
-        Adapter->RtkitTransportState.rtkit.booted) {
+    if (!RetainPagingTerminals && !pmgrPhysicallyOff && workerIdle &&
+        Adapter->RtkitInitialized && Adapter->RtkitTransportState.rtkit.booted) {
         /* This does not call transport_release(): retained RTKit buffers and
-         * all higher firmware backing remain owned for StopDevice. */
+         * all higher firmware backing remain owned for StopDevice. Skip this
+         * send on TDR fail-stop so an unresponsive IOP is never left with an
+         * unconsumable A2I power message blocking retained ASC restart. */
         (VOID)ntasi_rtkit_runtime_quiesce(
             &Adapter->RtkitTransportState.rtkit);
     }
+    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    KeMemoryBarrier();
 
     if (ascInitialized) {
+        if (RetainPagingTerminals) {
+            for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
+                if (AgxwAscMailboxA2iEmpty(Adapter)) {
+                    break;
+                }
+                KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
+            }
+        }
         ntasi_asc_cpu_stop(&Adapter->AscTransport);
         for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
             if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
@@ -5713,6 +5727,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     AgxwDriverObject = DriverObject;
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
+    AgxwDisplayVsyncScheduleInit();
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.

@@ -1626,6 +1626,18 @@ AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 }
 
+static BOOLEAN
+AppleBcmWifiCanFastPollAtDispatch(
+    const APPLE_BCM_WIFI_DEVICE_CONTEXT *Context)
+{
+    return Context != NULL && !Context->SyntheticDevice &&
+           (Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387 &&
+           Context->LinkUp && Context->Hardware.RingsLive &&
+           Context->Hardware.HostReady && Context->Hardware.DmaIndexMode &&
+           (Context->Hardware.Pcie2WindowLatched ||
+            Context->Hardware.FixedPcie2Verified);
+}
+
 static VOID
 AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
                                 _In_opt_ PVOID CallbackContext)
@@ -1636,6 +1648,46 @@ AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
     UNREFERENCED_PARAMETER(Timer);
     if (context == NULL || context->PollStopping)
         return;
+    if (AppleBcmWifiCanFastPollAtDispatch(context) &&
+        context->HighResPollTimer != NULL) {
+        LONG before = InterlockedCompareExchange(
+            &context->Hardware.ServiceRingsMessages, 0, 0);
+        LONG after;
+        LONG drained;
+        ULONG tick;
+        LONGLONG dueTime;
+
+        AppleBcmWifiHwServiceRings(context);
+        after = InterlockedCompareExchange(
+            &context->Hardware.ServiceRingsMessages, 0, 0);
+        drained = after - before;
+        tick = (ULONG)InterlockedIncrement(&context->PollTicks);
+        if (InterlockedCompareExchange(&context->PendingPeerOp, 0, 0) !=
+                APPLE_BCM_WIFI_PEER_OP_NONE ||
+            InterlockedCompareExchange(&context->WdiTraceDirty, 0, 0) != 0 ||
+            InterlockedCompareExchange(&context->TxFlowRecreatePending, 0, 0) !=
+                0 ||
+            (tick & 63u) == 0u) {
+            if (context->PollWorkItem != NULL)
+                WdfWorkItemEnqueue(context->PollWorkItem);
+        }
+        if (context->PollStopping)
+            return;
+        if (drained > 0) {
+            (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
+            dueTime = -2500LL; /* 250 us active datapath drain */
+        } else {
+            LONG streak = InterlockedIncrement(&context->PollIdleStreak);
+            if (streak <= 100)
+                dueTime = -5000LL;  /* 500 us for ~50 ms */
+            else if (streak <= 350)
+                dueTime = -10000LL; /* 1 ms warm tail for ~250 ms */
+            else
+                dueTime = -20000LL; /* 2 ms linked idle */
+        }
+        (VOID)ExSetTimer(context->HighResPollTimer, dueTime, 0, NULL);
+        return;
+    }
     if (context->PollWorkItem != NULL)
         WdfWorkItemEnqueue(context->PollWorkItem);
 }
@@ -1732,6 +1784,8 @@ AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
         return;
 
     if (UseHighRes && context->HighResPollTimer != NULL) {
+        if (AppleBcmWifiCanFastPollAtDispatch(context))
+            return;
         LONGLONG dueTime;
         if (context->PollTimerBackedOff) {
             /* MSI is actively servicing completions; stay on the idle safety
@@ -2793,6 +2847,10 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         }
     }
 
+    if ((Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387) {
+        AppleBcmWifiHwConfigureDonglePreUp(Context);
+    }
+
     /*
      * Bring the radio up (BRCMF_C_UP). After this the firmware will accept
      * scan and join commands and will start generating events.
@@ -3507,7 +3565,9 @@ AppleBcmWifiNotifyRxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     if (Context->RxQueue == NULL)
         return;
-    if (Context->RxNotificationEnabled == 0) {
+    /* Both a completion and the rearm backlog check can see the same
+     * frames. Consume each NetAdapterCx notification request once. */
+    if (InterlockedCompareExchange(&Context->RxNotificationEnabled, 0, 1) != 1) {
         Context->StartTelemetry.rx_notify_suppressed_disabled++;
         return;
     }
@@ -3528,7 +3588,7 @@ AppleBcmWifiNotifyTxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 }
 
 /* RxStageLock must be held. */
-static VOID
+static BOOLEAN
 AppleBcmWifiStageReceiveLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                const UCHAR *Frame, ULONG FrameLength)
 {
@@ -3536,14 +3596,16 @@ AppleBcmWifiStageReceiveLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     LONG next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
 
     if (next == Context->RxStageTail) {
-        Context->RxStageTail =
-            (Context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+        /* Advance translates a snapshot outside RxStageLock. Only that
+         * consumer can retire a slot, even when the producer wraps. */
         Context->RxStageDropped++;
+        return FALSE;
     }
     Context->RxStage[head].Length = FrameLength;
     RtlCopyMemory(Context->RxStage[head].Frame, Frame, FrameLength);
     Context->RxStageHead = next;
     InterlockedIncrement(&Context->RxIndicated);
+    return TRUE;
 }
 
 VOID
@@ -3601,12 +3663,16 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             &Context->PendingEapol[Context->PendingEapolTail];
         LONG64 sequence;
 
-        AppleBcmWifiStageReceiveLocked(Context, pending->Frame,
-                                       pending->Length);
+        BOOLEAN staged = AppleBcmWifiStageReceiveLocked(
+            Context, pending->Frame, pending->Length);
         Context->PendingEapolTail =
             (Context->PendingEapolTail + 1u) %
             APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH;
         Context->PendingEapolCount--;
+        if (!staged) {
+            Context->StartTelemetry.eapol_buffer_overflow++;
+            continue;
+        }
         Context->StartTelemetry.eapol_released++;
         sequence = InterlockedIncrement64(&Context->DatapathEventSequence);
         if (Context->StartTelemetry.first_eapol_release_sequence == 0)
@@ -3627,10 +3693,8 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * cannot touch a NET_RING (NetAdapterCx owns those indices and only the
  * advance callback may move them).
  *
- * On overrun the OLDEST frame is dropped and counted. Dropping the oldest
- * rather than the newest keeps the FIFO carrying the most recent traffic,
- * which is what a stalled receiver wants; either way the count is what makes
- * the condition visible instead of silent.
+ * Count and drop incoming frames on overrun. The consumer may still
+ * be copying the oldest frame into an OS buffer.
  */
 VOID
 AppleBcmWifiIndicateReceiveEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -3688,7 +3752,7 @@ AppleBcmWifiIndicateReceiveEx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         KeReleaseSpinLock(&Context->RxStageLock, irql);
         return;
     }
-    AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
+    (VOID)AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
     KeReleaseSpinLock(&Context->RxStageLock, irql);
 
     /*
@@ -4225,10 +4289,8 @@ AppleBcmWifiEvtSetRxQueueNotification(NETPACKETQUEUE PacketQueue,
     KeAcquireSpinLock(&context->RxStageLock, &irql);
     backlog = (BOOLEAN)(context->RxStageHead != context->RxStageTail);
     KeReleaseSpinLock(&context->RxStageLock, irql);
-    if (backlog) {
-        context->StartTelemetry.rx_notify_calls++;
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(PacketQueue);
-    }
+    if (backlog)
+        AppleBcmWifiNotifyRxAvailable(context);
 }
 
 VOID NTAPI
@@ -4534,8 +4596,15 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
                         fragmentRing->ElementIndexMask;
         }
 
-        if (submittedInBatch != 0)
+        if (submittedInBatch != 0) {
             AppleBcmWifiHwFlushTxDoorbell(context);
+            if (!context->PollStopping &&
+                AppleBcmWifiCanFastPollAtDispatch(context) &&
+                context->HighResPollTimer != NULL &&
+                InterlockedExchange(&context->PollIdleStreak, 0) > 0) {
+                (VOID)ExSetTimer(context->HighResPollTimer, -2500LL, 0, NULL);
+            }
+        }
 
         if (ringFull) {
             InterlockedExchange(&context->TxBlocked, 1);

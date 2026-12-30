@@ -69,10 +69,8 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
     ULONG              PacketSize;
     /*
      * Byte cursor into Buffer for the next frame the hardware will consume.
-     * The client writes ahead of it and reports how far with
-     * EvtAcxStreamSetRenderPacket; the difference between the two is the only
-     * thing that distinguishes "the client is keeping up" from "the client has
-     * stopped", and an underrun is decided on exactly that.
+     * Packet clients release slots via EvtAcxStreamSetRenderPacket.
+     * A cyclic client instead writes ahead of the reported position.
      */
     ULONG              ReadOffset;
 
@@ -96,6 +94,7 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
      * of the stream and is not played.
      */
     BOOLEAN            EosSeen;
+    BOOLEAN            PacketMode; /* latched on the first accepted release */
     ULONG              EosPacket;
     ULONG              EosLength;
 
@@ -197,10 +196,10 @@ static NTSTATUS AppleMcaCreateRenderFormatList(WDFDEVICE Device,
  * The cursor is bytes, not packets, because ACX packet sizes and DMA periods
  * are unrelated: the OS picks one and the ring geometry fixes the other.
  *
- * A frame is only handed over if the client has said the packet holding it is
- * ready.  Reading ahead of that would play whatever the client had not
- * finished writing, which on a speaker is worse than the silence an underrun
- * produces.
+ * On J316s the shared engine also maps a single cyclic headphone buffer
+ * without sending packet releases. The allocation starts zeroed. Once
+ * a release arrives, keep enforcing the ready mask through underruns.
+ * Speaker and two-slot streams always require explicit releases.
  */
 ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
                                    ULONG Frames)
@@ -255,6 +254,10 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         if (chunk != 0u) {
             if (ctx->ReadyMask & 1u) {
                 RtlCopyMemory(out, ctx->Buffer + ctx->ReadOffset, chunk);
+            } else if (Adapter->J316s && ctx->PacketCount == 1u &&
+                       !ctx->PacketMode) {
+                RtlCopyMemory(out, ctx->Buffer + ctx->ReadOffset, chunk);
+                RtlZeroMemory(ctx->Buffer + ctx->ReadOffset, chunk);
             } else {
                 RtlZeroMemory(out, chunk);
                 if (in_packet == 0u)
@@ -352,6 +355,11 @@ static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Running = FALSE;
     ctx->Adapter->AcxRenderStreamRunning = FALSE;
+    if (!ctx->PacketMode && ctx->Buffer != NULL &&
+        ctx->PacketCount != 0u && ctx->PacketSize != 0u) {
+        RtlZeroMemory(ctx->Buffer,
+                      (SIZE_T)ctx->PacketCount * (SIZE_T)ctx->PacketSize);
+    }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     AppleMcaRenderStop(ctx->Adapter);
@@ -461,6 +469,7 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
     ctx->Buffer = buffer;
     ctx->PacketCount = PacketCount;
     ctx->PacketSize = PacketSize;
+    ctx->PacketMode = FALSE;
     ctx->ReadOffset = 0;
     ctx->CurrentPacket = 0;
     ctx->FramesRendered = 0;
@@ -517,8 +526,8 @@ C_ASSERT(NTASI_MCA_RENDER_PACKET_FLAG_EOS ==
 
 /*
  * The OS has released packet `Packet` -- it has finished writing it and the
- * driver may render it.  This is the whole of the flow control on the render
- * side: the refill will not read past it.
+ * driver may render it. The first release selects packet flow control for
+ * the rest of this allocation.
  *
  * The status this returns is how the OS learns it glitched, so the four
  * documented codes are not optional decoration:
@@ -559,6 +568,7 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
             break;
         }
         ctx->ReadyMask |= 1u << (ULONG)(Packet - ctx->CurrentPacket);
+        ctx->PacketMode = TRUE;
         ctx->Adapter->HeadphoneSetPktOk++;
 
         if ((Flags & (ULONG)KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u) {

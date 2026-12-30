@@ -11181,8 +11181,23 @@ AppleBcmWifiHwSetIovarU32Pair(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                               (uint16_t)(nlen + 8u), NULL, 0, NULL);
 }
 
+static VOID
+AppleBcmWifiHwSetHeEnable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t Enable)
+{
+    static const char kHe[] = "he";
+    UCHAR req[sizeof(kHe) + 8u];
+
+    RtlZeroMemory(req, sizeof(req));
+    RtlCopyMemory(req, kHe, sizeof(kHe));
+    /* xtlv { __le16 id = BRCMF_HE_CMD_ENABLE (0); __le16 len = 1; u8 val } */
+    req[sizeof(kHe) + 2u] = 1u;
+    req[sizeof(kHe) + 4u] = Enable;
+    (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, req,
+                              (uint16_t)sizeof(req), NULL, 0, NULL);
+}
+
 VOID
-AppleBcmWifiHwConfigureDongle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+AppleBcmWifiHwConfigureDonglePreUp(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     ULONG linkStatusControl = 0;
 
@@ -11197,28 +11212,38 @@ AppleBcmWifiHwConfigureDongle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             linkStatusControl & ~APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK);
     }
 
-    /* Enable 802.11e WMM/QoS (mandatory for HT/VHT/HE >54 Mbps & A-MPDU),
-     * 20/40/80 MHz channel bandwidth caps, A-MSDU, beamforming,
-     * frameburst, and bounded scan dwell with home-channel return so
-     * background scans do not toss TX frames (tx_status=3). */
-    AppleBcmWifiHwSetIovarU32(Context, "mpc", 1u);
+    /* Program radio-down capabilities BEFORE BRCMF_C_UP so firmware does not
+     * reject bw_cap / wme / HE enable with BCME_NOTDOWN. */
+    AppleBcmWifiHwSetIovarU32(Context, "mpc", 0u);
     AppleBcmWifiHwSetIovarU32(Context, "wme", 1u);
+    AppleBcmWifiHwSetIovarU32(Context, "nmode", 1u);
+    AppleBcmWifiHwSetIovarU32(Context, "vhtmode", 1u);
+    AppleBcmWifiHwSetHeEnable(Context, 1u);
     AppleBcmWifiHwSetIovarU32Pair(Context, "bw_cap", 1u, 0x7u); /* 5 GHz: 20/40/80 */
     AppleBcmWifiHwSetIovarU32Pair(Context, "bw_cap", 2u, 0x3u); /* 2.4 GHz: 20/40 */
     AppleBcmWifiHwSetIovarU32(Context, "amsdu", 1u);
     AppleBcmWifiHwSetIovarU32(Context, "txbf", 1u);
     AppleBcmWifiHwSetIovarU32(Context, "ampdu_ba_wsize", 64u);
+    AppleBcmWifiHwSetIovarU32(Context, "bcn_timeout", 20u);
+    AppleBcmWifiHwSetIovarU32(Context, "roam_off", 1u);
+    AppleBcmWifiHwSetIovarU32(Context, "arpoe", 0u);
+    AppleBcmWifiHwSetIovarU32(Context, "ndoe", 0u);
+}
+
+VOID
+AppleBcmWifiHwConfigureDongle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    /* Post-UP runtime scan dwell bounds, frameburst, and PM_OFF so 5 GHz
+     * TCP and VPN streams never throttle behind 802.11 PS-Poll cycles. */
+    AppleBcmWifiHwSetIovarU32(Context, "mpc", 0u);
+    AppleBcmWifiHwSetCmdU32(Context, APPLE_BCM_WIFI_C_SET_PM, 0u);
     AppleBcmWifiHwSetCmdU32(Context, 185u, 20u); /* WLC_SET_SCAN_CHANNEL_TIME */
     AppleBcmWifiHwSetCmdU32(Context, 187u, 20u); /* WLC_SET_SCAN_UNASSOC_TIME */
     AppleBcmWifiHwSetCmdU32(Context, 258u, 40u); /* WLC_SET_SCAN_PASSIVE_TIME */
     AppleBcmWifiHwSetCmdU32(Context, 189u, 60u); /* WLC_SET_SCAN_HOME_TIME */
-    AppleBcmWifiHwSetCmdU32(Context, APPLE_BCM_WIFI_C_SET_PM, 2u);
-    AppleBcmWifiHwSetIovarU32(Context, "bcn_timeout", 20u);
-    AppleBcmWifiHwSetIovarU32(Context, "roam_off", 1u);
-    AppleBcmWifiHwSetCmdU32(Context, 219u, 1u); /* WLC_SET_FRAMEBURST */
+    AppleBcmWifiHwSetCmdU32(Context, 219u, 1u);  /* WLC_SET_FRAMEBURST */
+    AppleBcmWifiHwSetIovarU32(Context, "ampdu_ba_wsize", 64u);
     AppleBcmWifiHwSetIovarU32(Context, "allmulti", 1u);
-    AppleBcmWifiHwSetIovarU32(Context, "arpoe", 0u);
-    AppleBcmWifiHwSetIovarU32(Context, "ndoe", 0u);
 }
 
 VOID
